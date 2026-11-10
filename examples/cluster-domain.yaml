@@ -1,0 +1,11 @@
+admin: 127.0.0.1:10052
+state_dir: /var/lib/zabbix-proxy/linux
+dataway:
+  url: http://dataway.example.net:8080
+  token_file: token.example
+hosts:
+  - host: demo-agent
+    transport: unencrypted
+    allowed_ips: [192.0.2.20/32]
+    items:
+      - {key: system.uptime, mode: active, value_type: uint, delay: 30s}

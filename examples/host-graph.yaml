@@ -1,0 +1,70 @@
+# Configure the owner Agent to return the discovery JSON below using UserParameter.
+# Discovered Agents use their technical hostnames and connect to this gateway.
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/host-graph
+semantics_version: '7.4'
+host_objects: {enabled: false}
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+macros:
+  '{$GLOBAL}': '43'
+templates:
+  - name: Owner defaults
+    macros:
+      '{$SCALE}': '23'
+  - name: Discovered Agent
+    macros:
+      '{$SCALE}': '1'
+    items:
+      - key: system.cpu.load[all,avg1]
+        mode: active
+        value_type: float
+        preprocessing:
+          - type: MULTIPLIER
+            parameters: ['{$SCALE}']
+    triggers:
+      - id: high-load
+        name: 'CPU load on {HOST.HOST}'
+        expression: 'last(//system.cpu.load[all,avg1])>{$LIMIT}'
+        severity: 3
+hosts:
+  - host: discovery-owner
+    allowed_ips: [127.0.0.1]
+    templates: [Owner defaults]
+    # Only macros declared on this host are copied to discovered hosts. Values
+    # from Owner defaults are not copied; each child resolves its own templates.
+    macros:
+      '{$LIMIT}': '8'
+    items:
+      - key: discover.hosts
+        mode: active
+        value_type: text
+        discovery:
+          lifetime_type: DELETE_NEVER
+          enabled_lifetime_type: DISABLE_IMMEDIATELY
+          macro_paths:
+            '{#NAME}': '$.name'
+          host_prototypes:
+            - id: agent
+              configuration:
+                host: 'agent-{#NAME}'
+                templates: [Discovered Agent]
+                # Explicit prototype macros override copied owner macros.
+                macros:
+                  '{$LIMIT}': '10'
+# discover.hosts sample: [{"name":"one"},{"name":"two"}]
+# A template item update refreshes existing hosts and retains unchanged IDs.
+# Copied owner/prototype fields update on the next discovery result. Publication
+# does not clear old resources, copied macros, applied row overrides or problems.
+
+# Keep a host prototype's id unchanged when editing its host naming expression.
+# Template exports supply UUIDs; offline host-only exports may lack them. Supply
+# an explicit stable local prototype id before the first discovery. Changing
+# the id later represents a different prototype and can remove old instances.
+# A naming-expression change applies at the next real discovery result; a row
+# whose old naming expression no longer identifies it creates a new instance.
+# Removing a prototype's template link applies on rediscovery and clears objects.
+# Relinking creates new item identities, while unchanged template items survive.
+# Create-enabled overrides apply to new hosts; they do not toggle existing hosts.

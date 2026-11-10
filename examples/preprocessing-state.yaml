@@ -1,0 +1,24 @@
+# After a pipeline error, the next valid counter sample establishes a new baseline.
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/preprocessing-state
+semantics_version: '7.4'
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+hosts:
+  - host: example-agent
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: custom.counter
+        value_type: uint
+        preprocessing:
+          - type: SIMPLE_CHANGE
+          - type: VALIDATE_RANGE
+            parameters: ['0', '1000']
+      - key: custom.status
+        value_type: text
+        preprocessing:
+          - type: VALIDATE_REGEX
+            parameters: ['^ok$']
+          - type: DISCARD_UNCHANGED

@@ -1,0 +1,30 @@
+reload_mode: auto
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/state
+max_pending: 1000000
+workers: 16
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+  batch: 500
+hosts:
+  - host: demo-agent
+    transport: unencrypted
+    allowed_ips: [127.0.0.1/32]
+    items:
+      - key: system.cpu.load[all,avg1]
+        value_type: float
+        delay: 10s
+      - key: system.uptime
+        value_type: uint
+        delay: 10s
+      - key: agent.version
+        value_type: text
+        delay: 60s
+    triggers:
+      - id: high-load
+        name: High CPU load
+        expression: last(/demo-agent/system.cpu.load[all,avg1])>5
+        recovery_expression: last(/demo-agent/system.cpu.load[all,avg1])<4
+        severity: 2

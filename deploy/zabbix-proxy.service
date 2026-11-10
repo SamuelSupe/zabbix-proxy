@@ -1,0 +1,26 @@
+[Unit]
+Description=Zabbix Agent and SNMP compatibility gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zabbix-proxy
+Group=zabbix-proxy
+StateDirectory=zabbix-proxy
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/zabbix-proxy
+ExecStart=/usr/local/bin/zabbix-proxy run -config /etc/zabbix-proxy/proxy.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/zabbix-proxy
+
+[Install]
+WantedBy=multi-user.target

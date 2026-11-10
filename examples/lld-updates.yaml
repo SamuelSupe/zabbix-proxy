@@ -1,0 +1,29 @@
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ./var/lld-updates
+host_objects:
+  enabled: false
+dataway:
+  url: http://127.0.0.1:8080
+hosts:
+  - host: lld-demo
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: discover
+        mode: active
+        value_type: text
+        discovery:
+          lifetime: 1h
+          item_prototypes:
+            - source_id: demo-sensor-prototype
+              key: sensor[{#ID}]
+              name: Sensor {#ID}
+              mode: active
+              value_type: uint
+              preprocessing:
+                - type: MULTIPLIER
+                  parameters: ['2']
+          trigger_prototypes:
+            - id: sensor-high
+              name: Sensor {#ID} is high
+              expression: last(/lld-demo/sensor[{#ID}])>10

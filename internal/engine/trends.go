@@ -1,0 +1,280 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+	"time"
+
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/store"
+)
+
+var trendFunctions = map[string]bool{"trendavg": true, "trendcount": true, "trendmax": true, "trendmin": true, "trendsum": true}
+
+func init() {
+	for name := range trendFunctions {
+		functions[name] = true
+	}
+}
+
+// The sum is decimal, avoiding conversion of uint64 history through float64.
+// Zabbix's integer hourly average is truncated before cross-hour aggregation.
+type hourlyTrend struct {
+	Count               uint64
+	Type, Sum, Min, Max string
+}
+
+func trendKey(id, hour int64, kind string) string {
+	return fmt.Sprintf("trend:%d:%s:%d", id, kind, hour)
+}
+func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample store.Sample, r *store.Result) error {
+	if item.Trends == "0" || sample.Type != "float" && sample.Type != "uint" {
+		return nil
+	}
+	key := trendKey(item.ID, sample.Clock/3600*3600, sample.Type)
+	raw, ok := r.State[key]
+	if !ok {
+		var err error
+		raw, err = e.readState(ctx, key)
+		if err != nil {
+			return err
+		}
+	}
+	var t hourlyTrend
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &t); err != nil {
+			return err
+		}
+		if t.Type != sample.Type {
+			return fmt.Errorf("trend value type changed without a new item ID")
+		}
+	}
+	if t.Count == 0 {
+		t.Type = sample.Type
+		t.Sum = "0"
+		t.Min = sample.Value
+		t.Max = sample.Value
+	}
+	if t.Count == math.MaxUint64 {
+		return fmt.Errorf("trend count overflow")
+	}
+	if sample.Type == "uint" {
+		n, ok := new(big.Int).SetString(sample.Value, 10)
+		if !ok {
+			return fmt.Errorf("invalid trend uint")
+		}
+		sum, ok := new(big.Int).SetString(t.Sum, 10)
+		if !ok {
+			return fmt.Errorf("invalid trend sum")
+		}
+		sum.Add(sum, n)
+		t.Sum = sum.String()
+		low, _ := new(big.Int).SetString(t.Min, 10)
+		high, _ := new(big.Int).SetString(t.Max, 10)
+		if n.Cmp(low) < 0 {
+			t.Min = sample.Value
+		}
+		if n.Cmp(high) > 0 {
+			t.Max = sample.Value
+		}
+	} else {
+		n, err := strconv.ParseFloat(sample.Value, 64)
+		if err != nil {
+			return err
+		}
+		sum, _, err := big.ParseFloat(t.Sum, 10, 128, big.ToNearestEven)
+		if err != nil {
+			return err
+		}
+		sum.Add(sum, new(big.Float).SetPrec(128).SetFloat64(n))
+		t.Sum = sum.Text('g', 40)
+
+		low, _ := strconv.ParseFloat(t.Min, 64)
+		high, _ := strconv.ParseFloat(t.Max, 64)
+		if n < low {
+			t.Min = sample.Value
+		}
+		if n > high {
+			t.Max = sample.Value
+		}
+	}
+	t.Count++
+	encoded, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	r.State[key] = string(encoded)
+	return nil
+}
+func trendWindow(argument string, clock int64, zone string) (int64, int64, error) {
+	period, shift, ok := strings.Cut(argument, ":")
+	if !ok || len(period) < 2 {
+		return 0, 0, fmt.Errorf("trend period requires time shift")
+	}
+	n, err := strconv.Atoi(period[:len(period)-1])
+	unit := period[len(period)-1]
+	if err != nil || n < 1 || n > 100000 || !strings.ContainsRune("hdwMy", rune(unit)) {
+		return 0, 0, fmt.Errorf("invalid trend period")
+	}
+	// A trend query operates on completed hours; minute/second shifts are invalid.
+	for _, ch := range shift {
+		if ch == 's' || ch == 'm' {
+			return 0, 0, fmt.Errorf("trend time shift must use hours or larger units")
+		}
+	}
+	if !strings.Contains(shift, "/") {
+		return 0, 0, fmt.Errorf("trend shift requires a calendar boundary")
+	}
+	loc := time.UTC
+	if zone != "" {
+		loc, err = time.LoadLocation(zone)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	end, err := shiftHistoryTime(time.Unix(clock, 0).In(loc), shift)
+	if err != nil {
+		return 0, 0, err
+	}
+	start, err := shiftHistoryTime(end, "now-"+period)
+	if err != nil {
+		return 0, 0, err
+	}
+	if end.Sub(start).Hours() > 100000 || start.Unix()%3600 != 0 || end.Unix()%3600 != 0 {
+		return 0, 0, fmt.Errorf("trend window exceeds 100000 hours or is not aligned to UTC hours")
+	}
+	return start.Unix(), end.Unix(), nil
+}
+func (e *Engine) trend(ctx context.Context, h *config.Host, item *config.Item, in *store.Input, r *store.Result, fn string, args []string) val {
+	if len(args) != 2 || item.ValueType != "float" && item.ValueType != "uint" {
+		return val{}
+	}
+	start, end, err := trendWindow(args[1], in.Value.Clock, h.Timezone)
+	if err != nil {
+		return val{}
+	}
+	value, _ := e.trendRange(ctx, item, r, fn, start, end)
+	return value
+}
+
+// An empty range is Unknown without an error. Seasonal functions may skip it;
+// corrupt or unrepresentable data must not be treated as a missing season.
+func (e *Engine) trendRange(ctx context.Context, item *config.Item, r *store.Result, fn string, start, end int64) (val, error) {
+	var err error
+	count := uint64(0)
+	sum := new(big.Float).SetPrec(128)
+	minimum, maximum := math.Inf(1), math.Inf(-1)
+	for hour := start; hour < end; hour += 3600 {
+		key := trendKey(item.ID, hour, item.ValueType)
+		raw, ok := r.State[key]
+		if !ok {
+			raw, err = e.readState(ctx, key)
+			if err != nil {
+				return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+			}
+		}
+		if raw == "" {
+			continue
+		}
+		var t hourlyTrend
+		if json.Unmarshal([]byte(raw), &t) != nil || t.Count == 0 || t.Type != item.ValueType {
+			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+		}
+		low, err := strconv.ParseFloat(t.Min, 64)
+		if err != nil {
+			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+		}
+		high, err := strconv.ParseFloat(t.Max, 64)
+		if err != nil {
+			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+		}
+		weighted := new(big.Float).SetPrec(128)
+		if t.Type == "uint" {
+			n, ok := new(big.Int).SetString(t.Sum, 10)
+			if !ok {
+				return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+			}
+			n.Quo(n, new(big.Int).SetUint64(t.Count))
+			n.Mul(n, new(big.Int).SetUint64(t.Count))
+			weighted.SetInt(n)
+		} else {
+			weighted, _, err = big.ParseFloat(t.Sum, 10, 128, big.ToNearestEven)
+			if err != nil {
+				return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+			}
+		}
+		if math.MaxUint64-count < t.Count {
+			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+		}
+		count += t.Count
+		sum.Add(sum, weighted)
+		minimum = math.Min(minimum, low)
+		maximum = math.Max(maximum, high)
+	}
+	if count == 0 {
+		if fn == "trendcount" {
+			return unum(0), nil
+		}
+		return val{}, nil
+	}
+	switch fn {
+	case "trendavg":
+		sum.Quo(sum, new(big.Float).SetPrec(128).SetUint64(count))
+		value, _ := sum.Float64()
+		if result := num(value); result.known {
+			return result, nil
+		}
+		return val{}, fmt.Errorf("trend value is too large")
+	case "trendcount":
+		return unum(count), nil
+	case "trendmin":
+		return num(minimum), nil
+	case "trendmax":
+		return num(maximum), nil
+	case "trendsum":
+		value, _ := sum.Float64()
+		if result := num(value); result.known {
+			return result, nil
+		}
+		return val{}, fmt.Errorf("trend value is too large")
+	}
+	return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+}
+
+func onlyTrendWindows(expressions ...*expr) []string {
+	windows := []string{}
+	mixed := false
+	var walk func(*expr)
+	walk = func(x *expr) {
+		if x == nil {
+			return
+		}
+		if timeFunctions[x.op] {
+			mixed = true
+		}
+		if x.args != nil {
+			if (x.op == "trendstl" && len(x.args) >= 4) || (trendFunctions[x.op] && len(x.args) == 2) || (baselineFunctions[x.op] && len(x.args) == 4) {
+				windows = append(windows, x.args[1])
+			} else {
+				mixed = true
+			}
+		}
+		walk(x.left)
+		walk(x.right)
+		for _, child := range x.values {
+			walk(child)
+		}
+	}
+	for _, tree := range expressions {
+		walk(tree)
+	}
+	if mixed {
+		return nil
+	}
+	return windows
+}

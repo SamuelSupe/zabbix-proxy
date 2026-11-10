@@ -1,0 +1,353 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"gopkg.in/yaml.v3"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+	"zabbix-proxy/internal/assessment"
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/dataway"
+	"zabbix-proxy/internal/engine"
+	"zabbix-proxy/internal/snmp"
+	"zabbix-proxy/internal/webui"
+)
+
+func (g *Gateway) mountConsole(mux *http.ServeMux) {
+	if !g.Config.Console.Enabled {
+		return
+	}
+	api := http.HandlerFunc(g.consoleAPI)
+	static := http.StripPrefix("/console/", webui.Handler())
+	mux.Handle("/console/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.URL.Path == "/console/api/session" && r.Method == "POST" {
+			g.consoleSession(w, r)
+			return
+		}
+		if len(r.URL.Path) >= 13 && r.URL.Path[:13] == "/console/api/" {
+			if !g.consoleAuthenticated(r) {
+				consoleError(w, 401, fmt.Errorf("请先登录控制台"))
+				return
+			}
+			if r.Method != "GET" && !g.consoleOrigin(r) {
+				consoleError(w, 403, fmt.Errorf("same-origin request required"))
+				return
+			}
+			api.ServeHTTP(w, r)
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			w.WriteHeader(405)
+			return
+		}
+		static.ServeHTTP(w, r)
+	}))
+}
+func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	if r.URL.Path == "/console/api/session" && r.Method == "DELETE" {
+		http.SetCookie(w, &http.Cookie{Name: consoleCookie, Path: "/console/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		consoleJSON(w, 200, map[string]bool{"authenticated": false})
+		return
+	}
+	if r.URL.Path == "/console/api/status" && r.Method == "GET" {
+		status, err := g.Store.Status(ctx)
+		if err != nil {
+			consoleError(w, 503, err)
+			return
+		}
+		consoleJSON(w, 200, map[string]any{"configuration": g.ConfigurationStatus(ctx), "queues": status})
+		return
+	}
+	if r.URL.Path == "/console/api/active" && r.Method == "GET" {
+		snap, err := g.Store.Snapshot(ctx, 0)
+		if err != nil {
+			consoleError(w, 503, err)
+			return
+		}
+		consoleJSON(w, 200, assessment.ActiveReport(snap))
+		return
+	}
+	g.consoleMu.Lock()
+	defer g.consoleMu.Unlock()
+	if r.URL.Path == "/console/api/releases" && r.Method == "GET" {
+		releases, err := g.consoleReleases()
+		if err != nil {
+			consoleError(w, 500, err)
+			return
+		}
+		consoleJSON(w, 200, releases)
+		return
+	}
+	draft, err := g.consoleDraft()
+	if err != nil {
+		consoleError(w, 500, err)
+		return
+	}
+	if r.URL.Path == "/console/api/workspace" && r.Method == "GET" {
+		candidate, cleanup, err := g.prepareConsole(ctx, draft)
+		if err != nil {
+			consoleJSON(w, 200, map[string]any{"draft": draft, "configuration": g.ConfigurationStatus(ctx), "error": err.Error()})
+			return
+		}
+		defer cleanup()
+		consoleJSON(w, 200, map[string]any{"draft": draft, "effective": consoleEffective(candidate), "report": candidate.Report, "configuration": g.ConfigurationStatus(ctx)})
+		return
+	}
+	var request struct {
+		Zabbix         *config.API         `json:"zabbix"`
+		Query          string              `json:"query"`
+		Expected       string              `json:"expected"`
+		PlanHash       string              `json:"plan_hash"`
+		Document       map[string]any      `json:"document"`
+		Content        string              `json:"content"`
+		Release        string              `json:"release"`
+		Host           string              `json:"host"`
+		Item           config.Item         `json:"item"`
+		Samples        []engine.TestSample `json:"samples"`
+		Dataway        *config.Dataway     `json:"dataway"`
+		ConfirmDataway bool                `json:"confirm_dataway"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(&request); err != nil {
+		consoleError(w, 400, fmt.Errorf("invalid console request: %w", err))
+		return
+	}
+	if err = decoder.Decode(new(any)); err != io.EOF {
+		consoleError(w, 400, fmt.Errorf("trailing JSON"))
+		return
+	}
+	if request.Expected == "" || request.Expected != draft.Revision {
+		consoleError(w, 409, fmt.Errorf("草稿已变化，请重新载入后再操作"))
+		return
+	}
+	switch r.Method + " " + r.URL.Path {
+	case "PUT /console/api/zabbix":
+		err = g.saveConsoleZabbix(draft, request.Zabbix, request.Content)
+	case "POST /console/api/zabbix-test":
+		if request.Zabbix == nil {
+			consoleError(w, 400, fmt.Errorf("Zabbix configuration is required"))
+			return
+		}
+		settings, token, testErr := g.consoleZabbix(*request.Zabbix, request.Content, false)
+		if testErr != nil {
+			consoleError(w, 422, testErr)
+			return
+		}
+		result, testErr := config.ProbeAPI(ctx, settings, token, request.Query)
+		if testErr != nil {
+			consoleError(w, 422, testErr)
+			return
+		}
+		consoleJSON(w, 200, result)
+		return
+	case "POST /console/api/zabbix-refresh":
+		if draft.Saved || draft.Conflict {
+			consoleError(w, 409, fmt.Errorf("请先发布或放弃已保存草稿，再读取生效连接的最新配置"))
+			return
+		}
+		source := g.source.Load()
+		if source == nil || source.API == nil {
+			consoleError(w, 422, fmt.Errorf("尚未启用 Zabbix Server 同步"))
+			return
+		}
+		g.reloadMu.Lock()
+		defer g.reloadMu.Unlock()
+		preview, _, previewErr := g.consolePreview(ctx, draft)
+		_, _ = g.recordStage(preview, previewErr)
+		if previewErr != nil && preview.Report.SchemaVersion == 0 {
+			consoleError(w, 422, previewErr)
+			return
+		}
+		consoleJSON(w, 200, preview)
+		return
+	case "PUT /console/api/dataway":
+		if request.Dataway == nil {
+			consoleError(w, 400, fmt.Errorf("dataway configuration is required"))
+			return
+		}
+		err = g.saveConsoleDataway(draft, *request.Dataway, request.Content)
+	case "POST /console/api/dataway-test":
+		if request.Dataway == nil {
+			consoleError(w, 400, fmt.Errorf("dataway configuration is required"))
+			return
+		}
+		c, token, testErr := g.consoleDestination(*request.Dataway, request.Content)
+		if testErr != nil {
+			consoleError(w, 422, testErr)
+			return
+		}
+		results, testErr := dataway.New(nil, c).Probe(ctx, c, token)
+		if testErr != nil {
+			consoleError(w, 422, testErr)
+			return
+		}
+		consoleJSON(w, 200, results)
+		return
+	case "PUT /console/api/workspace":
+		if request.Document == nil {
+			consoleError(w, 400, fmt.Errorf("configuration document is required"))
+			return
+		}
+		draft.Document = request.Document
+		err = g.protectSNMPCredentials(draft.Document)
+		if err == nil {
+			err = g.saveConsoleDraft(draft)
+		}
+	case "DELETE /console/api/workspace":
+		err = os.Remove(filepath.Join(g.consoleDir(), "draft.json"))
+		if os.IsNotExist(err) {
+			err = nil
+		}
+	case "POST /console/api/preview":
+		p, _, previewErr := g.consolePreview(ctx, draft)
+		if previewErr != nil && p.Report.SchemaVersion == 0 {
+			consoleError(w, 422, previewErr)
+			return
+		}
+		consoleJSON(w, 200, p)
+		return
+	case "POST /console/api/publish":
+		p, publishErr := g.publishConsole(ctx, draft, request.PlanHash, request.ConfirmDataway)
+		if publishErr != nil {
+			consoleJSON(w, 409, map[string]any{"error": publishErr.Error(), "preview": p})
+			return
+		}
+		consoleJSON(w, 200, p)
+		return
+	case "POST /console/api/restore":
+		if !regexp.MustCompile(`^[0-9]{1,24}$`).MatchString(request.Release) {
+			consoleError(w, 400, fmt.Errorf("invalid release"))
+			return
+		}
+		b, readErr := os.ReadFile(filepath.Join(g.consoleDir(), "releases", request.Release+".json"))
+		if readErr != nil {
+			consoleError(w, 404, fmt.Errorf("release not found"))
+			return
+		}
+		var release consoleRelease
+		if err = json.Unmarshal(b, &release); err != nil {
+			break
+		}
+		draft.Document = nil
+		if err = yaml.Unmarshal(release.Before, &draft.Document); err != nil {
+			break
+		}
+		source, readErr := config.ReadSourceFile(g.Config.Path)
+		if readErr != nil {
+			err = readErr
+			break
+		}
+		draft.BaseDigest = assessment.Hash(string(source))
+		err = g.saveConsoleDraft(draft)
+	case "POST /console/api/import":
+		part := &config.Config{}
+		if err = part.ImportBytes([]byte(request.Content)); err != nil {
+			break
+		}
+		if len(part.Diagnostics) > 0 {
+			err = fmt.Errorf("导出包含不支持的配置: %s", part.Diagnostics[0].Message)
+			break
+		}
+		// Keep the original export and its field presence rather than serializing
+		// normalized objects, which would turn defaults into explicit overrides.
+		name := ".console-imports/" + assessment.Hash(request.Content) + ".yaml"
+		if err = consoleAtomic(filepath.Join(filepath.Dir(g.Config.Path), name), []byte(request.Content), 0600); err != nil {
+			break
+		}
+		imports, _ := draft.Document["imports"].([]any)
+		found := false
+		for _, existing := range imports {
+			if existing == name {
+				found = true
+			}
+		}
+		if !found {
+			imports = append(imports, name)
+		}
+		draft.Document["imports"] = imports
+		err = g.saveConsoleDraft(draft)
+	case "POST /console/api/test", "POST /console/api/collect":
+		candidate, cleanup, prepErr := g.prepareConsole(ctx, draft)
+		if prepErr != nil {
+			consoleError(w, 422, prepErr)
+			return
+		}
+		defer cleanup()
+		if candidate.Merged == nil {
+			consoleError(w, 422, fmt.Errorf("configuration cannot be resolved"))
+			return
+		}
+		for _, source := range candidate.Merged.Hosts {
+			if source.Name != request.Host {
+				continue
+			}
+			host, expandErr := candidate.Merged.ExpandHost(source)
+			if expandErr != nil {
+				consoleError(w, 422, expandErr)
+				return
+			}
+			if r.URL.Path == "/console/api/collect" {
+				if request.Item.Mode != "snmp" {
+					consoleError(w, 422, fmt.Errorf("仅支持 SNMP 只读采集测试"))
+					return
+				}
+				if err := config.ExpandSNMP(&host, candidate.Merged.Base); err != nil {
+					consoleError(w, 422, err)
+					return
+				}
+				item := request.Item
+				if item.Timeout == "" {
+					item.Timeout = "3s"
+				}
+				if err := config.ExpandItem(&item, host.Macros, host.Name); err != nil {
+					consoleError(w, 422, err)
+					return
+				}
+				probe, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				result := snmp.Collect(probe, host, []config.Item{item}, 1<<20)[0]
+				if result.Err != nil {
+					consoleError(w, 422, result.Err)
+					return
+				}
+				request.Item = item
+				request.Samples = []engine.TestSample{{Value: result.Value, Clock: float64(time.Now().Unix())}}
+			}
+			results, testErr := engine.TestItem(ctx, host, request.Item, request.Samples)
+			if testErr != nil {
+				consoleError(w, 422, testErr)
+				return
+			}
+			consoleJSON(w, 200, results)
+			return
+		}
+		consoleError(w, 404, fmt.Errorf("host not found"))
+		return
+	default:
+		consoleError(w, 404, fmt.Errorf("console route not found"))
+		return
+	}
+	if err != nil {
+		consoleError(w, 422, err)
+		return
+	}
+	next, err := g.consoleDraft()
+	if err != nil {
+		consoleError(w, 500, err)
+		return
+	}
+	consoleJSON(w, 200, next)
+}

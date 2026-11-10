@@ -1,0 +1,42 @@
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/inventory/state
+dataway:
+  url: http://127.0.0.1:8080
+hosts:
+  - host: inventory-demo
+    allowed_ips: [127.0.0.1]
+    inventory_mode: AUTOMATIC
+    inventory:
+      location: Rack A
+      contact: Operations
+    items:
+      - key: system.hostname
+        value_type: string
+        inventory_link: NAME
+      - key: system.sw.os
+        value_type: string
+        inventory_link: OS
+      - key: system.uptime
+        value_type: uint
+        units: uptime
+        inventory_link: NOTES
+      - key: system.cpu.num
+        value_type: uint
+        inventory_link: TYPE
+        value_map:
+          name: CPU layout
+          mappings:
+            - type: GREATER_OR_EQUAL
+              value: '2'
+              newvalue: Multi CPU
+            - type: DEFAULT
+              newvalue: Single CPU
+    triggers:
+      - id: recently-started
+        name: Host recently started
+        expression: last(//system.uptime)<600
+        tags:
+          inventory_name: '{INVENTORY.NAME}'
+          inventory_os: '{INVENTORY.OS}'
+          inventory_location: '{INVENTORY.LOCATION}'

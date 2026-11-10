@@ -1,0 +1,7 @@
+.git
+var
+dist
+test-results
+**/__pycache__
+
+web/node_modules

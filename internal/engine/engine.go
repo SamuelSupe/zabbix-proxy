@@ -1,0 +1,723 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/GuanceCloud/cliutils/point"
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/native"
+	"zabbix-proxy/internal/store"
+)
+
+type compiledVersion struct {
+	revision int64
+	hash     string
+	plan     *executionPlan
+	snapshot *config.Snapshot
+	jsKeys   []string
+}
+type Engine struct {
+	javascript *native.JavaScriptRuntime
+	Store      *store.Store
+	eventClock func() time.Time
+	mu         sync.Mutex
+	versions   [2]compiledVersion
+}
+
+func Validate(s *config.Snapshot) error { _, err := buildPlan(s); return err }
+func (e *Engine) compiled(s *config.Snapshot) (*executionPlan, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.compileLocked(s)
+}
+func (e *Engine) compileLocked(s *config.Snapshot) (*executionPlan, error) {
+	for i, v := range e.versions {
+		if v.plan != nil && v.revision == s.Revision && v.hash == s.Hash {
+			if i == 1 {
+				e.versions[0], e.versions[1] = e.versions[1], e.versions[0]
+			}
+			return v.plan, nil
+		}
+	}
+	p, err := buildPlan(s)
+	if err != nil {
+		return nil, err
+	}
+	e.versions[1] = e.versions[0]
+	e.versions[0] = compiledVersion{revision: s.Revision, hash: s.Hash, plan: p}
+	var keys []string
+	for _, h := range s.Hosts {
+		for _, it := range h.Items {
+			for index, step := range it.Preprocessing {
+				if step.Type == "JAVASCRIPT" {
+					keys = append(keys, fmt.Sprintf("%d:%d", it.ID, index))
+				}
+			}
+		}
+	}
+	e.versions[0].jsKeys = keys
+	if e.javascript != nil {
+		e.javascript.Prune(append(append([]string(nil), keys...), e.versions[1].jsKeys...))
+	}
+	return p, nil
+}
+
+func (e *Engine) processingPlan(ctx context.Context, revision int64) (*config.Snapshot, *executionPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, v := range e.versions {
+		if v.snapshot != nil && v.revision == revision {
+			if i == 1 {
+				e.versions[0], e.versions[1] = e.versions[1], e.versions[0]
+			}
+			return v.snapshot, v.plan, nil
+		}
+	}
+	snap, err := e.Store.Snapshot(ctx, revision)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan, err := e.compileLocked(snap)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Cache only the private detached copy read from WAL, never a caller-owned
+	// snapshot passed to scheduling or validation. Published revisions are immutable.
+	e.versions[0].snapshot = snap
+	return snap, plan, nil
+}
+func (e *Engine) Schedule(ctx context.Context, snap *config.Snapshot, clock int64) error {
+	p, err := e.compiled(snap)
+	if err != nil {
+		return err
+	}
+	return e.Store.QueueCalculated(ctx, snap, p.calculated, clock)
+}
+func (e *Engine) Run(ctx context.Context) error {
+	defer e.Close()
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		err := e.processBatch(ctx)
+		if errors.Is(err, store.ErrComputationChanged) {
+			// A concurrent config publish or prune invalidated staged reads.
+			// Process one fresh input so repeated changes cannot starve the queue.
+			var in *store.Input
+			in, err = e.Store.Next(ctx)
+			if err == nil {
+				err = e.processOne(ctx, in)
+			}
+		}
+		if err == store.ErrEmpty {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(200 * time.Millisecond):
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+func (e *Engine) Process(ctx context.Context, in *store.Input) (store.Result, error) {
+	snap, plan, err := e.processingPlan(ctx, in.Revision)
+	if err != nil {
+		return store.Result{}, err
+	}
+	return e.process(ctx, in, snap, plan)
+}
+
+func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snapshot, plan *executionPlan) (store.Result, error) {
+	r := store.Result{State: map[string]string{}}
+	if in.Kind == "host-object" {
+		return e.hostObject(ctx, snap, in)
+	}
+	if in.Kind == "manual-close" {
+		return e.closeProblem(ctx, snap, in, r)
+	}
+	timer := in.Kind == "timer" || in.Kind == "" && in.Value.Key == "__proxy_timer__" && in.Value.Value == nil
+	target, ok := plan.targets[in.ItemID]
+	if !ok || snap.Hosts[target.host].Name != in.Host {
+		return r, fmt.Errorf("input %d host %s item %d references missing immutable configuration revision %d", in.ID, in.Host, in.ItemID, in.Revision)
+	}
+	h := &snap.Hosts[target.host]
+	it := &h.Items[target.item]
+	if snap.HostObjects != nil && config.Active(snap.HostObjects.Enabled) && (it.Mode == "active" || it.Mode == "passive") {
+		if err := e.observeHost(ctx, in, *it, &r); err != nil {
+			return r, err
+		}
+		if it.HostObjectItem {
+			return r, nil
+		}
+	}
+	get := func(k string) (string, error) {
+		if v, ok := r.State[k]; ok {
+			return v, nil
+		}
+		return e.readState(ctx, k)
+	}
+	var process func(config.Item, string, string) error
+	process = func(item config.Item, raw, problem string) error {
+		if !config.Active(item.Enabled) {
+			return nil
+		}
+		item.PreprocessingEpoch = snap.PreprocessingEpochs[item.ID]
+		value := raw
+		discard := false
+		ranPreprocessing := false
+		var err error
+		if problem != "" && in.Kind != "calculated" {
+			value, discard, problem, err = unsupportedValue(item, problem)
+			if err != nil {
+				problem = err.Error()
+			}
+		}
+		if problem == "" && !discard {
+			ranPreprocessing = true
+			value, discard, err = preprocessPipelineWithJS(ctx, item, value, in.Value.Clock, in.Value.NS, get, r.State, true, nil, e.scriptRuntime(item))
+			if err != nil {
+				problem = err.Error()
+			}
+		}
+		if item.Discovery != nil && problem == "" && !discard {
+			checkedAt := time.Now().Unix()
+			owner, graph := *h, snap
+			active, err := e.Store.ActiveSnapshotView(ctx)
+			if err != nil {
+				return err
+			}
+			if active.Hash == snap.Hash && active.Revision != snap.Revision {
+				for i := range active.Hosts {
+					current := &active.Hosts[i]
+					if current.Name == h.Name && config.HostIdentity(*current) == config.HostIdentity(*h) {
+						// Keep the sample's configuration and match only runtime identities
+						// against discoveries already committed by earlier queued inputs.
+						owner.Items, owner.Triggers, graph = current.Items, current.Triggers, active
+						break
+					}
+				}
+			}
+			discovered, discoveryErr := discover(&owner, item, value, in.Value.Clock, graph.Hosts, in.ID)
+			if discoveryErr != nil {
+				problem = discoveryErr.Error()
+			} else {
+				discovered.CheckedAt = checkedAt
+				discovered.ConfigHash = snap.Hash
+				if err := validateDiscovered(graph, discovered); err != nil {
+					problem = err.Error()
+				} else {
+					discovered.References = discoveryTriggerRefs
+					discovered.Recover = discoveryRecoveryOutputs
+					r.Discovery = discovered
+					problem = strings.Join(discovered.Errors, "; ")
+				}
+			}
+		}
+		stateKey := fmt.Sprintf("item:%d", item.ID)
+		stored, readErr := get(stateKey)
+		if readErr != nil {
+			return readErr
+		}
+		var old struct {
+			Error string
+			Fault string
+		}
+		if stored != "" {
+			if err := json.Unmarshal([]byte(stored), &old); err != nil {
+				return err
+			}
+		}
+		if problem != "" {
+			if !ranPreprocessing {
+				resetPreprocessing(item, r.State)
+			}
+			if old.Error != problem {
+				if old.Fault == "" {
+					old.Fault = stable("fault", h.Name, strconv.FormatInt(item.ID, 10), strconv.FormatInt(in.ID, 10))
+				}
+				o, err := event(in, h, item, "unsupported", "error", problem, old.Fault)
+				if err != nil {
+					return err
+				}
+				r.Outputs = append(r.Outputs, o)
+			}
+			old.Error = problem
+			encoded, _ := json.Marshal(old)
+			r.State[stateKey] = string(encoded)
+			return nil
+		}
+		if discard {
+			return nil
+		}
+		if old.Error != "" {
+			o, err := event(in, h, item, "recovered", "ok", "Item collection recovered", old.Fault)
+			if err != nil {
+				return err
+			}
+			r.Outputs = append(r.Outputs, o)
+		}
+		r.State[stateKey] = ""
+		if item.Discovery != nil {
+			return nil
+		}
+		if err := e.updateInventory(snap, h, item, value, &r); err != nil {
+			return err
+		}
+		sampleValue := store.Sample{ItemID: item.ID, Clock: in.Value.Clock, NS: in.Value.NS, Value: value, Type: item.ValueType}
+		if item.ValueType == "log" {
+			sampleValue.Log = &store.LogMetadata{Source: in.Value.Source, Severity: in.Value.Severity, EventID: in.Value.EventID, Timestamp: in.Value.Timestamp}
+		}
+		r.History = append(r.History, sampleValue)
+		if err := e.accumulateTrend(ctx, item, sampleValue, &r); err != nil {
+			return err
+		}
+		o, err := sample(in, h, item, value)
+		if err != nil {
+			return err
+		}
+		r.Outputs = append(r.Outputs, o)
+		for _, dep := range plan.dependents[item.ID] {
+			if err := process(dep, value, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if in.Kind == "calculated" {
+		r.State[fmt.Sprintf("calculated:queued:%d", it.ID)] = ""
+		tree := plan.formulas[it.ID]
+		if tree == nil {
+			return r, fmt.Errorf("missing compiled calculated item")
+		}
+		value := tree.eval(func(fn string, args []string) val { return e.function(ctx, snap, h, in, &r, fn, args) })
+		problem, raw := "", ""
+		if !value.known || value.str || value.vector || math.IsNaN(value.n) || math.IsInf(value.n, 0) {
+			problem = "calculated expression cannot be evaluated"
+		} else {
+			raw = valueString(value)
+		}
+		if err := process(*it, raw, problem); err != nil {
+			return r, err
+		}
+	}
+	if in.Kind == "internal" {
+		r.State[fmt.Sprintf("calculated:queued:%d", it.ID)] = ""
+	}
+	if in.Value.Value != nil {
+		problem := ""
+		if in.Value.State != 0 {
+			problem = *in.Value.Value
+		}
+		if err := process(*it, *in.Value.Value, problem); err != nil {
+			return r, err
+		}
+	}
+	for _, tp := range plan.triggers {
+		if !config.Active(tp.trigger.Enabled) {
+			continue
+		}
+		changed := len(tp.refs) == 0
+		for _, sample := range r.History {
+			if tp.refs[sample.ItemID] {
+				changed = true
+			}
+		}
+		for id := range tp.refs {
+			if _, ok := r.State[fmt.Sprintf("item:%d", id)]; ok {
+				changed = true
+			}
+		}
+		if !changed && !(tp.timer && timer) {
+			continue
+		}
+		retired, err := e.Store.TriggerRetired(ctx, in, tp.stateHost, tp.trigger.ID)
+		if err != nil {
+			return r, err
+		}
+		if retired {
+			continue
+		}
+		if len(tp.trendWindows) > 0 {
+			if !timer {
+				continue
+			}
+			var token strings.Builder
+			for _, window := range tp.trendWindows {
+				start, end, err := trendWindow(window, in.Value.Clock, h.Timezone)
+				if err != nil {
+					return r, err
+				}
+				fmt.Fprintf(&token, "%d:%d;", start, end)
+			}
+			key := "trendeval:" + tp.stateHost + ":" + tp.trigger.ID + ":" + stable(tp.trigger.Expression, tp.trigger.Recovery, h.Timezone)
+			previous, err := get(key)
+			if err != nil {
+				return r, err
+			}
+			if previous == token.String() {
+				continue
+			}
+			r.State[key] = token.String()
+		}
+		blocked := false
+		for _, dep := range tp.dependencies {
+			raw, err := get(dep)
+			if err != nil {
+				return r, err
+			}
+			var state triggerState
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &state); err != nil {
+					return r, err
+				}
+			}
+			if state.Problem && !state.Unknown {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		var owner *config.Host
+		for i := range snap.Hosts {
+			if snap.Hosts[i].Name == tp.host {
+				owner = &snap.Hosts[i]
+				break
+			}
+		}
+		if err := e.trigger(ctx, snap, owner, tp, in, &r); err != nil {
+			return r, err
+		}
+	}
+	if err := e.correlate(ctx, snap, in, &r); err != nil {
+		return r, err
+	}
+	retained := r.History[:0]
+	for _, sample := range r.History {
+		if !plan.noHistory[sample.ItemID] {
+			retained = append(retained, sample)
+		}
+	}
+	r.History = retained
+	return r, nil
+}
+func stable(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:16])
+}
+func encode(category, name string, kvs point.KVs, ts int64) (store.Output, error) {
+	enc := point.GetEncoder(point.WithEncEncoding(point.Protobuf))
+	defer point.PutEncoder(enc)
+	opts := []point.Option{point.WithTimestamp(ts)}
+	if category == "object" {
+		opts = append(point.DefaultObjectOptions(), opts...)
+	}
+	b, err := enc.Encode([]*point.Point{point.NewPoint(name, kvs, opts...)})
+	if err != nil {
+		return store.Output{}, err
+	}
+	var out []byte
+	for _, v := range b {
+		out = append(out, v...)
+	}
+	return store.Output{Category: category, Payload: out}, nil
+}
+func tags(h *config.Host, it config.Item) point.KVs {
+	m := config.MergeTags(h.Tags, it.Tags).PointTags()
+	m["host"] = h.Name
+	m["item_key"] = it.Key
+	return point.NewTags(m)
+}
+func sample(in *store.Input, h *config.Host, it config.Item, value string) (store.Output, error) {
+	if it.ValueType == "log" {
+		return logSample(in, h, it, value)
+	}
+	if it.ValueType != "float" && it.ValueType != "uint" {
+		return event(in, h, it, "value", "info", value, "")
+	}
+	kvs := tags(h, it)
+	field := it.Field
+	if field == "" {
+		field = "value_" + it.ValueType
+	}
+	if it.ValueType == "float" {
+		n, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return store.Output{}, err
+		}
+		kvs = kvs.Add(field, n)
+	} else {
+		n, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			return store.Output{}, err
+		}
+		kvs = kvs.Add(field, n)
+	}
+	name := it.Measurement
+	if name == "" {
+		name = "zabbix_agent"
+	}
+	return encode("metric", name, kvs, in.Value.Clock*1e9+in.Value.NS)
+}
+func event(in *store.Input, h *config.Host, it config.Item, kind, status, message, fault string) (store.Output, error) {
+	id := stable(h.Name, strconv.FormatInt(in.ID, 10), strconv.FormatInt(it.ID, 10), kind)
+	kvs := tags(h, it).AddTag("df_source", "zabbix").AddTag("event_kind", kind).AddTag("df_status", status).AddTag("df_sub_status", status).AddTag("df_event_id", id).Add("df_title", it.Name).Add("df_message", message)
+	if fault != "" {
+		kvs = kvs.AddTag("df_fault_id", fault)
+	}
+	if in.Value.Source != "" {
+		kvs = kvs.Add("zabbix_log_source", in.Value.Source)
+	}
+	if in.Value.EventID != 0 {
+		kvs = kvs.Add("zabbix_logeventid", in.Value.EventID)
+	}
+	if in.Value.Timestamp != 0 {
+		kvs = kvs.Add("zabbix_log_timestamp", in.Value.Timestamp)
+	}
+	kvs = kvs.Add("zabbix_severity", int64(in.Value.Severity))
+	out, err := encode("keyevent", "event", kvs, in.Value.Clock*1e9+in.Value.NS)
+	if kind == "unsupported" || kind == "recovered" {
+		out.Stream = stable("item", config.HostIdentity(*h), strconv.FormatInt(it.ID, 10))
+	}
+	return out, err
+}
+
+type triggerState struct {
+	Unknown    bool
+	Problem    bool
+	Fault      string
+	Faults     []string               `json:",omitempty"`
+	FaultTags  map[string]config.Tags `json:",omitempty"`
+	FaultNames map[string]string      `json:",omitempty"`
+}
+
+func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result) error {
+	t := tp.trigger
+	tree := tp.expression
+	key := "trigger:" + config.HostIdentity(*h) + ":" + t.ID
+	raw, err := e.readState(ctx, key)
+	if err != nil {
+		return err
+	}
+	var prev triggerState
+	if raw != "" {
+		if err = json.Unmarshal([]byte(raw), &prev); err != nil {
+			return err
+		}
+	}
+	call := func(fn string, args []string) val {
+		if fn == "trigger_value" {
+			// The pinned 7.4 server leaves the legacy macro as text (ZBXNEXT-10832).
+			if h.SemanticsVersion == "7.4" {
+				return textValue("{TRIGGER.VALUE}")
+			}
+			return boolean(prev.Problem)
+		}
+		return e.function(ctx, s, h, in, r, fn, args)
+	}
+	v := tree.eval(call)
+	if !v.known || v.str || math.IsNaN(v.n) || math.IsInf(v.n, 0) {
+		prev.Unknown = true
+		b, _ := json.Marshal(prev)
+		r.State[key] = string(b)
+		return nil
+	}
+	problem := v.n != 0
+	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.RecoveryMode == "NONE" {
+		return nil
+	}
+	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.Recovery != "" && (t.RecoveryMode == "" || t.RecoveryMode == "RECOVERY_EXPRESSION") {
+		v = tp.recovery.eval(call)
+		if !v.known || v.str || v.vector {
+			prev.Unknown = true
+			b, _ := json.Marshal(prev)
+			r.State[key] = string(b)
+			return nil
+		}
+		if v.n == 0 {
+			return nil
+		}
+	}
+	if problem == prev.Problem && !(problem && t.EventMode == "MULTIPLE") && !(!problem && len(prev.Faults) > 0 && t.CorrelationMode == "TAG_VALUE") {
+		if prev.Unknown {
+			prev.Unknown = false
+			b, _ := json.Marshal(prev)
+			r.State[key] = string(b)
+		}
+		return nil
+	}
+	state := triggerState{Problem: problem, Fault: prev.Fault, Faults: append([]string(nil), prev.Faults...), FaultTags: prev.FaultTags, FaultNames: prev.FaultNames}
+	if len(state.Faults) == 0 && prev.Problem && prev.Fault != "" {
+		state.Faults = []string{prev.Fault}
+	}
+	id := stable(strconv.FormatInt(in.ID, 10), h.Name, t.ID, fmt.Sprint(problem))
+	values, err := e.eventValues(ctx, s, h, tp, in, r, id)
+	if err != nil {
+		return err
+	}
+	t.Tags, err = e.eventTags(s, h, tp, values)
+	if err != nil {
+		return err
+	}
+	t.EventName, err = e.eventName(ctx, s, h, tp, in, r, values)
+	if err != nil {
+		return err
+	}
+	if problem {
+		state.Fault = id
+		state.Faults = append(state.Faults, id)
+		if state.FaultTags == nil {
+			state.FaultTags = map[string]config.Tags{}
+		}
+		state.FaultTags[id] = t.Tags
+		if state.FaultNames == nil {
+			state.FaultNames = map[string]string{}
+		}
+		state.FaultNames[id] = t.EventName
+	}
+	if problem {
+		o, err := triggerOutput(h, t, id, state.Fault, true, in.Value.Clock*1e9+in.Value.NS, "")
+		if err != nil {
+			return err
+		}
+		r.Outputs = append(r.Outputs, o)
+		if len(s.Correlations) > 0 {
+			groups := append([]string(nil), h.Groups...)
+			for _, ref := range tp.eventRefs {
+				owner, _, ok := strings.Cut(strings.TrimPrefix(ref, "/"), "/")
+				if !ok {
+					continue
+				}
+				for _, host := range s.Hosts {
+					if host.Name == owner {
+						groups = append(groups, host.Groups...)
+					}
+				}
+			}
+			r.ProblemEvents = append(r.ProblemEvents, store.ProblemEvent{Host: h.Name, Trigger: t, Fault: id, Groups: groups})
+		}
+	} else {
+		remaining := []string{}
+		for _, fault := range state.Faults {
+			if t.CorrelationMode == "TAG_VALUE" {
+				old, exists := state.FaultTags[fault][t.CorrelationTag]
+				current, present := t.Tags[t.CorrelationTag]
+				if !exists || !present || !tagsIntersect(old, current) {
+					remaining = append(remaining, fault)
+					continue
+				}
+			}
+			delete(state.FaultTags, fault)
+			delete(state.FaultNames, fault)
+			recoveryID := stable(id, fault)
+			o, err := triggerOutput(h, t, recoveryID, fault, false, in.Value.Clock*1e9+in.Value.NS, "")
+			if err != nil {
+				return err
+			}
+			r.Outputs = append(r.Outputs, o)
+		}
+		state.Faults = remaining
+	}
+	b, _ := json.Marshal(state)
+	r.State[key] = string(b)
+	return nil
+}
+
+func triggerOutput(h *config.Host, t config.Trigger, id, fault string, problem bool, ts int64, reason string, correlation ...correlationLink) (store.Output, error) {
+	status, kind := "ok", "trigger_recovery"
+	if problem {
+		status = []string{"info", "info", "warning", "error", "critical", "fatal"}[t.Severity]
+		kind = "trigger_problem"
+	}
+	eventTags := t.Tags.PointTags()
+	kvs := point.NewTags(eventTags).AddTag("host", h.Name).AddTag("df_source", "zabbix").AddTag("event_kind", kind).AddTag("trigger_id", t.ID).AddTag("df_status", status).AddTag("df_sub_status", status).AddTag("df_event_id", id).AddTag("df_fault_id", fault).AddTag("df_monitor_checker_event_ref", stable(config.HostIdentity(*h), t.ID)).Add("df_title", func() string {
+		if t.EventName != "" {
+			return t.EventName
+		}
+		return t.Name
+	}()).Add("df_message", t.Expression).Add("zabbix_severity", int64(t.Severity))
+	if len(correlation) > 0 {
+		link := correlation[0]
+		kvs = kvs.AddTag("zabbix_correlation_id", link.RuleID).AddTag("zabbix_correlation_event_id", link.CauseID).Add("zabbix_correlation_name", link.Name)
+	}
+	if reason != "" {
+		kvs = kvs.Add("zabbix_recovery_reason", reason)
+	}
+	o, err := encode("keyevent", "event", kvs, ts)
+	o.Stream = stable("trigger", config.HostIdentity(*h), t.ID)
+	o.TriggerHost = config.HostIdentity(*h)
+	o.TriggerID = t.ID
+	return o, err
+}
+func discoveryRecoveryOutputs(clock int64, triggers []store.RetiredTrigger) ([]store.Output, error) {
+	var outputs []store.Output
+	for _, retired := range triggers {
+		var state triggerState
+		if retired.State != "" {
+			if err := json.Unmarshal([]byte(retired.State), &state); err != nil {
+				return nil, err
+			}
+		}
+		if state.Problem || len(state.Faults) > 0 {
+			faults := state.Faults
+			if len(faults) == 0 {
+				faults = []string{state.Fault}
+			}
+			for _, fault := range faults {
+				trigger := retired.Trigger
+				if tags, ok := state.FaultTags[fault]; ok {
+					trigger.Tags = tags
+				}
+				if name, ok := state.FaultNames[fault]; ok {
+					trigger.EventName = name
+				}
+				out, err := triggerOutput(&retired.Host, trigger, stable("lld-expired", retired.Host.Name, trigger.ID, fault), fault, false, clock*1e9, "discovery resource deleted")
+				if err != nil {
+					return nil, err
+				}
+				outputs = append(outputs, out)
+			}
+		}
+	}
+	return outputs, nil
+}
+
+func (e *Engine) scriptRuntime(item config.Item) *native.JavaScriptRuntime {
+	for _, step := range item.Preprocessing {
+		if step.Type == "JAVASCRIPT" {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if e.javascript == nil {
+				e.javascript = native.NewJavaScriptRuntime()
+			}
+			return e.javascript
+		}
+	}
+	return nil
+}
+func (e *Engine) Close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.javascript != nil {
+		e.javascript.Close()
+		e.javascript = nil
+	}
+}

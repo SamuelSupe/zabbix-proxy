@@ -1,0 +1,31 @@
+# STL uses local hourly trends. Configuration sync does not import Server history.
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/stl-coverage
+semantics_version: '7.4'
+timezone: Asia/Singapore
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+hosts:
+  - host: example-agent
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: system.cpu.load[all,avg1]
+        mode: active
+        value_type: float
+        delay: 30s
+        history: 7d
+        trends: 365d
+      - key: cpu.anomaly_rate
+        mode: calculated
+        value_type: float
+        delay: 1h
+        formula: 'trendstl(//system.cpu.load[all,avg1],14d:now/h,1d,1d)'
+    triggers:
+      - id: cpu-stl-anomalies
+        name: CPU seasonal anomalies
+        # Adjust the minimum observation count for the deployment's warm-up policy.
+        expression: 'trendcount(//system.cpu.load[all,avg1],14d:now/h)>1000 and trendstl(//system.cpu.load[all,avg1],14d:now/h,1d,1d)>0.2'
+        event_name: 'CPU anomaly rate {FUNCTION.VALUE2} at {TIME}'
+        severity: 2

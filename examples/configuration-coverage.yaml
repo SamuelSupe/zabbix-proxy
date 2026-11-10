@@ -1,0 +1,67 @@
+# Start cmd/mock-dataway on :8080 and create token.example before running.
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/configuration-coverage
+semantics_version: '7.4'
+timezone: Asia/Shanghai
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+templates:
+  - name: Base Agent
+    tags:
+      role: [base, shared]
+    items:
+      - key: agent.ping
+        mode: active
+        value_type: uint
+        delay: 30s
+  - name: Extra Agent
+    items:
+      - key: system.uptime
+        mode: active
+        value_type: uint
+        delay: 60s
+hosts:
+  - host: example-agent
+    name: Example Agent
+    allowed_ips: [127.0.0.1]
+    templates: [Base Agent]
+    tags:
+      role: [host, shared]
+    items:
+      - key: scheduled.constant
+        mode: calculated
+        value_type: uint
+        formula: '7'
+        delay: '0;s/10'
+      - key: discover.hosts
+        mode: active
+        value_type: text
+        discovery:
+          lifetime: 1d
+          host_prototypes:
+            - id: child
+              configuration:
+                host: child-{#NAME}
+                templates: [Base Agent]
+                tags:
+                  role: discovered
+          overrides:
+            - name: Add agent template
+              step: '1'
+              operations:
+                - operationobject: HOST_PROTOTYPE
+                  operator: LIKE
+                  value: child-
+                  optemplate: [{name: Extra Agent}]
+                  opinventory: {inventory_mode: AUTOMATIC}
+                  optag: [{tag: role, value: '{#NAME}'}]
+    triggers:
+      - id: agent-alive
+        name: Agent value
+        event_name: 'Agent {HOST.NAME}: {ITEM.VALUE}; double={?last(//agent.ping)*2}'
+        expression: last(//agent.ping)>0
+        severity: 1
+        tags:
+          role: [problem, shared]

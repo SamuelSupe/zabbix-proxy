@@ -1,0 +1,26 @@
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ./var/identity-migration
+host_objects:
+  enabled: false
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: ./dataway-token
+hosts:
+  - host: new-name
+    previous_host: old-name
+    source_id: business-host-001
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: discover
+        value_type: text
+        discovery:
+          lifetime: 1h
+          item_prototypes:
+            - key: new.sensor[{#ID}]
+              previous_key: old.sensor[{#ID}]
+              value_type: uint
+          trigger_prototypes:
+            - id: sensor-problem
+              name: Sensor {#ID} is high
+              expression: last(/new-name/new.sensor[{#ID}])>10

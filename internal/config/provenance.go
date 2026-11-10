@@ -1,0 +1,350 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Source struct {
+	Format  string `json:"format,omitempty"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	Digest  string `json:"digest,omitempty"`
+}
+type Location struct {
+	Source Source `json:"source"`
+	Path   string `json:"path"`
+	Line   int    `json:"line,omitempty"`
+}
+type Metadata struct {
+	Fields map[string][]Location `json:"fields"`
+}
+type ObjectOrigin struct {
+	Kind   string                `json:"kind"`
+	Host   string                `json:"host,omitempty"`
+	Key    string                `json:"key"`
+	Fields map[string][]Location `json:"fields"`
+}
+
+func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+func capture(n *yaml.Node, strict bool, target any) (*Metadata, error) {
+	if n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	if strict {
+		if err := knownFields(n, reflect.TypeOf(target).Elem()); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.Decode(target); err != nil {
+		return nil, err
+	}
+	m := &Metadata{Fields: map[string][]Location{}}
+	allowed := map[string]bool{}
+	t := reflect.TypeOf(target).Elem()
+	for i := 0; i < t.NumField(); i++ {
+		tag := strings.Split(t.Field(i).Tag.Get("yaml"), ",")[0]
+		if tag != "-" && tag != "" {
+			allowed[tag] = true
+		}
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key, v := n.Content[i], n.Content[i+1]
+		if key.Value == "<<" {
+			var nodes []*yaml.Node
+			if v.Kind == yaml.SequenceNode {
+				nodes = v.Content
+			} else {
+				nodes = []*yaml.Node{v}
+			}
+			for _, node := range nodes {
+				if node.Kind == yaml.AliasNode {
+					node = node.Alias
+				}
+				for j := 0; j+1 < len(node.Content); j += 2 {
+					field := node.Content[j]
+					if _, exists := m.Fields[field.Value]; !exists {
+						m.Fields[field.Value] = []Location{{Line: field.Line}}
+					}
+				}
+			}
+			continue
+		}
+		if strict && !allowed[key.Value] {
+			return nil, fmt.Errorf("line %d: unknown field %s", key.Line, key.Value)
+		}
+		m.Fields[key.Value] = []Location{{Line: key.Line}}
+		if v.Kind == yaml.MappingNode && (key.Value == "macros" || key.Value == "tags" || key.Value == "inventory") {
+			for j := 0; j+1 < len(v.Content); j += 2 {
+				m.Fields[key.Value+"."+v.Content[j].Value] = []Location{{Line: v.Content[j].Line}}
+			}
+		}
+	}
+	return m, nil
+}
+func (c *Config) UnmarshalYAML(n *yaml.Node) error {
+	type plain Config
+	var p plain
+	m, e := capture(n, true, &p)
+	*c = Config(p)
+	c.Meta = m
+	return e
+}
+func (h *Host) UnmarshalYAML(n *yaml.Node) error {
+	type plain Host
+	var p plain
+	m, e := capture(n, true, &p)
+	*h = Host(p)
+	h.Meta = m
+	return e
+}
+func (t *Template) UnmarshalYAML(n *yaml.Node) error {
+	type plain Template
+	var p plain
+	m, e := capture(n, true, &p)
+	*t = Template(p)
+	t.Meta = m
+	return e
+}
+func (i *Item) UnmarshalYAML(n *yaml.Node) error {
+	type plain Item
+	var p plain
+	m, e := capture(n, true, &p)
+	*i = Item(p)
+	i.Meta = m
+	return e
+}
+func (t *Trigger) UnmarshalYAML(n *yaml.Node) error {
+	type plain Trigger
+	var p plain
+	m, e := capture(n, true, &p)
+	*t = Trigger(p)
+	t.Meta = m
+	return e
+}
+func (d *Discovery) UnmarshalYAML(n *yaml.Node) error {
+	type plain Discovery
+	var p plain
+	m, e := capture(n, true, &p)
+	*d = Discovery(p)
+	d.Meta = m
+	return e
+}
+func (h *exportHost) UnmarshalYAML(n *yaml.Node) error {
+	type plain exportHost
+	var p plain
+	m, e := capture(n, false, &p)
+	*h = exportHost(p)
+	h.Meta = m
+	return e
+}
+func (i *exportItem) UnmarshalYAML(n *yaml.Node) error {
+	type plain exportItem
+	var p plain
+	m, e := capture(n, false, &p)
+	*i = exportItem(p)
+	i.Meta = m
+	return e
+}
+func (t *exportTrigger) UnmarshalYAML(n *yaml.Node) error {
+	type plain exportTrigger
+	var p plain
+	m, e := capture(n, false, &p)
+	*t = exportTrigger(p)
+	t.Meta = m
+	return e
+}
+
+func bind(m *Metadata, source Source, path string) {
+	if m == nil {
+		return
+	}
+	for field, refs := range m.Fields {
+		for i := range refs {
+			refs[i].Source = source
+			if source.Format == "xml" {
+				refs[i].Line = 0
+			}
+			refs[i].Path = path + "." + field
+		}
+		m.Fields[field] = refs
+	}
+}
+func bindItem(it *Item, source Source, path string) {
+	bind(it.Meta, source, path)
+	if d := it.Discovery; d != nil {
+		bind(d.Meta, source, path+".discovery")
+		for i := range d.Prototypes {
+			bindItem(&d.Prototypes[i], source, fmt.Sprintf("%s.discovery.item_prototypes[%d]", path, i))
+		}
+		for i := range d.Triggers {
+			bind(d.Triggers[i].Meta, source, fmt.Sprintf("%s.discovery.trigger_prototypes[%d]", path, i))
+		}
+	}
+}
+func (c *Config) bindSource(source Source) {
+	c.Sources = append(c.Sources, source)
+	bind(c.Meta, source, "config")
+	for i := range c.Hosts {
+		h := &c.Hosts[i]
+		path := fmt.Sprintf("hosts[%d]", i)
+		bind(h.Meta, source, path)
+		for j := range h.AgentInterfaces {
+			bind(h.AgentInterfaces[j].Meta, source, fmt.Sprintf("%s.agent_interfaces[%d]", path, j))
+		}
+		for j := range h.SNMPInterfaces {
+			bind(h.SNMPInterfaces[j].Meta, source, fmt.Sprintf("%s.snmp_interfaces[%d]", path, j))
+		}
+		for j := range h.Items {
+			bindItem(&h.Items[j], source, fmt.Sprintf("%s.items[%d]", path, j))
+		}
+		for j := range h.Triggers {
+			bind(h.Triggers[j].Meta, source, fmt.Sprintf("%s.triggers[%d]", path, j))
+		}
+	}
+	for i := range c.Templates {
+		t := &c.Templates[i]
+		path := fmt.Sprintf("templates[%d]", i)
+		bind(t.Meta, source, path)
+		for j := range t.Items {
+			bindItem(&t.Items[j], source, fmt.Sprintf("%s.items[%d]", path, j))
+		}
+		for j := range t.Triggers {
+			bind(t.Triggers[j].Meta, source, fmt.Sprintf("%s.triggers[%d]", path, j))
+		}
+	}
+}
+func mergeMeta(a, b *Metadata) *Metadata {
+	if a == nil && b == nil {
+		return nil
+	}
+	out := &Metadata{Fields: map[string][]Location{}}
+	for _, m := range []*Metadata{a, b} {
+		if m != nil {
+			for k, v := range m.Fields {
+				out.Fields[k] = append(out.Fields[k], v...)
+			}
+		}
+	}
+	return out
+}
+func mappedMeta(m *Metadata, rename map[string]string) *Metadata {
+	if m == nil {
+		return nil
+	}
+	out := &Metadata{Fields: map[string][]Location{}}
+	keys := make([]string, 0, len(m.Fields))
+	for key := range m.Fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := m.Fields[k]
+		key := k
+		if n, ok := rename[k]; ok {
+			key = n
+		}
+		out.Fields[key] = append(out.Fields[key], v...)
+	}
+	return out
+}
+func (c *Config) Unchanged() error {
+	var paths []string
+	for path := range c.Files {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		b, e := ReadSourceFile(path)
+		if e != nil {
+			return fmt.Errorf("configuration source unavailable during preparation: %w", e)
+		}
+		if digest(b) != c.Files[path] {
+			return fmt.Errorf("configuration source changed during preparation: %s", path)
+		}
+	}
+	return nil
+}
+
+// ExpandHost exposes inheritance before value compilation for source inspection.
+func (c *Config) ExpandHost(h Host) (Host, error) {
+	expanded, err := c.expandHost(h)
+	if err != nil {
+		return h, err
+	}
+	if expanded.SemanticsVersion == "" {
+		expanded.SemanticsVersion, err = c.semanticProfile()
+		if err != nil {
+			return h, err
+		}
+	}
+	expanded.Timezone = c.Timezone
+	if expanded.Timezone == "" {
+		expanded.Timezone = "UTC"
+	}
+	cache := map[string]string{}
+	if err = c.resolveSecrets(&expanded, cache); err != nil {
+		return h, err
+	}
+	if err = c.prepareHostPrototypes(&expanded, cache, 0); err != nil {
+		return h, err
+	}
+	return expanded, nil
+}
+
+func knownFields(n *yaml.Node, t reflect.Type) error {
+	if n.Kind == yaml.AliasNode {
+		return knownFields(n.Alias, t)
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() == reflect.Slice {
+		for _, child := range n.Content {
+			if err := knownFields(child, t.Elem()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if t.Kind() != reflect.Struct || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	fields := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := strings.Split(f.Tag.Get("yaml"), ",")[0]
+		if tag != "" && tag != "-" {
+			fields[tag] = f.Type
+		}
+	}
+	unmarshal := reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key, value := n.Content[i].Value, n.Content[i+1]
+		if key == "<<" {
+			continue
+		}
+		field, ok := fields[key]
+		if !ok {
+			return fmt.Errorf("line %d: unknown field %s", n.Content[i].Line, key)
+		}
+		base := field
+		for base.Kind() == reflect.Pointer || base.Kind() == reflect.Slice {
+			base = base.Elem()
+		}
+		if reflect.PointerTo(base).Implements(unmarshal) {
+			continue
+		}
+		if err := knownFields(value, field); err != nil {
+			return err
+		}
+	}
+	return nil
+}

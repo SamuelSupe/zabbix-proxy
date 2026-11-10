@@ -1,0 +1,3 @@
+FROM golang:1.26.7-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev libcurl4-openssl-dev libpcre2-dev libxml2-dev duktape-dev libsnmp-dev snmp snmpd pkg-config && rm -rf /var/lib/apt/lists/*
+WORKDIR /src

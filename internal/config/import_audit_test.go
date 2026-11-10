@@ -1,0 +1,243 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestImportedAgentInterfacesKeepBindingsAndLocalOverrides(t *testing.T) {
+	for _, version := range []string{"6.0", "7.0", "7.4"} {
+		c := &Config{}
+		body := fmt.Sprintf(`{"zabbix_export":{"version":%q,"hosts":[{"host":"h","interfaces":[{"interface_ref":"if1","type":"AGENT","default":"YES","ip":"192.0.2.1"},{"interface_ref":"if2","type":"AGENT","default":"NO","useip":"NO","dns":"secondary.example","port":"10051"}],"items":[{"key":"main","type":"ZABBIX_PASSIVE"},{"key":"second","type":"ZABBIX_PASSIVE","interface_ref":"if2"},{"key":"zabbix[host,agent,available]","type":"INTERNAL"}],"discovery_rules":[{"key":"lld","type":"ZABBIX_PASSIVE","interface_ref":"if2","item_prototypes":[{"key":"prototype[{#N}]","type":"ZABBIX_PASSIVE","interface_ref":"if2"}]}]}]}}`, version)
+		if err := c.ImportBytes([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		local := filepath.Join(t.TempDir(), "local.yaml")
+		os.WriteFile(local, []byte("host_objects: {enabled: false}\ndataway: {url: http://127.0.0.1:9}\nhosts:\n- host: h\n  allowed_ips: [127.0.0.1]\n  agent_interfaces:\n  - {id: if2, address: '192.0.2.22:10052'}\n"), 0600)
+		overlay, err := Read(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := Merge(c, overlay).Compile()
+		if err != nil {
+			t.Fatal(version, err)
+		}
+		h := snap.Hosts[0]
+		if h.Address != "192.0.2.1:10050" || len(h.AgentInterfaces) != 2 {
+			t.Fatal(h)
+		}
+		for _, it := range h.Items {
+			if it.Mode != "passive" {
+				continue
+			}
+			a, err := AgentForItem(h, it)
+			want := "192.0.2.22:10052"
+			if it.Key == "main" {
+				want = "192.0.2.1:10050"
+			}
+			if err != nil || a.Address != want {
+				t.Fatal(version, it, a, err)
+			}
+			if it.Discovery != nil && it.Discovery.Prototypes[0].AgentInterface != "if2" {
+				t.Fatal(it)
+			}
+		}
+		c.Hosts[0].Allowed = []string{"127.0.0.1"}
+		c.Hosts[0].Address = "192.0.2.99:10050"
+		snap, err = c.Compile()
+		if err != nil || snap.Hosts[0].AgentInterfaces[0].Address != "192.0.2.99:10050" {
+			t.Fatal(snap, err)
+		}
+		c.Hosts[0].Items[0].AgentInterface = "missing"
+		if _, err = c.Compile(); err == nil {
+			t.Fatal("dangling Agent interface was accepted")
+		}
+	}
+}
+
+func TestExportedInterfaceOmittedDefaultsRemainUsable(t *testing.T) {
+	for _, version := range []string{"6.0", "7.0", "7.4"} {
+		c := &Config{}
+		body := fmt.Sprintf(`{"zabbix_export":{"version":%q,"hosts":[{"host":"h","interfaces":[{"interface_ref":"if1"}],"items":[{"key":"agent.ping","type":"ZABBIX_PASSIVE","interface_ref":"if1"}]}]}}`, version)
+		if err := c.ImportBytes([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		c.Hosts[0].Allowed = []string{"127.0.0.1"}
+		snap, err := c.Compile()
+		if err != nil || snap.Hosts[0].Address != "127.0.0.1:10050" {
+			t.Fatal(version, snap, err)
+		}
+		body = strings.Replace(body, `"interface_ref":"if1"}`, `"interface_ref":"if1","ip":""}`, 1)
+		c = &Config{}
+		if err := c.ImportBytes([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		c.Hosts[0].Allowed = []string{"127.0.0.1"}
+		if _, err := c.Compile(); err == nil {
+			t.Fatal("explicit empty endpoint became a default address")
+		}
+	}
+}
+
+func TestItemExportDefaultsPreserveRetentionAndDependentScheduling(t *testing.T) {
+	for _, version := range []string{"6.0", "7.0", "7.4"} {
+		t.Run(version, func(t *testing.T) {
+			c := &Config{}
+			err := c.ImportBytes([]byte(`zabbix_export:
+  version: '` + version + `'
+  hosts:
+    - host: h
+      items:
+        - {name: master, key: master, type: ZABBIX_ACTIVE}
+        - {name: dependent, key: dependent, type: DEPENDENT, master_item: {key: master}}
+        - {name: no-history, key: no-history, type: ZABBIX_ACTIVE, history: '0'}
+      discovery_rules:
+        - name: rows
+          key: rows
+          type: ZABBIX_ACTIVE
+          item_prototypes:
+            - {name: 'raw {#ID}', key: 'raw[{#ID}]', type: ZABBIX_ACTIVE}
+            - {name: 'scaled {#ID}', key: 'scaled[{#ID}]', type: DEPENDENT, master_item: {key: 'raw[{#ID}]'}}
+`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Hosts[0].Allowed = []string{"127.0.0.1"}
+			snap, err := c.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			history := "31d"
+			if version == "6.0" {
+				history = "90d"
+			}
+			for _, it := range snap.Hosts[0].Items {
+				if it.Key == "no-history" {
+					if it.History != "0" {
+						t.Fatal(it)
+					}
+					continue
+				}
+				check := func(item Item) {
+					t.Helper()
+					if item.History != history || item.Mode == "dependent" && item.Delay != "0" || item.Mode == "active" && item.Delay != "1m" {
+						t.Fatal(item)
+					}
+				}
+				check(it)
+				if it.Discovery != nil {
+					for _, proto := range it.Discovery.Prototypes {
+						check(proto)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestInventoryExportDefaultsRespectSourceVersionAndPrototypeOwner(t *testing.T) {
+	for _, version := range []string{"6.0", "7.0", "7.4"} {
+		c := &Config{}
+		body := fmt.Sprintf(`{"zabbix_export":{"version":%q,"hosts":[{"host":"h","inventory":{"name":"seed"},"discovery_rules":[{"key":"lld","type":"ZABBIX_ACTIVE","host_prototypes":[{"host":"child"}]}]}],"templates":[{"template":"T","discovery_rules":[{"key":"lld","type":"ZABBIX_ACTIVE","host_prototypes":[{"host":"child"}]}]}]}}`, version)
+		if err := c.ImportBytes([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		c.Hosts[0].Allowed = []string{"127.0.0.1"}
+		s, err := c.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "MANUAL"
+		if version == "7.4" {
+			want = "DISABLED"
+		}
+		if s.Hosts[0].InventoryMode != want {
+			t.Fatal(version, s.Hosts[0].InventoryMode, want)
+		}
+		if mode := c.Templates[0].Items[0].Discovery.Hosts[0].Host.InventoryMode; mode != "" {
+			t.Fatal("template prototype default changed", version, mode)
+		}
+		if mode := c.Hosts[0].Items[0].Discovery.Hosts[0].Host.InventoryMode; version != "7.4" && mode != "MANUAL" {
+			t.Fatal("host prototype default missing", version, mode)
+		}
+	}
+}
+
+func TestInventoryValueMapsAndWizardMetadataAcrossExportFormats(t *testing.T) {
+	for format, body := range map[string]string{
+		"json": `{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","inventory_mode":"AUTOMATIC","inventory":{"name":"seed","os":"Linux"},"macros":[{"macro":"{$X}","value":"1","config":{"type":"TEXT","label":"Setup"}}],"valuemaps":[{"name":"States","mappings":[{"value":"1","newvalue":"Up"}]}],"items":[{"key":"k","type":"ZABBIX_ACTIVE","value_type":"UNSIGNED","inventory_link":"ASSET_TAG","units":"B","valuemap":{"name":"States"}}]}],"templates":[{"template":"T","wizard_ready":"YES","readme":"Setup guide"}]}}`,
+		"yaml": "zabbix_export:\n  version: '7.4'\n  hosts:\n  - host: h\n    inventory_mode: AUTOMATIC\n    inventory: {name: seed, os: Linux}\n    valuemaps:\n    - name: States\n      mappings: [{value: '1', newvalue: Up}]\n    items:\n    - {key: k, type: ZABBIX_ACTIVE, value_type: UNSIGNED, inventory_link: ASSET_TAG, units: B, valuemap: {name: States}}\n",
+		"xml":  `<zabbix_export><version>7.4</version><hosts><host><host>h</host><inventory_mode>AUTOMATIC</inventory_mode><inventory><name>seed</name><os>Linux</os></inventory><valuemaps><valuemap><name>States</name><mappings><mapping><value>1</value><newvalue>Up</newvalue></mapping></mappings></valuemap></valuemaps><items><item><key>k</key><type>ZABBIX_ACTIVE</type><value_type>UNSIGNED</value_type><inventory_link>ASSET_TAG</inventory_link><units>B</units><valuemap><name>States</name></valuemap></item></items></host></hosts></zabbix_export>`,
+	} {
+		t.Run(format, func(t *testing.T) {
+			c := &Config{}
+			if err := c.ImportBytes([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+			c.Hosts[0].Allowed = []string{"127.0.0.1"}
+			s, err := c.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := s.Hosts[0]
+			it := h.Items[0]
+			if h.InventoryMode != "AUTOMATIC" || h.Inventory["name"] != "seed" || h.Inventory["os"] != "Linux" || it.InventoryLink != "asset_tag" || it.Units != "B" || it.ValueMap == nil || it.ValueMap.Mappings[0].NewValue != "Up" {
+				t.Fatal(h, it)
+			}
+		})
+	}
+}
+
+func TestExportAuditReportsEveryUnknownExecutionField(t *testing.T) {
+	for name, body := range map[string]string{
+		"yaml": "zabbix_export:\n  version: '7.4'\n  hosts:\n    - host: h\n      items:\n        - key: cpu\n          future_execution: yes\n          preprocessing:\n            - type: MULTIPLIER\n              parameters: ['2']\n              future_policy: true\n",
+		"json": `{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","items":[{"key":"cpu","future_execution":true,"preprocessing":[{"type":"MULTIPLIER","parameters":["2"],"future_policy":true}]}]}]}}`,
+		"xml":  `<zabbix_export><version>7.4</version><hosts><host><host>h</host><items><item><key>cpu</key><future_execution>yes</future_execution><preprocessing><step><type>MULTIPLIER</type><parameters><parameter>2</parameter></parameters><future_policy>yes</future_policy></step></preprocessing></item></items></host></hosts></zabbix_export>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &Config{}
+			if err := c.ImportBytes([]byte(body)); err == nil {
+				t.Fatal("execution fields were discarded")
+			}
+			path := filepath.Join(t.TempDir(), "export."+name)
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			issues := ReviewImport(path)
+			if len(issues) != 2 {
+				t.Fatalf("%+v", issues)
+			}
+			for _, d := range issues {
+				if d.Host != "h" || d.Object != "cpu" || d.Location == nil || (name != "xml" && d.Location.Line == 0) || !strings.Contains(d.Location.Path, "items[0]") {
+					t.Fatalf("%+v", d)
+				}
+			}
+		})
+	}
+}
+
+func TestMultiValueTagsAndHostOverridesAcrossExportFormats(t *testing.T) {
+	for name, body := range map[string]string{
+		"json": `{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","tags":[{"tag":"role","value":"a"},{"tag":"role","value":"b"}],"triggers":[{"name":"T","event_name":"Value {ITEM.VALUE}","expression":"last(//k)>0"}],"discovery_rules":[{"key":"lld","overrides":[{"name":"extra","step":"1","operations":[{"operationobject":"HOST_PROTOTYPE","templates":[{"name":"Extra"}],"inventory_mode":"AUTOMATIC"}]}]}]}]}}`,
+		"yaml": "zabbix_export:\n  version: '7.4'\n  hosts:\n  - host: h\n    tags: [{tag: role, value: a}, {tag: role, value: b}]\n    triggers: [{name: T, event_name: 'Value {ITEM.VALUE}', expression: 'last(//k)>0'}]\n    discovery_rules:\n    - key: lld\n      overrides:\n      - name: extra\n        step: '1'\n        operations:\n        - operationobject: HOST_PROTOTYPE\n          templates: [{name: Extra}]\n          inventory_mode: AUTOMATIC\n",
+		"xml":  `<zabbix_export><version>7.4</version><hosts><host><host>h</host><tags><tag><tag>role</tag><value>a</value></tag><tag><tag>role</tag><value>b</value></tag></tags><triggers><trigger><name>T</name><event_name>Value {ITEM.VALUE}</event_name><expression>last(//k)&gt;0</expression></trigger></triggers><discovery_rules><discovery_rule><key>lld</key><overrides><override><name>extra</name><step>1</step><operations><operation><operationobject>HOST_PROTOTYPE</operationobject><templates><template><name>Extra</name></template></templates><inventory_mode>AUTOMATIC</inventory_mode></operation></operations></override></overrides></discovery_rule></discovery_rules></host></hosts></zabbix_export>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &Config{}
+			if err := c.ImportBytes([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+			h := c.Hosts[0]
+			if !h.Tags.Has("role", "a") || !h.Tags.Has("role", "b") || len(h.Tags["role"]) != 2 || h.Triggers[0].EventName != "Value {ITEM.VALUE}" {
+				t.Fatal(h)
+			}
+			op := h.Items[0].Discovery.Overrides[0].Operations[0]
+			if len(op.Templates) != 1 || op.Templates[0].Name != "Extra" || op.Inventory == nil || op.Inventory.Mode != "AUTOMATIC" {
+				t.Fatal(op)
+			}
+		})
+	}
+}

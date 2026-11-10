@@ -1,0 +1,51 @@
+reload_mode: manual
+listen: 0.0.0.0:10051
+admin: 0.0.0.0:10052
+state_dir: ../var/console-state
+console:
+  enabled: true
+  token_file: console-token.example
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+  batch: 500
+macros:
+  '{$CPU.WARN}': '80'
+templates:
+  - name: Linux Agent
+    macros:
+      '{$FS.WARN}': '85'
+    items:
+      - {key: system.uptime, name: System uptime, mode: active, value_type: uint, delay: 30s}
+      - {key: agent.version, name: Agent version, mode: active, value_type: text, delay: 60s}
+      - key: system.cpu.load[all,avg1]
+        name: CPU load
+        value_type: float
+        delay: 30s
+    triggers:
+      - id: high-load
+        name: High CPU load
+        expression: last(//system.cpu.load[all,avg1])>5
+        recovery_expression: last(//system.cpu.load[all,avg1])<4
+        severity: 2
+hosts:
+  - host: linux-production-01
+    address: 10.0.1.21:10050
+    transport: unencrypted
+    allowed_ips: [127.0.0.1/32]
+    tags: {env: production}
+    templates: [Linux Agent]
+    macros:
+      '{$CPU.WARN}': '75'
+  - host: linux-staging-01
+    address: 10.0.1.22:10050
+    transport: unencrypted
+    allowed_ips: [127.0.0.1/32]
+    tags: {env: staging}
+    templates: [Linux Agent]
+  - host: windows-test-01
+    enabled: false
+    allowed_ips: [127.0.0.1/32]
+    tags: {env: test}
+    items:
+      - {key: agent.version, value_type: text, delay: 60s}

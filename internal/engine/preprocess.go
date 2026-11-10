@@ -1,0 +1,388 @@
+package engine
+
+import (
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/native"
+	"zabbix-proxy/internal/snmp"
+)
+
+var supportedSteps = map[string]bool{}
+
+func init() {
+	for _, s := range config.PreprocessingKinds() {
+		supportedSteps[s] = true
+	}
+}
+
+type previous struct {
+	Value     string
+	Time      float64
+	Clock, NS int64
+}
+
+func preprocess(ctx context.Context, it config.Item, value string, clock float64, get func(string) (string, error), updates map[string]string) (string, bool, error) {
+	return preprocessSample(ctx, it, value, clock, get, updates, true, nil)
+}
+func preprocessSample(ctx context.Context, it config.Item, value string, clock float64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error), runtimes ...*native.JavaScriptRuntime) (string, bool, error) {
+	seconds := int64(math.Floor(clock))
+	ns := int64(math.Round((clock - float64(seconds)) * 1e9))
+	if ns == 1e9 {
+		seconds++
+		ns = 0
+	}
+	var js *native.JavaScriptRuntime
+	if len(runtimes) > 0 {
+		js = runtimes[0]
+	}
+	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, js)
+}
+
+func preprocessAt(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string) (string, bool, error) {
+	return preprocessPipelineAt(ctx, it, value, seconds, ns, get, updates, true, nil)
+}
+func preprocessPipelineAt(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error)) (out string, dropped bool, pipelineErr error) {
+	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, nil)
+}
+func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error), js *native.JavaScriptRuntime) (out string, dropped bool, pipelineErr error) {
+	clock := float64(seconds) + float64(ns)/1e9
+	prefix := preprocessingPrefix(it)
+	pending := map[string]string{}
+	resetPreprocessing(it, pending)
+	stepFailed := false
+	// Replace the complete cache for this invocation at the calculation commit.
+	// Unreached steps lose their cache; unhandled errors invalidate every step.
+	defer func() {
+		for key, state := range pending {
+			if pipelineErr != nil && (stepFailed || it.SemanticsVersion == "6.0") {
+				state = ""
+			}
+			updates[key] = state
+		}
+	}()
+	for idx, s := range it.Preprocessing {
+		key := fmt.Sprint(prefix, idx)
+		p := func(i int) string {
+			if i >= len(s.Params) {
+				return ""
+			}
+			return s.Params[i]
+		}
+		var err error
+		discard := false
+		switch s.Type {
+		case "PROMETHEUS_PATTERN", "PROMETHEUS_TO_JSON":
+			value, err = prometheusPreprocess(value, p(0), p(1), p(2), s.Type == "PROMETHEUS_TO_JSON")
+		case "XML_TO_JSON":
+			value, err = native.XMLToJSON(value)
+		case "SNMP_WALK_VALUE", "SNMP_WALK_TO_JSON", "SNMP_GET_VALUE":
+			value, err = snmp.Preprocess(s.Type, value, s.Params)
+		case "MULTIPLIER":
+			input := strings.Trim(value, " \t\r\n")
+			integer, integerError := strconv.ParseUint(input, 10, 64)
+			if it.ValueType == "uint" || it.ValueType != "float" && integerError == nil {
+				if it.ValueType == "uint" {
+					integer, err = unsignedValue(input)
+				}
+				if err == nil {
+					if multiplier, e := strconv.ParseUint(p(0), 10, 64); e == nil {
+						value = strconv.FormatUint(integer*multiplier, 10)
+					} else {
+						var multiplier float64
+						multiplier, err = strconv.ParseFloat(p(0), 64)
+						if err == nil && (math.IsNaN(multiplier) || math.IsInf(multiplier, 0)) {
+							err = fmt.Errorf("multiplier must be finite")
+						}
+						if err == nil {
+							value = strconv.FormatUint(uint64(float64(integer)*multiplier), 10)
+						}
+					}
+				}
+			} else {
+				var a, b float64
+				a, err = strconv.ParseFloat(input, 64)
+				if err == nil {
+					b, err = strconv.ParseFloat(p(0), 64)
+					value = strconv.FormatFloat(a*b, 'g', -1, 64)
+				}
+			}
+
+		case "TRIM":
+			value = strings.Trim(value, p(0))
+		case "LTRIM":
+			value = strings.TrimLeft(value, p(0))
+		case "RTRIM":
+			value = strings.TrimRight(value, p(0))
+		case "REPLACE", "STR_REPLACE":
+			value = strings.ReplaceAll(value, p(0), p(1))
+		case "BOOL_TO_DECIMAL":
+			switch strings.ToLower(value) {
+			case "true", "t", "yes", "y", "on", "up", "running", "enabled", "available", "ok", "master":
+				value = "1"
+			case "false", "f", "no", "n", "off", "down", "unused", "disabled", "unavailable", "err", "slave":
+				value = "0"
+			default:
+				var f float64
+				f, err = strconv.ParseFloat(value, 64)
+				if f != 0 {
+					value = "1"
+				} else {
+					value = "0"
+				}
+			}
+		case "OCTAL_TO_DECIMAL", "HEX_TO_DECIMAL":
+			base := 8
+			if s.Type == "HEX_TO_DECIMAL" {
+				base = 16
+				value = strings.TrimPrefix(value, "0x")
+			}
+			var n uint64
+			n, err = strconv.ParseUint(value, base, 64)
+			value = strconv.FormatUint(n, 10)
+		case "REGEX", "VALIDATE_REGEX", "VALIDATE_NOT_REGEX", "ERROR_FIELD_REGEX":
+			var groups []string
+			groups, err = native.Regex(p(0), value)
+			if err == nil {
+				matched := len(groups) > 0
+				switch s.Type {
+				case "VALIDATE_REGEX":
+					if !matched {
+						err = fmt.Errorf("regular expression did not match")
+					}
+				case "VALIDATE_NOT_REGEX":
+					if matched {
+						err = fmt.Errorf("regular expression matched")
+					}
+				default:
+					if !matched {
+						if s.Type == "REGEX" {
+							err = fmt.Errorf("regular expression did not match")
+						}
+					} else {
+						out := p(1)
+						for i := len(groups) - 1; i >= 0; i-- {
+							out = strings.ReplaceAll(out, "\\"+strconv.Itoa(i), groups[i])
+						}
+						if s.Type == "ERROR_FIELD_REGEX" {
+							err = fmt.Errorf("%s", out)
+						} else {
+							value = out
+						}
+					}
+				}
+			}
+		case "JSONPATH", "ERROR_FIELD_JSON":
+			var out string
+			out, err = jsonPath(value, p(0))
+			if s.Type == "ERROR_FIELD_JSON" {
+				if err == nil {
+					err = fmt.Errorf("%s", out)
+				} else {
+					err = nil
+				}
+			} else {
+				value = out
+			}
+		case "XMLPATH", "ERROR_FIELD_XML":
+			var out string
+			out, err = native.XPath(value, p(0))
+			if s.Type == "ERROR_FIELD_XML" {
+				if err == nil && out != "" {
+					err = fmt.Errorf("%s", out)
+				}
+			} else {
+				value = out
+			}
+		case "VALIDATE_RANGE":
+			var f float64
+			f, err = strconv.ParseFloat(value, 64)
+			if err == nil {
+				if p(0) != "" {
+					var min float64
+					min, err = strconv.ParseFloat(p(0), 64)
+					if err == nil && f < min {
+						err = fmt.Errorf("value below minimum")
+					}
+				}
+				if err == nil && p(1) != "" {
+					var max float64
+					max, err = strconv.ParseFloat(p(1), 64)
+					if err == nil && f > max {
+						err = fmt.Errorf("value above maximum")
+					}
+				}
+			}
+		case "SIMPLE_CHANGE", "CHANGE_PER_SECOND", "DISCARD_UNCHANGED", "DISCARD_UNCHANGED_HEARTBEAT":
+			var raw string
+			raw, err = get(key)
+			var prev previous
+			if err == nil && raw != "" {
+				err = json.Unmarshal([]byte(raw), &prev)
+			}
+			if err == nil {
+				cur := value
+				elapsed := clock - prev.Time
+				if prev.Clock != 0 {
+					elapsed = float64(seconds-prev.Clock) + float64(ns-prev.NS)/1e9
+				}
+				switch s.Type {
+				case "SIMPLE_CHANGE", "CHANGE_PER_SECOND":
+					if it.ValueType == "uint" {
+						var current, before uint64
+						current, err = unsignedValue(value)
+						if raw == "" && err == nil {
+							discard = true
+						} else if err == nil {
+							before, err = unsignedValue(prev.Value)
+							if current < before || s.Type == "CHANGE_PER_SECOND" && elapsed <= 0 {
+								discard = true
+							} else if err == nil {
+								difference := current - before
+								if s.Type == "CHANGE_PER_SECOND" {
+									difference = uint64(float64(difference) / elapsed)
+								}
+								value = strconv.FormatUint(difference, 10)
+							}
+						}
+						break
+					}
+					var a, b float64
+					a, err = strconv.ParseFloat(value, 64)
+					if raw == "" && err == nil {
+						discard = true
+					} else if err == nil {
+						b, err = strconv.ParseFloat(prev.Value, 64)
+						if a < b || s.Type == "CHANGE_PER_SECOND" && elapsed <= 0 {
+							discard = true
+						} else {
+							n := a - b
+							if s.Type == "CHANGE_PER_SECOND" {
+								n /= elapsed
+							}
+							value = strconv.FormatFloat(n, 'g', -1, 64)
+						}
+					}
+				case "DISCARD_UNCHANGED":
+					discard = raw != "" && value == prev.Value
+				case "DISCARD_UNCHANGED_HEARTBEAT":
+					var d float64
+					if dur, e := config.Duration(p(0)); e != nil {
+						err = e
+					} else {
+						d = dur.Seconds()
+					}
+					discard = raw != "" && value == prev.Value && elapsed < d
+				}
+				if err == nil && (!discard || s.Type == "SIMPLE_CHANGE" || s.Type == "CHANGE_PER_SECOND") {
+					b, _ := json.Marshal(previous{Value: cur, Time: clock, Clock: seconds, NS: ns})
+					pending[key] = string(b)
+				} else if err == nil {
+					pending[key] = raw
+				}
+			}
+		case "JAVASCRIPT":
+			if js == nil {
+				value, discard, err = native.JavaScript(ctx, p(0), value)
+			} else {
+				value, discard, err = js.Run(ctx, fmt.Sprintf("%d:%d", it.ID, idx), strconv.FormatInt(it.PreprocessingEpoch, 10), p(0), value)
+			}
+		case "CSV_TO_JSON":
+			r := csv.NewReader(strings.NewReader(value))
+			if p(0) != "" {
+				r.Comma = []rune(p(0))[0]
+			}
+			var rows [][]string
+			rows, err = r.ReadAll()
+			if err == nil {
+				if len(rows) == 0 {
+					value = "[]"
+				} else {
+					var out []map[string]string
+					header := rows[0]
+					for _, row := range rows[1:] {
+						m := map[string]string{}
+						for i, v := range row {
+							m[header[i]] = v
+						}
+						out = append(out, m)
+					}
+					b, e := json.Marshal(out)
+					err = e
+					value = string(b)
+				}
+			}
+		case "CHECK_NOT_SUPPORTED": // handled before the normal-value pipeline
+		default:
+			err = fmt.Errorf("unsupported preprocessing %s", s.Type)
+		}
+		if err != nil {
+			switch s.OnFail {
+			case "discard":
+				discard, err = true, nil
+			case "value":
+				value, discard, err = s.ErrorValue, false, nil
+			case "error":
+				err = fmt.Errorf("%s", s.ErrorValue)
+			}
+		}
+		if trace != nil {
+			trace(s.Type, value, discard, err)
+		}
+		if err != nil {
+			stepFailed = true
+			return value, false, err
+		}
+		if discard {
+			return value, true, nil
+		}
+	}
+	if !convert {
+		return value, false, nil
+	}
+	switch it.ValueType {
+	case "float":
+		f, e := strconv.ParseFloat(strings.Trim(value, " \t\r\n"), 64)
+		if e != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return value, false, fmt.Errorf("invalid finite float")
+		}
+		value = strconv.FormatFloat(f, 'g', -1, 64)
+	case "uint":
+		value = strings.Trim(value, " \t\r\n")
+		n, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			if it.SemanticsVersion == "6.0" {
+				return value, false, fmt.Errorf("invalid unsigned integer")
+			}
+			n, err = unsignedValue(value)
+			if err != nil {
+				return value, false, err
+			}
+		}
+		value = strconv.FormatUint(n, 10)
+	}
+	return value, false, nil
+}
+
+func unsignedValue(value string) (uint64, error) {
+	value = strings.Trim(value, " \t\r\n")
+	if n, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return n, nil
+	}
+	f, _, err := big.ParseFloat(value, 10, 256, big.ToZero)
+	if err != nil || f.Sign() < 0 || f.IsInf() || f.MantExp(nil) > 65 {
+		return 0, fmt.Errorf("invalid unsigned integer")
+	}
+	integer, _ := f.Int(nil)
+	if integer.Sign() < 0 || integer.BitLen() > 64 {
+		return 0, fmt.Errorf("unsigned integer overflow")
+	}
+	return integer.Uint64(), nil
+}

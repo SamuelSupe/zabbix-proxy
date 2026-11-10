@@ -1,0 +1,25 @@
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: /var/lib/zabbix-proxy/state
+dataway:
+  url: http://127.0.0.1:9528
+  token_file: /etc/zabbix-proxy/dataway.token
+hosts:
+  - host: application-01
+    allowed_ips: [192.0.2.10]
+    macros:
+      '{$SERVICE}': checkout
+    items:
+      - key: 'log[/var/log/nginx/access.log]'
+        mode: active
+        value_type: log
+        source: nginx
+        service: '{$SERVICE}'
+      - key: 'eventlog[Application]'
+        mode: active
+        value_type: log
+        source: windows_application
+        service: windows
+      - key: 'vfs.file.contents[/etc/app-release]'
+        mode: active
+        value_type: text

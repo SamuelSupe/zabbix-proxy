@@ -1,0 +1,394 @@
+package snmp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gosnmp/gosnmp"
+	"zabbix-proxy/internal/config"
+)
+
+var authProtocols = map[string]gosnmp.SnmpV3AuthProtocol{"MD5": gosnmp.MD5, "SHA1": gosnmp.SHA, "SHA224": gosnmp.SHA224, "SHA256": gosnmp.SHA256, "SHA384": gosnmp.SHA384, "SHA512": gosnmp.SHA512}
+var privProtocols = map[string]gosnmp.SnmpV3PrivProtocol{"DES": gosnmp.DES, "AES128": gosnmp.AES, "AES192": gosnmp.AES192, "AES256": gosnmp.AES256, "AES192C": gosnmp.AES192C, "AES256C": gosnmp.AES256C}
+
+func Security(s config.SNMPInterface) (*gosnmp.UsmSecurityParameters, gosnmp.SnmpV3MsgFlags, error) {
+	_, auth, priv, err := s.Credentials()
+	if err != nil {
+		return nil, 0, err
+	}
+	u := &gosnmp.UsmSecurityParameters{UserName: s.SecurityName}
+	flags := gosnmp.NoAuthNoPriv
+	if s.SecurityLevel != "noAuthNoPriv" {
+		if len(auth) < 8 {
+			return nil, 0, fmt.Errorf("SNMPv3 authentication passphrase must contain at least 8 bytes")
+		}
+		u.AuthenticationProtocol = authProtocols[s.AuthProtocol]
+		u.AuthenticationPassphrase = auth
+		flags = gosnmp.AuthNoPriv
+	}
+	if s.SecurityLevel == "authPriv" {
+		if len(priv) < 8 {
+			return nil, 0, fmt.Errorf("SNMPv3 privacy passphrase must contain at least 8 bytes")
+		}
+		u.PrivacyProtocol = privProtocols[s.PrivProtocol]
+		u.PrivacyPassphrase = priv
+		flags = gosnmp.AuthPriv
+	}
+	return u, flags, nil
+}
+
+func Client(ctx context.Context, s config.SNMPInterface, timeout string) (*gosnmp.GoSNMP, error) {
+	host, port, err := net.SplitHostPort(s.Address)
+	if err != nil {
+		return nil, fmt.Errorf("invalid SNMP address")
+	}
+	n, _ := strconv.ParseUint(port, 10, 16)
+	duration, err := config.Duration(timeout)
+	if err != nil {
+		return nil, err
+	}
+	community, _, _, err := s.Credentials()
+	if err != nil {
+		return nil, err
+	}
+	x := &gosnmp.GoSNMP{Target: host, Port: uint16(n), Transport: s.Transport, Community: community, Context: ctx, Timeout: duration, Retries: 1, MaxOids: 128, MaxRepetitions: uint32(s.MaxRepetitions), Version: gosnmp.Version2c, ContextName: s.ContextName}
+	if s.Retries != nil {
+		x.Retries = *s.Retries
+	}
+	if s.Version == "1" {
+		x.Version = gosnmp.Version1
+	}
+	if s.Version == "3" {
+		x.Version = gosnmp.Version3
+		x.SecurityModel = gosnmp.UserSecurityModel
+		x.SecurityParameters, x.MsgFlags, err = Security(s)
+	}
+	return x, err
+}
+
+type Result struct {
+	Value     string
+	Err       error
+	Reachable bool
+}
+
+func Collect(ctx context.Context, h config.Host, items []config.Item, maxBytes int) []Result {
+	out := make([]Result, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	fail := func(err error) {
+		for i := range out {
+			out[i].Err = err
+		}
+	}
+	s, err := config.SNMPForItem(h, items[0])
+	if err != nil {
+		fail(err)
+		return out
+	}
+	x, err := Client(ctx, s, items[0].Timeout)
+	if err != nil {
+		fail(err)
+		return out
+	}
+	if err = x.Connect(); err != nil {
+		fail(fmt.Errorf("SNMP connection failed"))
+		return out
+	}
+	defer x.Conn.Close()
+	stop := context.AfterFunc(ctx, func() { x.Conn.Close() })
+	defer stop()
+	specs := make([]Spec, len(items))
+	var oids []string
+	for i, it := range items {
+		specs[i], err = ParseSpec(it.SNMPOID)
+		if err != nil {
+			fail(err)
+			return out
+		}
+		if len(items) > 1 && specs[i].Kind != "scalar" {
+			fail(fmt.Errorf("only scalar SNMP OIDs can be combined"))
+			return out
+		}
+		oids = append(oids, specs[i].OIDs[0])
+	}
+	if len(items) > 1 {
+		getMany(x, oids, out, 0)
+		return out
+	}
+	spec := specs[0]
+	switch spec.Kind {
+	case "scalar", "get":
+		getMany(x, spec.OIDs, out, 0)
+	case "index":
+		rows, e := walk(x, spec.IndexOID, maxBytes, config.Active(s.Combined))
+		if e != nil {
+			out[0].Err = e
+			return out
+		}
+		out[0].Reachable = true
+		found := ""
+		for _, row := range rows {
+			v, e := PlainValue(row)
+			if e != nil {
+				out[0].Err = e
+				return out
+			}
+			if v == spec.IndexValue {
+				found = spec.OIDs[0] + strings.TrimPrefix(row.Name, spec.IndexOID)
+				break
+			}
+		}
+		if found == "" {
+			out[0].Err = fmt.Errorf("SNMP dynamic index value not found")
+			return out
+		}
+		getMany(x, []string{found}, out, 0)
+	case "walk", "discovery":
+		var text strings.Builder
+		objects := map[string]map[string]string{}
+		for i, oid := range spec.OIDs {
+			rows, e := walk(x, oid, maxBytes-text.Len(), spec.Kind == "walk" || config.Active(s.Combined))
+			if e != nil {
+				out[0].Err = e
+				return out
+			}
+			out[0].Reachable = true
+			for _, row := range rows {
+				if spec.Kind == "walk" {
+					line, e := FormatPDU(row, true)
+					if e != nil {
+						out[0].Err = e
+						return out
+					}
+					if text.Len()+len(line)+1 > maxBytes {
+						out[0].Err = fmt.Errorf("SNMP walk exceeds configured frame limit")
+						return out
+					}
+					text.WriteString(line)
+					text.WriteByte('\n')
+				} else {
+					index := strings.TrimPrefix(strings.TrimPrefix(row.Name, oid), ".")
+					if index == "" {
+						continue
+					}
+					v, e := PlainValue(row)
+					if e != nil {
+						out[0].Err = e
+						return out
+					}
+					if objects[index] == nil {
+						objects[index] = map[string]string{"{#SNMPINDEX}": index}
+					}
+					objects[index][spec.Fields[i]] = v
+				}
+			}
+		}
+		if spec.Kind == "walk" {
+			out[0].Value = strings.TrimSuffix(text.String(), "\n")
+		} else {
+			var keys []string
+			for index := range objects {
+				keys = append(keys, index)
+			}
+			sort.Strings(keys)
+			rows := make([]map[string]string, 0, len(keys))
+			for _, key := range keys {
+				rows = append(rows, objects[key])
+			}
+			b, _ := json.Marshal(rows)
+			if len(b) > maxBytes {
+				out[0].Err = fmt.Errorf("SNMP discovery exceeds configured frame limit")
+			} else {
+				out[0].Value = string(b)
+			}
+		}
+	}
+	return out
+}
+
+func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) {
+	response, err := x.Get(oids)
+	if err != nil || response.Error == gosnmp.TooBig {
+		if err == nil && len(oids) > 1 && depth < 8 {
+			mid := len(oids) / 2
+			getMany(x, oids[:mid], out[:mid], depth+1)
+			getMany(x, oids[mid:], out[mid:], depth+1)
+			return
+		}
+		for i := range out {
+			if err != nil {
+				out[i].Err = fmt.Errorf("SNMP request timed out or transport/authentication failed")
+			} else {
+				out[i].Reachable = true
+				out[i].Err = fmt.Errorf("SNMP response too big")
+			}
+		}
+		return
+	}
+	if response.Error == gosnmp.NoSuchName && len(oids) > 1 && int(response.ErrorIndex) > 0 && int(response.ErrorIndex) <= len(oids) {
+		bad := int(response.ErrorIndex) - 1
+		out[bad] = Result{Reachable: true, Err: fmt.Errorf("SNMP no such object or instance")}
+		if bad > 0 {
+			getMany(x, oids[:bad], out[:bad], depth+1)
+		}
+		if bad+1 < len(oids) {
+			getMany(x, oids[bad+1:], out[bad+1:], depth+1)
+		}
+		return
+	}
+	values := map[string]gosnmp.SnmpPDU{}
+	for _, v := range response.Variables {
+		values["."+strings.TrimPrefix(v.Name, ".")] = v
+	}
+	for i, oid := range oids {
+		out[i].Reachable = true
+		if response.Error != gosnmp.NoError {
+			out[i].Err = fmt.Errorf("SNMP protocol error: %s", response.Error)
+			continue
+		}
+		v, ok := values[oid]
+		if !ok {
+			out[i].Err = fmt.Errorf("SNMP response did not contain requested OID")
+			continue
+		}
+		out[i].Value, out[i].Err = PlainValue(v)
+	}
+}
+
+func PlainValue(p gosnmp.SnmpPDU) (string, error) {
+	switch p.Type {
+	case gosnmp.NoSuchObject, gosnmp.NoSuchInstance, gosnmp.EndOfMibView:
+		return "", fmt.Errorf("SNMP no such object or instance")
+	case gosnmp.Integer:
+		return strconv.FormatInt(gosnmp.ToBigInt(p.Value).Int64(), 10), nil
+	case gosnmp.Counter32, gosnmp.Gauge32, gosnmp.TimeTicks, gosnmp.Counter64, gosnmp.Uinteger32:
+		return gosnmp.ToBigInt(p.Value).String(), nil
+	case gosnmp.OpaqueFloat, gosnmp.OpaqueDouble:
+		return fmt.Sprint(p.Value), nil
+	case gosnmp.OctetString:
+		if b, ok := p.Value.([]byte); ok && !hasDisplayHint(p.Name) && utf8.Valid(b) && !strings.ContainsRune(string(b), '\x00') {
+			printable := true
+			for _, r := range string(b) {
+				if r < 32 && r != '\n' && r != '\r' && r != '\t' {
+					printable = false
+					break
+				}
+			}
+			if printable {
+				return string(b), nil
+			}
+		}
+	case gosnmp.Null:
+		return "", fmt.Errorf("SNMP NULL is not a collected value")
+	}
+	formatted, err := FormatPDU(p, false)
+	if err != nil {
+		return "", err
+	}
+	if _, tail, ok := strings.Cut(formatted, ": "); ok {
+		formatted = tail
+	}
+	return strings.TrimRight(formatted, " \r\n"), nil
+}
+
+func walk(x *gosnmp.GoSNMP, root string, maxBytes int, bulk bool) ([]gosnmp.SnmpPDU, error) {
+	rows, _, err := walkPDUs(x, root, root, "", maxBytes, bulk, func(p gosnmp.SnmpPDU) (int, error) {
+		line, err := FormatPDU(p, true)
+		return len(line) + 1, err
+	})
+	return rows, err
+}
+
+// end bounds a table walk to the columns the caller uses. An empty end walks
+// the whole subtree, as required by Zabbix walk and discovery items.
+func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk bool, size func(gosnmp.SnmpPDU) (int, error)) ([]gosnmp.SnmpPDU, int, error) {
+	var out []gosnmp.SnmpPDU
+	bytes := 0
+	reps := x.MaxRepetitions
+	bulk = bulk && x.Version != gosnmp.Version1
+	for {
+		var response *gosnmp.SnmpPacket
+		var err error
+		if bulk {
+			response, err = x.GetBulk([]string{cursor}, 0, reps)
+		} else {
+			response, err = x.GetNext([]string{cursor})
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("SNMP walk transport/authentication failed")
+		}
+		if response.Error == gosnmp.TooBig {
+			if bulk && reps > 1 {
+				reps = (reps + 1) / 2
+				continue
+			}
+			if bulk {
+				bulk = false
+				continue
+			}
+			return nil, 0, fmt.Errorf("SNMP walk response too big")
+		}
+		if response.Error == gosnmp.NoSuchName {
+			return out, bytes, nil
+		}
+		if response.Error != gosnmp.NoError {
+			return nil, 0, fmt.Errorf("SNMP walk protocol error: %s", response.Error)
+		}
+		if len(response.Variables) == 0 {
+			if bulk {
+				bulk = false
+				continue
+			}
+			return out, bytes, nil
+		}
+		for _, v := range response.Variables {
+			v.Name = "." + strings.TrimPrefix(v.Name, ".")
+			if v.Type == gosnmp.EndOfMibView || v.Type == gosnmp.NoSuchObject || v.Type == gosnmp.NoSuchInstance || !strings.HasPrefix(v.Name, root+".") ||
+				end != "" && compareOIDs(v.Name, end) >= 0 {
+				return out, bytes, nil
+			}
+			if compareOIDs(v.Name, cursor) <= 0 {
+				return nil, 0, fmt.Errorf("SNMP walk returned non-increasing OIDs")
+			}
+			cursor = v.Name
+			n, e := size(v)
+			if e != nil {
+				return nil, 0, e
+			}
+			bytes += n
+			if bytes > maxBytes || len(out) >= 100000 {
+				return nil, 0, fmt.Errorf("SNMP walk exceeds configured frame/row limit")
+			}
+			out = append(out, v)
+		}
+	}
+}
+
+func compareOIDs(a, b string) int {
+	x, y := strings.Split(strings.TrimPrefix(a, "."), "."), strings.Split(strings.TrimPrefix(b, "."), ".")
+	for i := 0; i < len(x) && i < len(y); i++ {
+		aa, _ := strconv.ParseUint(x[i], 10, 64)
+		bb, _ := strconv.ParseUint(y[i], 10, 64)
+		if aa < bb {
+			return -1
+		}
+		if aa > bb {
+			return 1
+		}
+	}
+	if len(x) < len(y) {
+		return -1
+	}
+	if len(x) > len(y) {
+		return 1
+	}
+	return 0
+}

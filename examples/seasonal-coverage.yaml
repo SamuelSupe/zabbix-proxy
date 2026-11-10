@@ -1,0 +1,35 @@
+# Baselines need locally accumulated trend history; Server sync imports configuration only.
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/seasonal-coverage
+semantics_version: '7.4'
+timezone: Asia/Singapore
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+hosts:
+  - host: example-agent
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: system.cpu.load[all,avg1]
+        mode: active
+        value_type: float
+        delay: 30s
+        history: 7d
+        trends: 365d
+      - key: cpu.daily_baseline
+        mode: calculated
+        value_type: float
+        delay: 1h
+        formula: 'baselinewma(//system.cpu.load[all,avg1],1h:now/h,"d",7)'
+      - key: cpu.daily_deviation
+        mode: calculated
+        value_type: float
+        delay: 1h
+        formula: 'baselinedev(//system.cpu.load[all,avg1],1h:now/h,"d",7)'
+    triggers:
+      - id: cpu-baseline-deviation
+        name: CPU load differs from daily baseline
+        expression: 'baselinedev(//system.cpu.load[all,avg1],1h:now/h,"d",7)>2'
+        event_name: 'CPU daily deviation {FUNCTION.VALUE1} at {TIME}'
+        severity: 2

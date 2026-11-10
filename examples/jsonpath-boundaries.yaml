@@ -1,0 +1,26 @@
+# Use a custom Agent key to return JSON; select only active services.
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/jsonpath-boundaries
+semantics_version: '7.4'
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+hosts:
+  - host: example-agent
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: services.selected
+        value_type: text
+        preprocessing:
+          - type: JSONPATH
+            parameters: ["$.services[?(@.active == 'true')]~.first()"]
+      - key: services.discovery
+        value_type: text
+        discovery:
+          # Example row: {"services":{"api":{"active":true},"db":{"active":false}}}
+          macro_paths:
+            '{#SERVICE}': "$.services[?(@.active == 'true')]~.first()"
+          item_prototypes:
+            - key: service.up[{#SERVICE}]
+              value_type: uint

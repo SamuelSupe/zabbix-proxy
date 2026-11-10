@@ -1,0 +1,29 @@
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/passive-availability-example/state
+host_objects:
+  enabled: false
+agent_availability:
+  unreachable_period: 45s
+  unreachable_delay: 15s
+  unavailable_delay: 60s
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+hosts:
+  - host: linux-agent
+    address: 127.0.0.1:10050
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: agent.ping
+        mode: passive
+        value_type: uint
+        delay: 30s
+      - key: zabbix[host,agent,available]
+        mode: internal
+        value_type: uint
+        delay: 10s
+    triggers:
+      - id: agent-unavailable
+        name: Zabbix Agent is not available
+        expression: max(//zabbix[host,agent,available],5m)=0

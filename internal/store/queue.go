@@ -1,0 +1,674 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/wire"
+)
+
+func (s *Store) Accept(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, error) {
+	return s.accept(ctx, snap, host, session, values, nil, "", nil, false)
+}
+
+// AcceptAgent rejects checks outside active collection using the committed
+// admission index. The gateway must authenticate the host before calling it.
+func (s *Store) AcceptAgent(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, error) {
+	return s.accept(ctx, snap, host, session, values, nil, "", nil, true)
+}
+
+// AcceptCollected commits observations, interface state and an optional Inform
+// receipt together. A repeated Inform is acknowledged only after this commit.
+func (s *Store) AcceptCollected(ctx context.Context, snap *config.Snapshot, host string, values []wire.Value, state map[string]string, receipt string) (int, int, error) {
+	return s.accept(ctx, snap, host, "", values, state, receipt, nil, false)
+}
+
+func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value, updates map[string]string, receipt string, observation *passiveObservation, activeOnly bool) (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return 0, 0, e
+	}
+	receiptKey := "snmp:receipt:" + identityKey(host, receipt)
+	if receipt != "" {
+		until, _ := strconv.ParseInt(s.data.State[receiptKey], 10, 64)
+		if until > time.Now().Unix() {
+			return len(values), 0, nil
+		}
+	}
+	admitted, e := s.admission(snap.Revision)
+	if e != nil {
+		return 0, 0, e
+	}
+	items, keys := admitted.hosts[host].items, admitted.hosts[host].keys
+	t := transaction{Cursors: map[int64]LogCursor{}, State: map[string]*string{}}
+	if observation != nil {
+		h := admitted.hosts[host]
+		if observation.snmp {
+			a, ok := h.snmp[observation.item]
+			if !ok {
+				return 0, 0, ErrEmpty
+			}
+			if err := s.observeSNMP(&t, h.agent, a, h.snmpEpoch[a.ID], admitted.snmpAvailability, *observation); err != nil {
+				return 0, 0, err
+			}
+		} else {
+			a, ok := h.passive[observation.item]
+			if !ok {
+				return 0, 0, ErrEmpty
+			}
+			if err := s.observePassive(&t, h.agent, a, h.agentEpoch[a.ID], admitted.availability, *observation); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	for key, value := range updates {
+		v := value
+		t.State[key] = &v
+	}
+	accepted, failed := 0, 0
+	pending := len(s.data.Inbox) + len(s.data.Outbox)
+	var received receiptIDs
+	var seen map[uint64]bool
+	if session != "" {
+		key := identityKey(config.HostIdentity(admitted.hosts[host].agent), session)
+		received = s.data.AgentReceipts[key]
+		seen = make(map[uint64]bool, len(values))
+		t.Receipt = &agentReceipt{Session: key}
+	}
+	for _, v := range values {
+		if v.Host != "" && v.Host != host {
+			failed++
+			continue
+		}
+		if v.ItemID == 0 {
+			v.ItemID = keys[v.Key]
+		}
+		mode, enabled := items[v.ItemID]
+		if !enabled || activeOnly && mode != "active" {
+			failed++
+			continue
+		}
+		if v.Clock == 0 {
+			v.Clock = time.Now().Unix()
+		}
+		if v.NS < 0 || v.NS >= 1e9 || v.Clock < 0 || v.Clock > 9223372035 {
+			failed++
+			continue
+		}
+		deduplicate := t.Receipt != nil && v.ID > 0
+		if deduplicate {
+			if received.contains(v.ID) || seen[v.ID] {
+				accepted++
+				continue
+			}
+		}
+		if pending >= s.MaxPending {
+			return 0, 0, ErrFull
+		}
+		if deduplicate {
+			t.Receipt.IDs = append(t.Receipt.IDs, v.ID)
+			seen[v.ID] = true
+		}
+		t.Inputs = append(t.Inputs, Input{ID: s.data.NextInput + int64(len(t.Inputs)) + 1, Revision: admitted.revision, Host: host, ItemID: v.ItemID, Value: v})
+		if v.LastLogSize != nil || v.Mtime != nil {
+			c, ok := t.Cursors[v.ItemID]
+			if !ok {
+				c = s.data.Cursors[v.ItemID]
+			}
+			if v.LastLogSize != nil {
+				c.Size = *v.LastLogSize
+			}
+			if v.Mtime != nil {
+				c.Mtime = *v.Mtime
+			}
+			t.Cursors[v.ItemID] = c
+		}
+		accepted++
+		pending++
+	}
+	if accepted > 0 {
+		t.Hosts = map[string]map[string]int64{host: {"last_data": time.Now().Unix()}}
+	}
+	if receipt != "" && failed == 0 {
+		until := strconv.FormatInt(time.Now().Unix()+300, 10)
+		t.State[receiptKey] = &until
+	}
+	if len(t.Inputs) == 0 && accepted == 0 && len(t.State) == 0 {
+		return accepted, failed, nil
+	}
+	if t.Receipt != nil && len(t.Receipt.IDs) == 0 {
+		t.Receipt = nil
+	}
+	if e = s.append(ctx, t); e != nil {
+		return 0, 0, e
+	}
+	return accepted, failed, nil
+}
+func (s *Store) Next(ctx context.Context) (*Input, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return nil, e
+	}
+	inputs, err := s.nextInputs(1)
+	if err != nil {
+		return nil, err
+	}
+	return &inputs[0], nil
+}
+
+func (s *Store) nextInputs(limit int) ([]Input, error) {
+	for s.inboxHead < len(s.inboxOrder) {
+		if _, ok := s.data.Inbox[s.inboxOrder[s.inboxHead]]; ok {
+			break
+		}
+		s.inboxHead++
+	}
+	if s.inboxHead > 4096 && s.inboxHead*2 > len(s.inboxOrder) {
+		s.inboxOrder = append([]int64(nil), s.inboxOrder[s.inboxHead:]...)
+		s.inboxHead = 0
+	}
+	if s.inboxHead == len(s.inboxOrder) {
+		return nil, ErrEmpty
+	}
+	result := make([]Input, 0, min(limit, len(s.inboxOrder)-s.inboxHead))
+	inputs, record := s.inputCache, s.inputRecord
+	bytes := 0
+	for _, id := range s.inboxOrder[s.inboxHead:] {
+		ref, pending := s.data.Inbox[id]
+		if !pending {
+			continue
+		}
+		if ref.Record != record || inputs == nil {
+			if len(result) > 0 && bytes+int(ref.Record.Size) > maxComputationBytes {
+				break
+			}
+			t, err := s.read(ref.Record)
+			if err != nil {
+				return nil, err
+			}
+			inputs, record = t.Inputs, ref.Record
+			bytes += int(ref.Record.Size)
+			if ref.Record.Size <= maxComputationBytes {
+				s.inputCache, s.inputRecord = inputs, record
+			}
+		}
+		if ref.Index < 0 || ref.Index >= len(inputs) || inputs[ref.Index].ID != id {
+			return nil, s.readFailure(fmt.Errorf("invalid inbox reference"))
+		}
+		result = append(result, copyInput(inputs[ref.Index]))
+		if len(result) == limit {
+			break
+		}
+	}
+	return result, nil
+}
+
+func copyInput(in Input) Input {
+	if in.Close != nil {
+		close := *in.Close
+		in.Close = &close
+	}
+	// Callers own the returned value. Do not expose mutable pointers into the cache.
+	if in.Value.Value != nil {
+		v := *in.Value.Value
+		in.Value.Value = &v
+	}
+	if in.Value.LastLogSize != nil {
+		v := *in.Value.LastLogSize
+		in.Value.LastLogSize = &v
+	}
+	if in.Value.Mtime != nil {
+		v := *in.Value.Mtime
+		in.Value.Mtime = &v
+	}
+	return in
+}
+
+func (s *Store) Commit(ctx context.Context, in *Input, r Result) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return e
+	}
+	t := transaction{State: map[string]*string{}}
+	if err := s.stageComputation(&t, in, r); err != nil {
+		return err
+	}
+	if r.Discovery != nil {
+		if err := s.discover(&t, r.Discovery); err != nil {
+			return err
+		}
+	}
+	return s.append(ctx, t)
+}
+
+func (s *Store) stageComputation(t *transaction, in *Input, r Result) error {
+	if _, ok := s.data.Inbox[in.ID]; !ok {
+		return fmt.Errorf("input already processed")
+	}
+	t.Consume = append(t.Consume, in.ID)
+	t.History = append(t.History, r.History...)
+	for k, v := range r.State {
+		if strings.HasPrefix(k, "trigger:") {
+			retired, err := s.retiredInput(in, strings.TrimPrefix(k, "trigger:"))
+			if err != nil {
+				return err
+			}
+			if retired {
+				continue
+			}
+		}
+		v := v
+		t.State[k] = &v
+	}
+	if s.data.State["timer:queued"] == strconv.FormatInt(in.ID, 10) {
+		t.State["timer:queued"] = nil
+	}
+	for _, v := range r.Outputs {
+		if v.TriggerID != "" {
+			retired, err := s.retiredInput(in, v.TriggerHost+":"+v.TriggerID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				continue
+			}
+		}
+		t.Outputs = append(t.Outputs, queuedOutput{ID: s.data.NextOutput + int64(len(t.Outputs)) + 1, Output: v})
+	}
+	return nil
+}
+func (s *Store) State(ctx context.Context, key string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return "", e
+	}
+	return s.data.State[key], nil
+}
+func (s *Store) History(ctx context.Context, item, since int64, limit int) ([]Sample, error) {
+	return s.history(ctx, item, since, 1<<63-1, 999999999, limit)
+}
+
+// HistoryAt bounds references before applying the count limit, so future or
+// later-arriving samples cannot hide the requested shifted history window.
+func (s *Store) HistoryAt(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
+	return s.history(ctx, item, since, until, ns, limit)
+}
+func (s *Store) history(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return nil, e
+	}
+	if limit == 0 {
+		return nil, nil
+	}
+	refs := s.data.History[item]
+	start := sort.Search(len(refs), func(i int) bool { return refs[i].Clock >= since })
+	end := sort.Search(len(refs), func(i int) bool { return refs[i].Clock > until || refs[i].Clock == until && refs[i].NS > ns })
+	if end <= start {
+		return nil, nil
+	}
+	if limit > 0 && end-start > limit {
+		start = end - limit
+	}
+	cache := map[recordRef]transaction{}
+	var result []Sample
+	for i := end - 1; i >= start; i-- {
+		ref := refs[i]
+		t, ok := cache[ref.Ref.Record]
+		if !ok {
+			var e error
+			t, e = s.read(ref.Ref.Record)
+			if e != nil {
+				return nil, e
+			}
+			cache[ref.Ref.Record] = t
+		}
+		if ref.Ref.Index < 0 || ref.Ref.Index >= len(t.History) {
+			return nil, s.readFailure(fmt.Errorf("invalid history reference"))
+		}
+		result = append(result, t.History[ref.Ref.Index])
+	}
+	return result, nil
+}
+
+func historyNewer(a, b historyRef) bool {
+	if a.Clock != b.Clock {
+		return a.Clock > b.Clock
+	}
+	if a.NS != b.NS {
+		return a.NS > b.NS
+	}
+	as, ai := a.order()
+	bs, bi := b.order()
+	if as != bs {
+		return as > bs
+	}
+	return ai > bi
+}
+
+func (h historyRef) order() (uint64, int) {
+	if h.OrderSeq != 0 {
+		return h.OrderSeq, h.OrderIdx
+	}
+	return h.Ref.Record.Sequence, h.Ref.Index
+}
+
+// A larger single point is sent alone; splitting its bytes would corrupt Protobuf.
+const maxBatchBytes = 8 << 20
+
+func (s *Store) Batch(ctx context.Context, category string, limit int) (Batch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var batch Batch
+	if err := s.ready(ctx); err != nil {
+		return batch, err
+	}
+	if limit < 1 {
+		return batch, fmt.Errorf("batch limit must be positive")
+	}
+	blocked := map[string]bool{}
+	var cachedRef recordRef
+	var cached transaction
+	now := time.Now().Unix()
+	for _, id := range s.outputIDs(category) {
+		if len(batch.IDs) >= limit {
+			break
+		}
+		v, ok := s.data.Outbox[id]
+		if !ok {
+			continue
+		}
+		if v.Stream != "" && blocked[v.Stream] {
+			continue
+		}
+		if v.Failed || v.Next > now {
+			if v.Stream != "" {
+				blocked[v.Stream] = true
+			}
+			continue
+		}
+		if len(batch.IDs) > 0 && v.PayloadBytes > maxBatchBytes-len(batch.Payload) {
+			break
+		}
+		if v.Ref.Record != cachedRef {
+			var err error
+			cached, err = s.read(v.Ref.Record)
+			if err != nil {
+				return batch, err
+			}
+			cachedRef = v.Ref.Record
+		}
+		if v.Ref.Index < 0 || v.Ref.Index >= len(cached.Outputs) || cached.Outputs[v.Ref.Index].ID != id {
+			return batch, s.readFailure(fmt.Errorf("invalid outbox reference"))
+		}
+		payload := cached.Outputs[v.Ref.Index].Payload
+		// Version-1 checkpoints written before byte accounting have no size hint.
+		// Derive it from the immutable payload without changing delivery state.
+		if v.PayloadBytes != len(payload) {
+			v.PayloadBytes = len(payload)
+			s.data.Outbox[id] = v
+		}
+		if len(batch.IDs) > 0 && len(payload) > maxBatchBytes-len(batch.Payload) {
+			break
+		}
+		batch.IDs = append(batch.IDs, id)
+		batch.Payload = append(batch.Payload, payload...)
+		if v.Attempts > batch.Attempts {
+			batch.Attempts = v.Attempts
+		}
+	}
+	return batch, nil
+}
+func (s *Store) updateBatch(ctx context.Context, ids []int64, action string, next int64, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return e
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	t := transaction{}
+	for _, id := range ids {
+		if _, ok := s.data.Outbox[id]; !ok {
+			return fmt.Errorf("outbox record %d no longer exists", id)
+		}
+		t.Updates = append(t.Updates, deliveryUpdate{id, action, next, reason})
+	}
+	return s.appendDelivery(ctx, t.Updates)
+}
+func (s *Store) Delivered(ctx context.Context, ids []int64) error {
+	return s.updateBatch(ctx, ids, "delivered", 0, "")
+}
+func (s *Store) Retry(ctx context.Context, ids []int64, delay time.Duration, reason string) error {
+	return s.updateBatch(ctx, ids, "retry", time.Now().Add(delay).Unix(), reason)
+}
+func (s *Store) Fail(ctx context.Context, ids []int64, reason string) error {
+	return s.updateBatch(ctx, ids, "failed", 0, reason)
+}
+func (s *Store) Replay(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return e
+	}
+	t := transaction{}
+	for id, v := range s.data.Outbox {
+		if v.Failed {
+			t.Updates = append(t.Updates, deliveryUpdate{ID: id, Action: "replay"})
+		}
+	}
+	if len(t.Updates) == 0 {
+		return nil
+	}
+	return s.appendDelivery(ctx, t.Updates)
+}
+func (s *Store) Cursor(ctx context.Context, id int64) (uint64, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return 0, 0, e
+	}
+	v := s.data.Cursors[id]
+	return v.Size, v.Mtime, nil
+}
+
+// Cursors returns one committed view of the log positions for a config reply.
+// Absent items have the zero cursor.
+func (s *Store) Cursors(ctx context.Context, ids []int64) (map[int64]LogCursor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return nil, err
+	}
+	if len(s.data.Cursors) == 0 {
+		return nil, nil
+	}
+	var result map[int64]LogCursor
+	for _, id := range ids {
+		if cursor, ok := s.data.Cursors[id]; ok {
+			if result == nil {
+				result = make(map[int64]LogCursor)
+			}
+			result[id] = cursor
+		}
+	}
+	return result, nil
+}
+func (s *Store) Touch(ctx context.Context, host, what string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if what != "last_config" && what != "last_heartbeat" {
+		return fmt.Errorf("invalid host status field")
+	}
+	if snap, err := s.activeView(); err == nil {
+		for _, h := range snap.Hosts {
+			if h.Name == host {
+				host = config.HostIdentity(h)
+				break
+			}
+		}
+	}
+	return s.append(ctx, transaction{Hosts: map[string]map[string]int64{host: {what: time.Now().Unix()}}})
+}
+
+func (s *Store) Heartbeat(ctx context.Context, host string, frequency int) error {
+	if frequency < 1 || frequency > 3600 {
+		return fmt.Errorf("invalid heartbeat frequency")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	if snap, err := s.activeView(); err == nil {
+		for _, h := range snap.Hosts {
+			if h.Name == host {
+				host = config.HostIdentity(h)
+				break
+			}
+		}
+	}
+	return s.append(ctx, transaction{Hosts: map[string]map[string]int64{host: {"last_heartbeat": time.Now().Unix(), "heartbeat_freq": int64(frequency)}}})
+}
+func (s *Store) Status(ctx context.Context) (map[string]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return nil, e
+	}
+	status := map[string]int64{
+		"inbox": int64(len(s.data.Inbox)), "outbox": int64(len(s.data.Outbox)) - s.failedCount,
+		"failed": s.failedCount, "history": s.historyCount, "revision": s.data.Revision,
+		"wal_sequence": int64(s.sequence), "wal_checkpoint_sequence": int64(s.checkpointSequence),
+	}
+	for _, category := range outputCategories {
+		status["outbox_"+category], status["failed_"+category] = 0, 0
+		status["wal_"+category+"_sequence"] = int64(s.channels[category].sequence)
+	}
+	for category, q := range s.outboxOrder {
+		status["outbox_"+category], status["failed_"+category] = q.pending, q.failed
+	}
+	return status, nil
+}
+func (s *Store) QueueTimer(ctx context.Context, snap *config.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return e
+	}
+	if raw := s.data.State["timer:queued"]; raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid queued timer identity")
+		}
+		if _, pending := s.data.Inbox[id]; pending {
+			return nil
+		}
+	}
+	if len(s.data.Inbox)+len(s.data.Outbox) >= s.MaxPending {
+		return ErrFull
+	}
+	if _, ok := s.data.Snapshots[snap.Revision]; !ok {
+		return ErrEmpty
+	}
+	for _, h := range snap.Hosts {
+		if config.Active(h.Enabled) && len(h.Triggers) > 0 && len(h.Items) > 0 {
+			id := s.data.NextInput + 1
+			marker := strconv.FormatInt(id, 10)
+			return s.append(ctx, transaction{Inputs: []Input{{ID: id, Revision: snap.Revision, Host: h.Name, ItemID: h.Items[0].ID, Kind: "timer", Value: wire.Value{ItemID: h.Items[0].ID, Key: "__proxy_timer__", Clock: time.Now().Unix()}}}, State: map[string]*string{"timer:queued": &marker}})
+		}
+	}
+	return nil
+}
+func (s *Store) ResetRuntimeCaches(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return e
+	}
+	t := transaction{State: map[string]*string{}, Hosts: map[string]map[string]int64{}}
+	started := strconv.FormatInt(time.Now().Unix(), 10)
+	t.State["runtime:started"] = &started
+	for host, stats := range s.data.Hosts {
+		if stats["heartbeat_freq"] != 0 {
+			t.Hosts[host] = map[string]int64{"heartbeat_freq": 0}
+		}
+	}
+	for key := range s.data.State {
+		if strings.HasPrefix(key, "preprocess:") {
+			t.State[key] = nil
+		}
+	}
+	if len(t.State) == 0 && len(t.Hosts) == 0 {
+		return nil
+	}
+	return s.append(ctx, t)
+}
+func (s *Store) Prune(ctx context.Context, snap *config.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ready(ctx); e != nil {
+		return e
+	}
+	t, err := s.pruneState(time.Now())
+	if err != nil {
+		return err
+	}
+	if e := s.append(ctx, t); e != nil {
+		return e
+	}
+	if e := s.compactHistory(); e != nil {
+		s.fault = e
+		return e
+	}
+	if e := s.checkpoint(); e != nil {
+		s.fault = e
+		return e
+	}
+	return nil
+}
+
+func (s *Store) retiredInput(in *Input, key string) (bool, error) {
+	raw := s.data.State["trigger:retired:"+key]
+	if raw == "" {
+		return false, nil
+	}
+	watermark, revision, versioned := strings.Cut(raw, "/")
+	id, err := strconv.ParseInt(watermark, 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("invalid trigger retirement watermark")
+	}
+	if in.ID <= id {
+		return true, nil
+	}
+	if versioned {
+		retiredAt, err := strconv.ParseInt(revision, 10, 64)
+		if err != nil || retiredAt <= 0 {
+			return false, fmt.Errorf("invalid trigger retirement revision")
+		}
+		return in.Revision < retiredAt, nil
+	}
+	return false, nil
+}
+
+// TriggerRetired also fences old collection jobs accepted after deletion. New
+// generations may reuse the trigger ID, but never the retired configuration.
+func (s *Store) TriggerRetired(ctx context.Context, in *Input, host, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return false, err
+	}
+	return s.retiredInput(in, host+":"+id)
+}

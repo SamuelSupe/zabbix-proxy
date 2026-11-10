@@ -1,0 +1,192 @@
+package native
+
+import (
+	"bytes"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+type xmlValue struct {
+	Name       string
+	Attributes map[string]string
+	Text       string
+	Children   []*xmlValue
+}
+
+func xmlName(n xml.Name) string {
+	if n.Space != "" {
+		return n.Space + ":" + n.Local
+	}
+	return n.Local
+}
+func XMLToJSON(value string) (string, error) {
+	if len(value) > 32<<20 {
+		return "", fmt.Errorf("XML exceeds 32 MiB")
+	}
+	if _, err := XPath(value, "boolean(/*)"); err != nil {
+		return "", err
+	}
+	decoder := xml.NewDecoder(strings.NewReader(value))
+	var root *xmlValue
+	var stack []*xmlValue
+	nodes := 0
+	for {
+		token, err := decoder.RawToken()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			nodes++
+			if nodes > 100000 || len(stack) >= 128 {
+				return "", fmt.Errorf("XML complexity limit exceeded")
+			}
+			node := &xmlValue{Name: xmlName(token.Name), Attributes: map[string]string{}}
+			for _, a := range token.Attr {
+				node.Attributes[xmlName(a.Name)] = a.Value
+			}
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				parent.Children = append(parent.Children, node)
+			} else {
+				if root != nil {
+					return "", fmt.Errorf("multiple XML roots")
+				}
+				root = node
+			}
+			stack = append(stack, node)
+		case xml.EndElement:
+			if len(stack) == 0 || stack[len(stack)-1].Name != xmlName(token.Name) {
+				return "", fmt.Errorf("unbalanced XML")
+			}
+			stack = stack[:len(stack)-1]
+		case xml.CharData:
+			if len(stack) > 0 {
+				stack[len(stack)-1].Text += string(token)
+			}
+		case xml.Directive:
+			return "", fmt.Errorf("XML directives are not supported")
+		}
+	}
+	if root == nil || len(stack) > 0 {
+		return "", fmt.Errorf("invalid XML document")
+	}
+	var convert func(*xmlValue) any
+	convert = func(node *xmlValue) any {
+		text := node.Text
+		if len(node.Attributes) == 0 && len(node.Children) == 0 {
+			if text == "" {
+				return nil
+			}
+			return text
+		}
+		result := map[string]any{}
+		for key, value := range node.Attributes {
+			result["@"+key] = value
+		}
+		for _, child := range node.Children {
+			value := convert(child)
+			previous, ok := result[child.Name]
+			if !ok {
+				result[child.Name] = value
+			} else if array, ok := previous.([]any); ok {
+				result[child.Name] = append(array, value)
+			} else {
+				result[child.Name] = []any{previous, value}
+			}
+		}
+		if len(node.Children) == 0 && text != "" {
+			result["#text"] = text
+		}
+		return result
+	}
+	encoded, err := json.Marshal(map[string]any{root.Name: convert(root)})
+	return string(encoded), err
+}
+func JSONToXML(value string) (string, error) {
+	decoder := json.NewDecoder(strings.NewReader(value))
+	decoder.UseNumber()
+	var document map[string]any
+	if err := decoder.Decode(&document); err != nil {
+		return "", err
+	}
+	if decoder.Decode(new(any)) != io.EOF || len(document) != 1 {
+		return "", fmt.Errorf("XML conversion requires one root")
+	}
+	var out bytes.Buffer
+	encoder := xml.NewEncoder(&out)
+	nodes := 0
+	var write func(string, any, int) error
+	write = func(name string, value any, depth int) error {
+		nodes++
+		if depth > 128 || nodes > 100000 {
+			return fmt.Errorf("XML complexity limit exceeded")
+		}
+		if strings.ContainsAny(name, " <>\"'&=\t\r\n/") || name == "" {
+			return fmt.Errorf("invalid XML name")
+		}
+		if array, ok := value.([]any); ok {
+			for _, item := range array {
+				if err := write(name, item, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		start := xml.StartElement{Name: xml.Name{Local: name}}
+		object, structured := value.(map[string]any)
+		keys := []string{}
+		if structured {
+			for key := range object {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				if strings.HasPrefix(key, "@") {
+					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: strings.TrimPrefix(key, "@")}, Value: fmt.Sprint(object[key])})
+				}
+			}
+		}
+		if err := encoder.EncodeToken(start); err != nil {
+			return err
+		}
+		if structured {
+			for _, key := range keys {
+				if strings.HasPrefix(key, "@") {
+					continue
+				}
+				if key == "#text" {
+					if err := encoder.EncodeToken(xml.CharData(fmt.Sprint(object[key]))); err != nil {
+						return err
+					}
+				} else if err := write(key, object[key], depth+1); err != nil {
+					return err
+				}
+			}
+		} else if value != nil {
+			if err := encoder.EncodeToken(xml.CharData(fmt.Sprint(value))); err != nil {
+				return err
+			}
+		}
+		return encoder.EncodeToken(start.End())
+	}
+	for name, value := range document {
+		if err := write(name, value, 0); err != nil {
+			return "", err
+		}
+	}
+	if err := encoder.Flush(); err != nil {
+		return "", err
+	}
+	if _, err := XPath(out.String(), "boolean(/*)"); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}

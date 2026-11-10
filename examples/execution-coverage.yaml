@@ -1,0 +1,33 @@
+# Use a mock DataWay on :8080; token.example is a mock-only credential.
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/execution-coverage
+semantics_version: '7.4'
+timezone: Asia/Singapore
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+hosts:
+  - host: example-agent
+    allowed_ips: [127.0.0.1]
+    items:
+      - key: system.uptime
+        mode: active
+        value_type: uint
+        delay: 10s
+      - key: uptime.forecast
+        mode: calculated
+        value_type: float
+        formula: 'forecast(//system.uptime,#10,1m,"linear","value")'
+        delay: 10s
+      - key: uptime.threshold
+        mode: calculated
+        value_type: float
+        formula: 'timeleft(//system.uptime,#10,1d)'
+        delay: 10s
+    triggers:
+      - id: uptime-projection
+        name: Uptime projection
+        expression: 'forecast(//system.uptime,#10,1m)>1d'
+        event_name: 'Projection {{?forecast(//system.uptime,#10,1m)}.fmtnum(1)}; value={FUNCTION.VALUE1}; at={TIME}'
+        severity: 1

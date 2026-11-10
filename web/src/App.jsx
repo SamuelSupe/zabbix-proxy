@@ -1,0 +1,198 @@
+import React,{useEffect,useMemo,useState} from 'react';
+import {api,pretty,titles,rowsFor,putObject,removeObject,scopedPages,filterRows,hasSNMP,ownerPage} from './api';
+import {Brand,Icon,Button,Modal,Notice,Field} from './ui';
+import Lists from './Lists';
+import Dataway from './Dataway';
+import ZabbixServer from './ZabbixServer';
+import Correlations from './Correlations';
+import Sidebar from './Sidebar';
+import Editor from './Editor';
+import Publish,{SourceReport} from './Publish';
+import useConsoleRoute from './useConsoleRoute';
+
+function Login({onLogin}){
+ const [token,setToken]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ async function submit(event){
+  event.preventDefault();setBusy(true);setError('');
+  try{await api('session','POST',{token});setToken('');await onLogin();}
+  catch(err){setError(err.message);}finally{setBusy(false);}
+ }
+ return <div className="login-screen"><aside><Brand/></aside><main><form onSubmit={submit}>
+  <h2>登录配置控制台</h2><p>使用网关配置的管理员令牌。</p>
+  <Field label="管理员令牌"><input type="password" autoComplete="current-password" required value={token} onChange={e=>setToken(e.target.value)} placeholder="输入管理员令牌"/></Field>
+  {error&&<Notice error>{error}</Notice>}<Button primary type="submit" disabled={busy}>{busy?'正在登录…':'登录控制台'}</Button>
+  <small>令牌仅用于登录，不会保存在浏览器本地存储。</small>
+ </form></main></div>;
+}
+export default function App(){
+ const [collapsed,setCollapsed]=useState(false),[mobileOpen,setMobileOpen]=useState(false);
+ const [auth,setAuth]=useState(null),[workspace,setWorkspace]=useState(null),[status,setStatus]=useState(null),[statusError,setStatusError]=useState(''),[releases,setReleases]=useState([]);
+ const [search,setSearch]=useState(''),[statusFilter,setStatusFilter]=useState('all'),[sourceFilter,setSourceFilter]=useState('all'),[selected,setSelected]=useState('');
+ const [editing,setEditing]=useState(null),[editorDirty,setEditorDirty]=useState(false),[preview,setPreview]=useState(null),[busy,setBusy]=useState(false);
+ const [formVersion,setFormVersion]=useState(0),[reviewSaved,setReviewSaved]=useState(false),[reviewReturn,setReviewReturn]=useState('');
+ const [message,setMessage]=useState(''),[error,setError]=useState(''),[modal,setModal]=useState(null),[text,setText]=useState(''),[modalError,setModalError]=useState(''),[confirmation,setConfirmation]=useState(null);
+ function ask(message,confirmLabel='放弃修改',cancelLabel='继续编辑'){if(confirmation)return Promise.resolve(false);return new Promise(resolve=>setConfirmation({message,resolve,confirmLabel,cancelLabel}));}
+ function answer(choice){confirmation.resolve(choice);setConfirmation(null);}
+ const modalDirty=['raw','import'].includes(modal?.kind)&&text!==modal.original;
+ const [route,moveRoute]=useConsoleRoute({dirty:editorDirty||modalDirty,confirm:ask,onLeave:(next,previous)=>{
+  setFormVersion(version=>version+1);
+  setEditing(null);setEditorDirty(false);setModal(null);setMobileOpen(false);setSelected(window.history.state?.selected||'');setError('');setMessage('');
+  if(next.page!==previous.page){setSearch('');setStatusFilter('all');setSourceFilter('all');}
+ }});
+ const {page,host:hostScope,template:templateScope}=route;
+ useEffect(()=>{if(reviewSaved&&!editorDirty){setReviewSaved(false);void navigate('publish');}},[reviewSaved,editorDirty]);
+ useEffect(()=>{if(page==='publish'&&workspace&&!preview)void previewChanges(true);},[page,workspace?.draft.revision]);
+ async function navigate(next,options={}){if(await moveRoute(next,options)){if(options.selected)setSelected(options.selected);}}
+ function selectRow(key){
+  setSelected(key);
+  if(['hosts','snmp','templates'].includes(page))window.history.replaceState({...window.history.state,selected:key},'');
+ }
+ function edit(row){setReviewReturn('');selectRow(row.key);setEditorDirty(false);setEditing(row);setMessage('');setError('');}
+ async function leaveEditor(){
+  if(editorDirty&&!await ask('表单尚未保存，放弃修改并返回列表？','放弃并返回'))return;
+  setEditing(null);setEditorDirty(false);setError('');
+ }
+ async function load(){
+  const [w,s,history]=await Promise.all([api('workspace'),api('status'),api('releases')]);
+  setWorkspace(w);setStatus(s);setStatusError('');setReleases(history);setAuth(true);setPreview(null);
+  if(w.error)setError(w.error);
+  return w;
+ }
+ useEffect(()=>{load().catch(err=>{if(err.status===401)setAuth(false);else{setAuth(true);setError(err.message);}});},[]);
+ useEffect(()=>{
+  if(!auth)return;
+  const id=setInterval(()=>api('status').then(value=>{setStatus(value);setStatusError('');}).catch(err=>{if(err.status===401)setAuth(false);else setStatusError('运行状态刷新失败，当前显示上次读取结果：'+err.message);}),5000);
+  return()=>clearInterval(id);
+ },[auth]);
+ async function action(fn,success,keepFeedback=false){
+  setBusy(true);if(!keepFeedback){setError('');setMessage('');}
+  try{await fn();if(success)setMessage(success);return true;}
+  catch(err){setError(err.message);if(err.status===401)setAuth(false);if(err.preview)setPreview(err.preview);return false;}
+  finally{setBusy(false);}
+ }
+ async function saveDocument(document){await api('workspace','PUT',{expected:workspace.draft.revision,document});return load();}
+ async function saveObject(row,value){
+  return action(async()=>{
+   const next=await saveDocument(putObject(workspace.draft.document,page,row,value));
+   const identity=['hosts','snmp'].includes(page)?'host':page==='templates'?'name':page==='triggers'?'id':'key';
+   const target=rowsFor(next,page,templateScope).find(entry=>entry.value[identity]===value[identity]&&(!scopedPages.includes(page)||(entry.host===row.host&&entry.template===row.template)));
+   const cleared=[];
+   if(target){
+    if(!filterRows([target],{source:sourceFilter}).length){setSourceFilter('all');cleared.push('来源');}
+    if(!filterRows([target],{state:statusFilter}).length){setStatusFilter('all');cleared.push('状态');}
+    if(!filterRows([target],{query:search}).length){setSearch('');cleared.push('搜索');}
+    selectRow(target.key);
+   }
+   setEditing(null);setEditorDirty(false);
+   setMessage('已保存，应用更改后生效。'+(cleared.length?'已清除不再匹配的'+cleared.join('、')+'筛选，以显示此对象。':''));
+  });
+ }
+ async function saveDestination(value,content){
+  return action(async()=>{await api('dataway','PUT',{expected:workspace.draft.revision,dataway:value,content});await load();setEditorDirty(false);setReviewReturn('dataway');setReviewSaved(true);});
+ }
+ async function saveZabbix(value,content){
+  return action(async()=>{await api('zabbix','PUT',{expected:workspace.draft.revision,zabbix:value,content});await load();setEditorDirty(false);setReviewReturn('zabbix');setReviewSaved(true);});
+ }
+ async function refreshZabbix(){
+  return action(async()=>{const result=await api('zabbix-refresh','POST',{expected:workspace.draft.revision});const fresh=await api('status');setStatus(fresh);await navigate('publish');setPreview(result);});
+ }
+ async function remove(row){
+  if(!await ask('移除本地定义后，将恢复模板或导入来源的配置；应用更改后生效。','移除本地定义','取消'))return;
+  await action(async()=>{await saveDocument(removeObject(workspace.draft.document,page,row));setEditing(null);setEditorDirty(false);},'已移除本地定义，应用更改后生效。');
+ }
+ function create(){
+  let value={};const host=hostScope||workspace.effective?.hosts?.[0]?.host;
+  if(page==='hosts')value={host:'',transport:'unencrypted',allowed_ips:['127.0.0.1/32'],enabled:true,items:[]};
+  else if(page==='snmp')value={host:'',enabled:true,snmp_interfaces:[{id:'snmp1',main:true,address:'',version:'2c'}],items:[]};
+  else if(page==='templates')value={name:'',items:[],triggers:[]};
+  else if(page==='triggers')value={id:'',name:'',expression:'',severity:2,enabled:true};
+  else value={key:'',name:'',mode:'active',value_type:page==='discovery'?'text':'float',delay:'60s',enabled:true,...(page==='discovery'?{discovery:{lifetime:'1d',item_prototypes:[],trigger_prototypes:[]}}:{})};
+  if(scopedPages.includes(page)&&hasSNMP(workspace.effective?.hosts?.find(h=>h.host===host))&&['items','discovery'].includes(page))value={...value,mode:'snmp',snmp_oid:'',value_type:page==='discovery'?'text':'uint'};
+  if(templateScope&&!(workspace.effective?.templates||[]).some(t=>t.name===templateScope)){setError('当前模板已不存在，请重新选择配置范围。');return;}
+  if(scopedPages.includes(page)&&!templateScope){
+   if(!host&&!(workspace.effective?.templates||[]).length){setError('请先创建主机或模板，再添加采集规则。');return;}
+   if(!hostScope||!workspace.effective?.hosts?.some(h=>h.host===host)){setModal({kind:'chooseHost',value});return;}
+  }
+  edit({value,template:templateScope||undefined,host:scopedPages.includes(page)&&!templateScope?host:undefined,local:{},isNew:true});
+ }
+ async function openActive(){await action(async()=>setModal({kind:'active',report:await api('active')}));}
+ function openSources(row){
+  const query=row.template|| (['hosts','snmp'].includes(page)?row.value.host:page==='templates'?row.value.name:(row.value.key||row.value.id||row.value.name||'').split('[')[0]);
+  setModal({kind:'sources',report:workspace.report,host:row.host||'',query});
+ }
+ async function previewChanges(keepFeedback=false){await action(async()=>setPreview(await api('preview','POST',{expected:workspace.draft.revision})),null,keepFeedback);}
+ async function publish(confirmDataway=false){
+  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway});await load();setReviewReturn('');if(result.error)setError(result.error);},'更改已应用。');
+ }
+ async function discard(){
+  if(!await ask('放弃尚未应用的更改？已生效配置不受影响。','放弃更改','保留更改'))return;
+  await action(async()=>{await api('workspace','DELETE',{expected:workspace.draft.revision});await load();},'已重新载入源配置。');
+ }
+ async function restore(id){
+  if(!await ask('恢复到此变更之前的配置？将先显示差异，确认应用后生效。','查看恢复更改','取消'))return;
+  await action(async()=>{await api('restore','POST',{expected:workspace.draft.revision,release:id});await load();},'恢复配置已准备好，确认应用后生效。');
+ }
+ function openText(kind){
+  const content=kind==='raw'?pretty(workspace.draft.document):'';
+  setText(content);setModalError('');setModal({kind,original:content});
+ }
+ async function closeModal(){
+  if(modalDirty&&!await ask('关闭窗口并放弃尚未保存的内容？'))return;
+  setModal(null);
+ }
+ async function submitModal(){
+  setModalError('');setBusy(true);
+  try{
+   if(modal.kind==='raw'){await saveDocument(JSON.parse(text));setModal(null);setMessage('配置已保存，应用更改后生效。');}
+   else if(modal.kind==='import'){await api('import','POST',{expected:workspace.draft.revision,content:text});await load();setModal(null);setMessage('配置已导入，应用更改后生效。本地显式字段保持优先。');}
+  }catch(err){setModalError(err.message);}finally{setBusy(false);}
+ }
+ const allRows=useMemo(()=>workspace&&!['publish','dataway','zabbix','correlations'].includes(page)?rowsFor(workspace,page,templateScope):[],[workspace,page,templateScope]);
+ const filtered=useMemo(()=>filterRows(allRows,{host:scopedPages.includes(page)?hostScope:'',state:statusFilter,source:sourceFilter,query:search}),[allRows,page,hostScope,statusFilter,sourceFilter,search]);
+ if(auth===false)return <Login onLogin={load}/>;
+ if(!workspace)return <div className="loading"><Brand/><p>{error||'正在读取配置…'}</p><Button onClick={()=>action(load)}>重新加载</Button></div>;
+ const configuration=status?.configuration||workspace.configuration;
+ const contextHost=editing?.template||templateScope||editing?.host||hostScope;
+ const contextTemplate=Boolean(editing?.template||templateScope);
+ const reviewedSame=preview?.no_changes&&preview.active_revision===configuration.active_revision&&!configuration.pending;
+ const pending=(workspace.draft.saved&&!reviewedSame)||configuration.pending||workspace.draft.conflict;
+ const unsaved=editorDirty||modalDirty;
+ const stateLabel=editorDirty?'表单未保存':workspace.draft.conflict?'来源文件冲突':workspace.draft.saved?'有未应用的更改':configuration.pending?'有来源更新待应用':'与源配置一致';
+ const pageTitle=editing?(editing.isNew?'新建':'编辑')+(page==='snmp'?'SNMP 设备':titles[page]):titles[page];
+ return <div className={'app-shell '+(collapsed?'is-collapsed ':'')+(mobileOpen?'is-mobile-open':'')}>
+  <button className="nav-backdrop" aria-label="关闭菜单" onClick={()=>setMobileOpen(false)}/>
+  <Sidebar page={page} onNavigate={navigate} collapsed={collapsed} onCollapse={()=>setCollapsed(v=>!v)} onLogout={async()=>{
+   if(editorDirty&&!await ask('表单尚未保存，放弃修改并退出？','放弃并退出'))return;
+   await action(async()=>{await api('session','DELETE',{});setAuth(false);setWorkspace(null);setEditing(null);setEditorDirty(false);});
+  }}/>
+  <div className="main-shell">
+   <header className="topbar"><nav className={'breadcrumb '+(contextHost?'has-host':'')} aria-label="当前位置">
+    <button className="icon-button mobile-nav-toggle" aria-label="打开菜单" onClick={()=>setMobileOpen(true)}><Icon name="menu"/></button>
+    <span className="breadcrumb-section">{['publish','dataway','zabbix'].includes(page)?'管理':'数据采集'}</span>
+    {contextHost&&<><span className="breadcrumb-root-divider">/</span><button className="text-button breadcrumb-host" onClick={()=>navigate(contextTemplate?'templates':ownerPage(workspace,contextHost),{selected:contextHost})}>{contextHost}{contextTemplate?'（模板）':''}</button></>}
+    <span>/</span>{editing?<button className="breadcrumb-page" aria-label={'返回'+titles[page]+'列表'} onClick={()=>navigate(page,{host:hostScope,template:templateScope})}>{titles[page]}</button>:<strong>{titles[page]}</strong>}{editing&&<><span>/</span><strong>{editing.isNew?'新建':'编辑'}</strong></>}
+   </nav><div className="header-config-state">{page!=='publish'&&<Button quiet onClick={()=>navigate('publish')} disabled={unsaved} title={unsaved?'先保存当前修改':undefined}>{pending?'查看更改':'配置更改'}</Button>}</div></header>
+   <main className="content">
+    <div className="page-heading"><h1>{pageTitle}</h1><div className="actions">
+     {editing?null:!['publish','dataway','zabbix','correlations'].includes(page)?<>{['hosts','snmp'].includes(page)&&<Button icon="upload" onClick={()=>openText('import')}>导入配置</Button>}<Button primary icon="plus" onClick={create}>新建{page==='snmp'?'设备':titles[page]}</Button></>:null}
+     {page==='publish'&&<>{reviewReturn&&<Button onClick={()=>navigate(reviewReturn)} disabled={busy}>返回修改</Button>}<Button onClick={()=>previewChanges()} disabled={busy}>{busy?'正在检查…':'刷新更改'}</Button></>}
+
+    </div></div>
+    {editing&&<div className="page-intro"><p>{editing.value.key||editing.value.name||editing.value.host||'填写配置'}</p></div>}
+    {(pending&&!unsaved)&&<div className="draft-bar workspace-state" aria-label="配置状态"><span><i className="dot warning"/>{unsaved?'修改尚未保存':stateLabel}</span>{workspace.draft.conflict&&<span>源文件已变化，请在“配置更改”中处理冲突。</span>}</div>}
+    {configuration.using_last_valid&&configuration.last_error&&page!=='publish'&&<Notice error>来源配置更新失败，正在使用上次生效配置。<button className="text-button" onClick={()=>navigate('publish')}>查看配置诊断</button></Notice>}
+    {message&&<Notice>{message}</Notice>}{error&&<Notice error>{error}</Notice>}{statusError&&<Notice error>{statusError}</Notice>}
+    {page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},'已保存，应用更改后生效。')} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty}/>:page==='publish'?<div className="workspace-panel"><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} onRaw={()=>openText('raw')}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
+   </main>
+  </div>
+  {modal&&<Modal title={modal.kind==='active'?'生效配置与字段来源':modal.kind==='sources'?'待应用配置的字段来源':modal.kind==='raw'?'编辑本地源配置':modal.kind==='chooseHost'?'选择配置对象':'导入 Zabbix 配置'} onClose={closeModal} wide={modal.kind!=='chooseHost'}>
+   {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:'主机 · '+h.host})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:'模板 · '+t.name}))].map(owner=><button key={owner.label} onClick={async()=>{await navigate(page,{host:owner.host||'',template:owner.template||''});edit({value:modal.value,host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
+    <Notice>{modal.kind==='raw'?'编辑主配置 JSON，保留未声明字段的继承关系。应用时会写回 YAML；原文件的注释和格式不会保留。':'粘贴 Zabbix 导出的 YAML、JSON 或 XML，导入到独立来源并保留原始内容。本地显式字段优先。'}</Notice>
+    {modal.kind==='import'&&<Field label="读取本地文件"><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files[0];if(file)setText(await file.text());}}/></Field>}
+    <textarea className="code raw-editor" aria-label={modal.kind==='raw'?'源配置 JSON':'导出配置内容'} value={text} onChange={e=>setText(e.target.value)} spellCheck="false"/>
+    {modalError&&<Notice error>{modalError}</Notice>}<div className="modal-actions"><Button onClick={closeModal} disabled={busy}>取消</Button><Button primary onClick={submitModal} disabled={busy}>{busy?'正在保存…':modal.kind==='raw'?'保存':'导入'}</Button></div>
+   </>}
+  </Modal>}
+  {confirmation&&<Modal title="确认操作" onClose={()=>answer(false)}><p>{confirmation.message}</p><div className="modal-actions"><Button onClick={()=>answer(false)}>{confirmation.cancelLabel}</Button><Button primary onClick={()=>answer(true)}>{confirmation.confirmLabel}</Button></div></Modal>}
+ </div>;
+}

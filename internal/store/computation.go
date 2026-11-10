@@ -1,0 +1,213 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"sort"
+	"strconv"
+	"strings"
+
+	"zabbix-proxy/internal/config"
+)
+
+const (
+	maxComputationInputs = 32
+	maxComputationBytes  = 4 << 20
+)
+
+var ErrComputationChanged = errors.New("computation base changed")
+
+// Keep singleton records readable in their original format. An older replica
+// must reject an array instead of silently accepting outputs without consuming inputs.
+type inputIDs []int64
+
+func (ids inputIDs) MarshalJSON() ([]byte, error) {
+	if len(ids) == 1 {
+		return strconv.AppendInt(nil, ids[0], 10), nil
+	}
+	return json.Marshal([]int64(ids))
+}
+
+func (ids *inputIDs) UnmarshalJSON(raw []byte) error {
+	if len(raw) > 0 && raw[0] == '[' {
+		var batch []int64
+		if err := json.Unmarshal(raw, &batch); err != nil {
+			return err
+		}
+		if len(batch) < 2 || len(batch) > maxComputationInputs {
+			return fmt.Errorf("invalid computation batch size")
+		}
+		var previous int64
+		for _, id := range batch {
+			if id <= previous {
+				return fmt.Errorf("computation inputs are not in queue order")
+			}
+			previous = id
+		}
+		*ids = batch
+		return nil
+	}
+	var id int64
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return err
+	}
+	if id == 0 {
+		*ids = nil
+	} else {
+		*ids = inputIDs{id}
+	}
+	return nil
+}
+
+// ComputationBatch belongs to the domain's single computation worker. It
+// stages a queue prefix, with no writes visible until the full commit succeeds.
+type ComputationBatch struct {
+	Inputs     []Input
+	store      *Store
+	generation uint64
+	tx         transaction
+	bytes      int
+}
+
+func (s *Store) BeginComputation(ctx context.Context) (*ComputationBatch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return nil, err
+	}
+	inputs, err := s.nextInputs(maxComputationInputs)
+	if err != nil {
+		return nil, err
+	}
+	return &ComputationBatch{Inputs: inputs, store: s, generation: s.computationGeneration,
+		tx: transaction{State: map[string]*string{}}}, nil
+}
+
+func (b *ComputationBatch) ready(ctx context.Context) error {
+	if err := b.store.ready(ctx); err != nil {
+		return err
+	}
+	if b.store.computationGeneration != b.generation {
+		return ErrComputationChanged
+	}
+	return nil
+}
+
+func (b *ComputationBatch) Stage(ctx context.Context, in *Input, result Result) (bool, error) {
+	next := len(b.tx.Consume)
+	if result.Discovery != nil || next >= len(b.Inputs) || in.ID != b.Inputs[next].ID {
+		return false, fmt.Errorf("result does not belong to the computation batch prefix")
+	}
+	bytes := computationBytes(result)
+	if next != 0 && b.bytes+bytes > maxComputationBytes {
+		return false, nil
+	}
+	s := b.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := b.ready(ctx); err != nil {
+		return false, err
+	}
+	t := transaction{State: map[string]*string{}}
+	if err := s.stageComputation(&t, in, result); err != nil {
+		return false, err
+	}
+	for i := range t.Outputs {
+		t.Outputs[i].ID += int64(len(b.tx.Outputs))
+	}
+	b.tx.Consume = append(b.tx.Consume, t.Consume...)
+	b.tx.History = append(b.tx.History, t.History...)
+	b.tx.Outputs = append(b.tx.Outputs, t.Outputs...)
+	maps.Copy(b.tx.State, t.State)
+	b.bytes += bytes
+	return true, nil
+}
+
+func computationBytes(result Result) int {
+	bytes := 256
+	for _, sample := range result.History {
+		bytes += 128 + len(sample.Value)*6
+		if sample.Log != nil {
+			bytes += 128 + len(sample.Log.Source)*6
+		}
+	}
+	for _, output := range result.Outputs {
+		bytes += 256 + len(output.Payload)*2 + (len(output.TriggerHost)+len(output.TriggerID)+len(output.Stream))*6
+	}
+	for key, value := range result.State {
+		bytes += 16 + (len(key)+len(value))*6
+	}
+	return bytes
+}
+
+func (b *ComputationBatch) Commit(ctx context.Context) error {
+	s := b.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := b.ready(ctx); err != nil {
+		return err
+	}
+	if len(b.tx.Consume) == 0 {
+		return nil
+	}
+	return s.append(ctx, b.tx)
+}
+
+func (b *ComputationBatch) State(ctx context.Context, key string) (string, error) {
+	if value, ok := b.tx.State[key]; ok {
+		if value == nil {
+			return "", nil
+		}
+		return *value, nil
+	}
+	return b.store.State(ctx, key)
+}
+
+func (b *ComputationBatch) HistoryAt(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
+	base, err := b.store.HistoryAt(ctx, item, since, until, ns, limit)
+	if err != nil || limit == 0 {
+		return base, err
+	}
+	var pending []Sample
+	for i := len(b.tx.History) - 1; i >= 0; i-- {
+		v := b.tx.History[i]
+		if v.ItemID == item && v.Clock >= since && (v.Clock < until || v.Clock == until && v.NS <= ns) {
+			pending = append(pending, v)
+		}
+	}
+	if len(pending) == 0 {
+		return base, nil
+	}
+	// Stable sorting preserves later arrival first for equal timestamps.
+	rows := append(pending, base...)
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].Clock == rows[j].Clock {
+			return rows[i].NS > rows[j].NS
+		}
+		return rows[i].Clock > rows[j].Clock
+	})
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
+func (b *ComputationBatch) TriggerStates(ctx context.Context, snap *config.Snapshot) (map[string]string, error) {
+	states, err := b.store.TriggerStates(ctx, snap)
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range b.tx.State {
+		if strings.HasPrefix(key, "trigger:") {
+			if value == nil {
+				delete(states, key)
+			} else {
+				states[key] = *value
+			}
+		}
+	}
+	return states, nil
+}

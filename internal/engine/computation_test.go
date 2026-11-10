@@ -1,0 +1,95 @@
+package engine
+
+import (
+	"context"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/GuanceCloud/cliutils/point"
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/store"
+	"zabbix-proxy/internal/wire"
+)
+
+func TestComputationBatchPreservesSequentialHistoryTrendsAndEvents(t *testing.T) {
+	ctx := context.Background()
+	host := config.Host{Items: []config.Item{
+		{Key: "counter", ValueType: "uint", Preprocessing: []config.Step{{Type: "SIMPLE_CHANGE"}}},
+		{Key: "dependent", Mode: "dependent", Master: "counter", ValueType: "uint"},
+	}, Triggers: []config.Trigger{{ID: "high", Name: "High counter", Expression: "sum(//dependent,#2)>12"}}}
+	const start = int64(1700000000)
+	type observed struct {
+		history    [][]store.Sample
+		trend      string
+		events     []string
+		eventKinds []string
+	}
+	run := func(batched bool) observed {
+		t.Helper()
+		e, snap, path := semanticEngine(t, host)
+		e.eventClock = func() time.Time { return time.Unix(start, 0) }
+		var inputs []wire.Value
+		for i, sample := range []struct {
+			value  string
+			offset int64
+		}{{"100", 0}, {"104", 1}, {"111", 1}, {"126", 2}, {"127", 3}, {"128", 4}, {"129", 1}} {
+			inputs = append(inputs, wire.Value{ID: uint64(i + 1), Key: "counter", Value: &sample.value, Clock: start + sample.offset})
+		}
+		if accepted, rejected, err := e.Store.Accept(ctx, snap, "h", "session", inputs); err != nil || accepted != len(inputs) || rejected != 0 {
+			t.Fatal(accepted, rejected, err)
+		}
+		before, err := e.Store.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batched {
+			if err := e.processBatch(ctx); err != nil {
+				t.Fatal(err)
+			}
+			after, err := e.Store.Status(ctx)
+			if err != nil || after["inbox"] != 0 || after["wal_sequence"]-before["wal_sequence"] != 1 {
+				t.Fatalf("expected one computation commit: %v, %v", after, err)
+			}
+			e.Store.Close()
+			e.Store, err = store.Open(path, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.Store.Close)
+		} else {
+			drainSemantic(t, e)
+		}
+		var got observed
+		for _, item := range snap.Hosts[0].Items[:2] {
+			history, err := e.Store.History(ctx, item.ID, 0, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got.history = append(got.history, history)
+		}
+		got.trend, err = e.Store.State(ctx, trendKey(snap.Hosts[0].Items[0].ID, start/3600*3600, "uint"))
+		if err != nil || got.trend == "" {
+			t.Fatal(got.trend, err)
+		}
+		batch, err := e.Store.Batch(ctx, "keyevent", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoder := point.GetDecoder(point.WithDecEncoding(point.Protobuf))
+		defer point.PutDecoder(decoder)
+		points, err := decoder.Decode(batch.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range points {
+			got.events = append(got.events, p.GetTag("df_event_id")+"/"+p.GetTag("df_fault_id"))
+			got.eventKinds = append(got.eventKinds, p.GetTag("event_kind"))
+		}
+		return got
+	}
+	serial, batched := run(false), run(true)
+	if !reflect.DeepEqual(serial.eventKinds, []string{"trigger_problem", "trigger_recovery"}) || !reflect.DeepEqual(serial, batched) {
+		t.Fatalf("serial=%+v, batch=%+v", serial, batched)
+	}
+}

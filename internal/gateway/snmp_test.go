@@ -1,0 +1,369 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosnmp/gosnmp"
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/engine"
+	"zabbix-proxy/internal/snmp"
+	"zabbix-proxy/internal/store"
+)
+
+func snmpReceiver(t *testing.T, hosts []config.Host, max int) (*Gateway, func()) {
+	t.Helper()
+	socket, e := net.ListenPacket("udp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	address := socket.LocalAddr().String()
+	socket.Close()
+	c := &config.Config{StateDir: filepath.Join(t.TempDir(), "state"), MaxFrame: 1 << 20, MaxPending: max, SNMPTraps: config.SNMPTraps{Listen: address}, Dataway: config.Dataway{URL: "http://127.0.0.1:9", Batch: 1}, Hosts: hosts}
+	snapshot, e := c.Compile()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = engine.Validate(snapshot); e != nil {
+		t.Fatal(e)
+	}
+	s, e := store.Open(c.StateDir, max)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { s.Close() })
+	if e = s.Apply(context.Background(), snapshot); e != nil {
+		t.Fatal(e)
+	}
+	g := &Gateway{Config: c, Store: s}
+	stop := startSNMPReceiver(t, g)
+	return g, stop
+}
+func startSNMPReceiver(t *testing.T, g *Gateway) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	before, _ := g.Store.State(ctx, "snmp:engine:boots")
+	go func() { done <- g.receiveSNMPTraps(ctx) }()
+	waitConfiguration(t, func() bool {
+		raw, e := g.Store.State(ctx, "snmp:engine:boots")
+		return e == nil && raw != "" && raw != before
+	})
+	return func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+func trapHost(name string, iface config.SNMPInterface) config.Host {
+	iface.ID = "snmp1"
+	iface.Address = "127.0.0.1:161"
+	return config.Host{Name: name, SNMPInterfaces: []config.SNMPInterface{iface}, Items: []config.Item{{Key: `snmptrap["linkDown"]`, Mode: "snmptrap", Delay: "0", ValueType: "log"}, {Key: "snmptrap.fallback", Mode: "snmptrap", Delay: "0", ValueType: "log"}}}
+}
+
+func TestRealNetSNMPTrapSecurityMatrixAndRouting(t *testing.T) {
+	binary, e := exec.LookPath("snmptrap")
+	if e != nil {
+		t.Skip("Net-SNMP CLI required")
+	}
+	type testCase struct {
+		host config.Host
+		args []string
+	}
+	var cases []testCase
+	cases = append(cases, testCase{trapHost("v1", config.SNMPInterface{Version: "1", Community: "one"}), []string{"-v1", "-c", "one"}}, testCase{trapHost("v2", config.SNMPInterface{Version: "2c", Community: "two"}), []string{"-v2c", "-c", "two"}})
+	cases = append(cases, testCase{trapHost("v3none", config.SNMPInterface{Version: "3", SecurityName: "none", SecurityLevel: "noAuthNoPriv"}), []string{"-v3", "-l", "noAuthNoPriv", "-u", "none"}})
+	for _, auth := range []string{"MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512"} {
+		wire := auth
+		if auth == "SHA1" {
+			wire = "SHA"
+		}
+		name := "user_" + auth
+		iface := config.SNMPInterface{Version: "3", SecurityName: name, SecurityLevel: "authNoPriv", AuthProtocol: auth, AuthPassphrase: "authentication-secret"}
+		args := []string{"-v3", "-u", name, "-l", "authNoPriv", "-a", wire, "-A", "authentication-secret", "-e", "80000000010203040506", "-Z", "5,100"}
+		cases = append(cases, testCase{trapHost(name, iface), args})
+		for _, priv := range []struct{ name, wire string }{{"DES", "DES"}, {"AES128", "AES"}, {"AES192", "AES-192"}, {"AES256", "AES-256"}, {"AES192C", "AES-192-C"}, {"AES256C", "AES-256-C"}} {
+			name := "user_" + auth + "_" + priv.name
+			iface.SecurityName = name
+			iface.SecurityLevel = "authPriv"
+			iface.PrivProtocol = priv.name
+			iface.PrivPassphrase = "privacy-secret"
+			args := []string{"-v3", "-u", name, "-l", "authPriv", "-a", wire, "-A", "authentication-secret", "-x", priv.wire, "-X", "privacy-secret", "-e", "80000000010203040506", "-Z", "5,100"}
+			cases = append(cases, testCase{trapHost(name, iface), args})
+		}
+	}
+	var hosts []config.Host
+	for _, c := range cases {
+		hosts = append(hosts, c.host)
+	}
+	g, stop := snmpReceiver(t, hosts, 10000)
+	defer stop()
+	dir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.host.Name, func(t *testing.T) {
+			args := append([]string{"-m", ""}, tc.args...)
+			args = append(args, g.Config.SNMPTraps.Listen)
+			if tc.host.Name == "v1" {
+				args = append(args, ".1.3.6.1.4.1.99999", "127.0.0.1", "2", "0", "100")
+			} else {
+				args = append(args, "100", ".1.3.6.1.6.3.1.1.5.3")
+			}
+			args = append(args, ".1.3.6.1.4.1.99999.1", "s", "security-matrix")
+			cmd := exec.Command(binary, args...)
+			cmd.Env = append(os.Environ(), "MIBS=", "SNMP_PERSISTENT_DIR="+dir)
+			if out, e := cmd.CombinedOutput(); e != nil {
+				t.Fatalf("net-snmp sender: %v %s", e, out)
+			}
+			waitConfiguration(t, func() bool { status, _ := g.Store.Status(context.Background()); return status["inbox"] == 1 })
+			in, e := g.Store.Next(context.Background())
+			if e != nil || in.Host != tc.host.Name || in.Value.Value == nil || !strings.Contains(*in.Value.Value, "security-matrix") {
+				t.Fatal(in, e)
+			}
+			snapshot, _ := g.Store.Snapshot(context.Background(), 0)
+			var item config.Item
+			for _, host := range snapshot.Hosts {
+				if host.Name == in.Host {
+					for _, it := range host.Items {
+						if it.ID == in.ItemID {
+							item = it
+						}
+					}
+				}
+			}
+			if item.Key != `snmptrap["linkDown"]` {
+				t.Fatal("trap did not match regular item", item)
+			}
+			eng := &engine.Engine{Store: g.Store}
+			result, e := eng.Process(context.Background(), in)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = g.Store.Commit(context.Background(), in, result); e != nil {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
+func TestInformCommitDedupCapacityAndRestart(t *testing.T) {
+	for _, version := range []string{"2c", "3"} {
+		t.Run(version, func(t *testing.T) {
+			g, stop := snmpReceiver(t, []config.Host{trapHost("inform", config.SNMPInterface{Version: version, Community: "two", SecurityName: "inform", SecurityLevel: "authPriv", AuthProtocol: "SHA256", AuthPassphrase: "authentication-secret", PrivProtocol: "AES128", PrivPassphrase: "privacy-secret"})}, 1)
+			snapshot, _ := g.Store.Snapshot(context.Background(), 0)
+			iface := snapshot.Hosts[0].SNMPInterfaces[0]
+			iface.Address = g.Config.SNMPTraps.Listen
+			client, e := snmp.Client(context.Background(), iface, "200ms")
+			if e != nil {
+				t.Fatal(e)
+			}
+			client.Retries = 0
+			if e = client.Connect(); e != nil {
+				t.Fatal(e)
+			}
+			defer client.Conn.Close()
+			trap := gosnmp.SnmpTrap{IsInform: true, Variables: []gosnmp.SnmpPDU{{Name: ".1.3.6.1.2.1.1.3.0", Type: gosnmp.TimeTicks, Value: uint32(100)}, {Name: ".1.3.6.1.6.3.1.1.4.1.0", Type: gosnmp.ObjectIdentifier, Value: ".1.3.6.1.6.3.1.1.5.4"}}}
+			var requestID uint32 = 42
+			for i := 0; i < 2; i++ {
+				client.SetRequestID(requestID - 1)
+				response, err := client.SendTrap(trap)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requestID = response.RequestID
+			}
+			status, _ := g.Store.Status(context.Background())
+			if status["inbox"] != 1 {
+				t.Fatal("Inform retry duplicated durable receipt", status)
+			}
+			client.SetRequestID(requestID)
+			if _, e = client.SendTrap(trap); e == nil {
+				t.Fatal("unpersisted Inform acknowledged while WAL full")
+			}
+			stop()
+			g.Store.Close()
+			s, e := store.Open(g.Config.StateDir, 1)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer s.Close()
+			g.Store = s
+			stop = startSNMPReceiver(t, g)
+			defer stop()
+			if sec, ok := client.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok {
+				sec.AuthoritativeEngineBoots = 2
+				sec.AuthoritativeEngineTime = 0
+			}
+			client.SetRequestID(requestID - 1)
+			if _, e = client.SendTrap(trap); e != nil {
+				t.Fatal("durable retry failed after restart", e)
+			}
+			status, _ = s.Status(context.Background())
+			if status["inbox"] != 1 {
+				t.Fatal(status)
+			}
+			boots, _ := s.State(context.Background(), "snmp:engine:boots")
+			if boots != "2" {
+				t.Fatal("SNMP engine boots not durable", boots)
+			}
+		})
+	}
+}
+
+func TestTrapFileCursorAndRenameRotation(t *testing.T) {
+	g, stop := snmpReceiver(t, []config.Host{trapHost("file", config.SNMPInterface{Version: "2c", Community: "unused"})}, 100)
+	stop()
+	path := filepath.Join(t.TempDir(), "traps.log")
+	g.Config.SNMPTraps.File = path
+	if e := os.WriteFile(path, []byte("2026-11-07 ZBXTRAP 127.0.0.1\nlinkDown first\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	waitConfiguration(t, func() bool { status, _ := g.Store.Status(ctx); return status["inbox"] == 1 })
+	cancel()
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	if e := os.Rename(path, path+".1"); e != nil {
+		t.Fatal(e)
+	}
+	os.WriteFile(path, []byte("2026-11-07 ZBXTRAP 127.0.0.1\nlinkDown second\n"), 0600)
+	waitConfiguration(t, func() bool { status, _ := g.Store.Status(ctx); return status["inbox"] == 2 })
+	cancel()
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestTrapFileDrainsRenamedHandleAndSkipsIncompleteTail(t *testing.T) {
+	g, stop := snmpReceiver(t, []config.Host{trapHost("file", config.SNMPInterface{Version: "2c", Community: "unused"})}, 100)
+	stop()
+	path := filepath.Join(t.TempDir(), "traps.log")
+	g.Config.SNMPTraps.File = path
+	const header = "2026-11-07 ZBXTRAP 127.0.0.1\n"
+	if err := os.WriteFile(path, []byte(header+"linkDown first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	wait := func(want int64) {
+		waitConfiguration(t, func() bool { s, _ := g.Store.Status(ctx); return s["inbox"] == want })
+	}
+	wait(1)
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.OpenFile(path+".1", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = old.WriteString(header + "linkDown second\n" + header + "incomplete")
+	old.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(2) // The replacement does not exist yet.
+	if err := os.WriteFile(path, []byte(header+"linkDown third\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wait(3)
+	// Truncate while a partial record is buffered. The new file is larger
+	// than the last committed offset but smaller than the descriptor offset.
+	current, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = current.WriteString(header + "linkDown fourth\n" + header + strings.Repeat("x", 512))
+	current.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(4)
+	if err := os.WriteFile(path, []byte(header+strings.Repeat("padding ", 20)+"linkDown fifth\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wait(5)
+	for _, want := range []string{"first", "second", "third", "fourth", "fifth"} {
+		in, err := g.Store.Next(ctx)
+		if err != nil || in.Value.Value == nil || !strings.HasSuffix(*in.Value.Value, "linkDown "+want) {
+			t.Fatalf("expected %s trap: %+v, %v", want, in, err)
+		}
+		if err := g.Store.Commit(ctx, in, store.Result{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestNativeSNMPTrapComparison(t *testing.T) {
+	path := os.Getenv("ZABBIX_NATIVE_VECTORS")
+	if path == "" {
+		t.Skip("run scripts/zabbix-semantics.py for original trap history")
+	}
+	dir := filepath.Dir(path)
+	raw, err := os.ReadFile(filepath.Join(dir, "snmp-trap.json"))
+	if os.IsNotExist(err) {
+		t.Skip("older oracle has no SNMP trap fixture")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Record string
+		Native struct {
+			Value, Source string
+			Timestamp     string
+		}
+	}
+	if err = json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	export, err := os.ReadFile(filepath.Join(dir, "snmp-export.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &config.Config{}
+	if err = c.ImportBytes(export); err != nil {
+		t.Fatal(err)
+	}
+	g, stop := snmpReceiver(t, c.Hosts, 100)
+	stop()
+	g.Config.SNMPTraps.File = filepath.Join(t.TempDir(), "native-trap.log")
+	if err = os.WriteFile(g.Config.SNMPTraps.File, []byte(fixture.Record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitConfiguration(t, func() bool { s, _ := g.Store.Status(ctx); return s["inbox"] == 1 })
+	in, err := g.Store.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Value.Value == nil || *in.Value.Value != fixture.Native.Value || strconv.FormatInt(in.Value.Timestamp, 10) != fixture.Native.Timestamp || in.Value.Source != fixture.Native.Source {
+		t.Fatalf("native %+v gateway %+v", fixture.Native, in.Value)
+	}
+}

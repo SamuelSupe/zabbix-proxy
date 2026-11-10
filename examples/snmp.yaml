@@ -1,0 +1,69 @@
+reload_mode: manual
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/snmp-state
+workers: 16
+snmp_objects:
+  enabled: true
+  interval: 5m
+  device_namespace: default
+snmp_traps:
+  listen: 0.0.0.0:1162
+  # file: /var/lib/snmptraps/snmptraps.log
+console:
+  enabled: true
+  token_file: console-token.example
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+  batch: 500
+hosts:
+  - host: core-switch
+    snmp_interfaces:
+      - id: snmp1
+        main: true
+        address: 192.0.2.20:161
+        version: 2c
+        community_file: snmp-community.example
+        max_repetitions: 10
+        combined_requests: true
+        retries: 1
+    items:
+      - key: system.uptime
+        mode: snmp
+        snmp_oid: sysUpTime.0
+        value_type: uint
+        delay: 30s
+      - key: interfaces.walk
+        mode: snmp
+        snmp_oid: walk[1.3.6.1.2.1.2.2.1]
+        value_type: text
+        delay: 60s
+      - key: interfaces.discovery
+        mode: dependent
+        master: interfaces.walk
+        value_type: text
+        preprocessing:
+          - type: SNMP_WALK_TO_JSON
+            parameters: ['{#IFNAME}', ifDescr, '0']
+        discovery:
+          lifetime: 1d
+          item_prototypes:
+            - key: 'interface.in[{#SNMPINDEX}]'
+              name: 'Inbound traffic {#IFNAME}'
+              mode: snmp
+              snmp_oid: 'ifInOctets.{#SNMPINDEX}'
+              value_type: float
+              delay: 30s
+              preprocessing:
+                - type: CHANGE_PER_SECOND
+      - key: zabbix[host,snmp,available]
+        mode: internal
+        value_type: uint
+        delay: 30s
+      - key: 'snmptrap["linkDown"]'
+        mode: snmptrap
+        value_type: log
+      - key: snmptrap.fallback
+        mode: snmptrap
+        value_type: log

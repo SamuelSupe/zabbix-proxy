@@ -1,0 +1,1333 @@
+{
+  "scope": "Agent/SNMP expression function registry; name/arity coverage is not semantic certification",
+  "versions": {
+    "6.0": {
+      "image": "zabbix/zabbix-web-nginx-pgsql@sha256:4d475898d6fbf3642501a05b694eee6e41777a4fbde4c5e8d4c903b1680c22ad",
+      "source": {
+        "/usr/share/zabbix/include/classes/data/CMathFunctionData.php": {
+          "sha256": "e309a352998b09de7579c589c4b805c108af89da3257db0995da1d902909df2a"
+        },
+        "/usr/share/zabbix/include/classes/data/CHistFunctionData.php": {
+          "sha256": "95c981048398e5fc4577c60477146eee51bf66fea2b47cb0343e531355b109fa"
+        }
+      },
+      "math": {
+        "abs": [
+          {
+            "count": 1
+          }
+        ],
+        "acos": [
+          {
+            "count": 1
+          }
+        ],
+        "ascii": [
+          {
+            "count": 1
+          }
+        ],
+        "asin": [
+          {
+            "count": 1
+          }
+        ],
+        "atan": [
+          {
+            "count": 1
+          }
+        ],
+        "atan2": [
+          {
+            "count": 2
+          }
+        ],
+        "avg": [
+          {
+            "min": 1
+          }
+        ],
+        "between": [
+          {
+            "count": 3
+          }
+        ],
+        "bitand": [
+          {
+            "count": 2
+          }
+        ],
+        "bitlength": [
+          {
+            "count": 1
+          }
+        ],
+        "bitlshift": [
+          {
+            "count": 2
+          }
+        ],
+        "bitnot": [
+          {
+            "count": 1
+          }
+        ],
+        "bitor": [
+          {
+            "count": 2
+          }
+        ],
+        "bitrshift": [
+          {
+            "count": 2
+          }
+        ],
+        "bitxor": [
+          {
+            "count": 2
+          }
+        ],
+        "bytelength": [
+          {
+            "count": 1
+          }
+        ],
+        "cbrt": [
+          {
+            "count": 1
+          }
+        ],
+        "ceil": [
+          {
+            "count": 1
+          }
+        ],
+        "char": [
+          {
+            "count": 1
+          }
+        ],
+        "concat": [
+          {
+            "min": 2
+          }
+        ],
+        "cos": [
+          {
+            "count": 1
+          }
+        ],
+        "cosh": [
+          {
+            "count": 1
+          }
+        ],
+        "cot": [
+          {
+            "count": 1
+          }
+        ],
+        "count": [
+          {
+            "count": 1
+          }
+        ],
+        "date": [
+          {
+            "count": 0
+          }
+        ],
+        "dayofmonth": [
+          {
+            "count": 0
+          }
+        ],
+        "dayofweek": [
+          {
+            "count": 0
+          }
+        ],
+        "degrees": [
+          {
+            "count": 1
+          }
+        ],
+        "e": [
+          {
+            "count": 0
+          }
+        ],
+        "exp": [
+          {
+            "count": 1
+          }
+        ],
+        "expm1": [
+          {
+            "count": 1
+          }
+        ],
+        "floor": [
+          {
+            "count": 1
+          }
+        ],
+        "histogram_quantile": [
+          {
+            "min": 5,
+            "step": 2
+          },
+          {
+            "count": 2
+          }
+        ],
+        "in": [
+          {
+            "min": 2
+          }
+        ],
+        "insert": [
+          {
+            "count": 4
+          }
+        ],
+        "kurtosis": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "left": [
+          {
+            "count": 2
+          }
+        ],
+        "length": [
+          {
+            "count": 1
+          }
+        ],
+        "log": [
+          {
+            "count": 1
+          }
+        ],
+        "log10": [
+          {
+            "count": 1
+          }
+        ],
+        "ltrim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "mad": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "max": [
+          {
+            "min": 1
+          }
+        ],
+        "mid": [
+          {
+            "count": 3
+          }
+        ],
+        "min": [
+          {
+            "min": 1
+          }
+        ],
+        "mod": [
+          {
+            "count": 2
+          }
+        ],
+        "now": [
+          {
+            "count": 0
+          }
+        ],
+        "pi": [
+          {
+            "count": 0
+          }
+        ],
+        "power": [
+          {
+            "count": 2
+          }
+        ],
+        "radians": [
+          {
+            "count": 1
+          }
+        ],
+        "rand": [
+          {
+            "count": 0
+          }
+        ],
+        "repeat": [
+          {
+            "count": 2
+          }
+        ],
+        "replace": [
+          {
+            "count": 3
+          }
+        ],
+        "right": [
+          {
+            "count": 2
+          }
+        ],
+        "round": [
+          {
+            "count": 2
+          }
+        ],
+        "rtrim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "signum": [
+          {
+            "count": 1
+          }
+        ],
+        "sin": [
+          {
+            "count": 1
+          }
+        ],
+        "sinh": [
+          {
+            "count": 1
+          }
+        ],
+        "skewness": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "sqrt": [
+          {
+            "count": 1
+          }
+        ],
+        "stddevpop": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "stddevsamp": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "sum": [
+          {
+            "min": 1
+          }
+        ],
+        "sumofsquares": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "tan": [
+          {
+            "count": 1
+          }
+        ],
+        "time": [
+          {
+            "count": 0
+          }
+        ],
+        "trim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "truncate": [
+          {
+            "count": 2
+          }
+        ],
+        "varpop": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "varsamp": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ]
+      },
+      "history": [
+        "avg",
+        "avg_foreach",
+        "bucket_percentile",
+        "bucket_rate_foreach",
+        "change",
+        "changecount",
+        "count",
+        "count_foreach",
+        "countunique",
+        "exists_foreach",
+        "find",
+        "first",
+        "forecast",
+        "fuzzytime",
+        "item_count",
+        "kurtosis",
+        "last",
+        "last_foreach",
+        "logeventid",
+        "logseverity",
+        "logsource",
+        "mad",
+        "max",
+        "max_foreach",
+        "min",
+        "min_foreach",
+        "monodec",
+        "monoinc",
+        "nodata",
+        "percentile",
+        "rate",
+        "skewness",
+        "stddevpop",
+        "stddevsamp",
+        "sum",
+        "sum_foreach",
+        "sumofsquares",
+        "timeleft",
+        "trendavg",
+        "baselinedev",
+        "baselinewma",
+        "trendcount",
+        "trendmax",
+        "trendmin",
+        "trendstl",
+        "trendsum",
+        "varpop",
+        "varsamp"
+      ]
+    },
+    "7.0": {
+      "image": "zabbix/zabbix-web-nginx-pgsql@sha256:c45d4bdc1cc226bea047d05f8ae1cd50fbe8d56e30e2b5024e2e85b9dc2814c9",
+      "source": {
+        "/usr/share/zabbix/include/classes/data/CMathFunctionData.php": {
+          "sha256": "c468cd6dad86cef9ce94fb40d10853ee8c6e29da7e9d17054f7084a768176960"
+        },
+        "/usr/share/zabbix/include/classes/data/CHistFunctionData.php": {
+          "sha256": "4ec1d0a904e91ed3123c1e6e505553c024b90db924244650a60527236e56ff97"
+        }
+      },
+      "math": {
+        "abs": [
+          {
+            "count": 1
+          }
+        ],
+        "acos": [
+          {
+            "count": 1
+          }
+        ],
+        "ascii": [
+          {
+            "count": 1
+          }
+        ],
+        "asin": [
+          {
+            "count": 1
+          }
+        ],
+        "atan": [
+          {
+            "count": 1
+          }
+        ],
+        "atan2": [
+          {
+            "count": 2
+          }
+        ],
+        "avg": [
+          {
+            "min": 1
+          }
+        ],
+        "between": [
+          {
+            "count": 3
+          }
+        ],
+        "bitand": [
+          {
+            "count": 2
+          }
+        ],
+        "bitlength": [
+          {
+            "count": 1
+          }
+        ],
+        "bitlshift": [
+          {
+            "count": 2
+          }
+        ],
+        "bitnot": [
+          {
+            "count": 1
+          }
+        ],
+        "bitor": [
+          {
+            "count": 2
+          }
+        ],
+        "bitrshift": [
+          {
+            "count": 2
+          }
+        ],
+        "bitxor": [
+          {
+            "count": 2
+          }
+        ],
+        "bytelength": [
+          {
+            "count": 1
+          }
+        ],
+        "cbrt": [
+          {
+            "count": 1
+          }
+        ],
+        "ceil": [
+          {
+            "count": 1
+          }
+        ],
+        "char": [
+          {
+            "count": 1
+          }
+        ],
+        "concat": [
+          {
+            "min": 2
+          }
+        ],
+        "cos": [
+          {
+            "count": 1
+          }
+        ],
+        "cosh": [
+          {
+            "count": 1
+          }
+        ],
+        "cot": [
+          {
+            "count": 1
+          }
+        ],
+        "count": [
+          {
+            "min": 1,
+            "max": 3
+          }
+        ],
+        "date": [
+          {
+            "count": 0
+          }
+        ],
+        "dayofmonth": [
+          {
+            "count": 0
+          }
+        ],
+        "dayofweek": [
+          {
+            "count": 0
+          }
+        ],
+        "degrees": [
+          {
+            "count": 1
+          }
+        ],
+        "e": [
+          {
+            "count": 0
+          }
+        ],
+        "exp": [
+          {
+            "count": 1
+          }
+        ],
+        "expm1": [
+          {
+            "count": 1
+          }
+        ],
+        "floor": [
+          {
+            "count": 1
+          }
+        ],
+        "histogram_quantile": [
+          {
+            "min": 5,
+            "step": 2
+          },
+          {
+            "count": 2
+          }
+        ],
+        "in": [
+          {
+            "min": 2
+          }
+        ],
+        "insert": [
+          {
+            "count": 4
+          }
+        ],
+        "jsonpath": [
+          {
+            "min": 2,
+            "max": 3
+          }
+        ],
+        "kurtosis": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "left": [
+          {
+            "count": 2
+          }
+        ],
+        "length": [
+          {
+            "count": 1
+          }
+        ],
+        "log": [
+          {
+            "count": 1
+          }
+        ],
+        "log10": [
+          {
+            "count": 1
+          }
+        ],
+        "ltrim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "mad": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "max": [
+          {
+            "min": 1
+          }
+        ],
+        "mid": [
+          {
+            "count": 3
+          }
+        ],
+        "min": [
+          {
+            "min": 1
+          }
+        ],
+        "mod": [
+          {
+            "count": 2
+          }
+        ],
+        "now": [
+          {
+            "count": 0
+          }
+        ],
+        "pi": [
+          {
+            "count": 0
+          }
+        ],
+        "power": [
+          {
+            "count": 2
+          }
+        ],
+        "radians": [
+          {
+            "count": 1
+          }
+        ],
+        "rand": [
+          {
+            "count": 0
+          }
+        ],
+        "repeat": [
+          {
+            "count": 2
+          }
+        ],
+        "replace": [
+          {
+            "count": 3
+          }
+        ],
+        "right": [
+          {
+            "count": 2
+          }
+        ],
+        "round": [
+          {
+            "count": 2
+          }
+        ],
+        "rtrim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "signum": [
+          {
+            "count": 1
+          }
+        ],
+        "sin": [
+          {
+            "count": 1
+          }
+        ],
+        "sinh": [
+          {
+            "count": 1
+          }
+        ],
+        "skewness": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "sqrt": [
+          {
+            "count": 1
+          }
+        ],
+        "stddevpop": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "stddevsamp": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "sum": [
+          {
+            "min": 1
+          }
+        ],
+        "sumofsquares": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "tan": [
+          {
+            "count": 1
+          }
+        ],
+        "time": [
+          {
+            "count": 0
+          }
+        ],
+        "trim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "truncate": [
+          {
+            "count": 2
+          }
+        ],
+        "varpop": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "varsamp": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "xmlxpath": [
+          {
+            "min": 2,
+            "max": 3
+          }
+        ]
+      },
+      "history": [
+        "avg",
+        "avg_foreach",
+        "bucket_percentile",
+        "bucket_rate_foreach",
+        "change",
+        "changecount",
+        "count",
+        "count_foreach",
+        "countunique",
+        "exists_foreach",
+        "find",
+        "first",
+        "forecast",
+        "fuzzytime",
+        "item_count",
+        "kurtosis",
+        "last",
+        "last_foreach",
+        "logeventid",
+        "logseverity",
+        "logsource",
+        "mad",
+        "max",
+        "max_foreach",
+        "min",
+        "min_foreach",
+        "monodec",
+        "monoinc",
+        "nodata",
+        "percentile",
+        "rate",
+        "skewness",
+        "stddevpop",
+        "stddevsamp",
+        "sum",
+        "sum_foreach",
+        "sumofsquares",
+        "timeleft",
+        "trendavg",
+        "baselinedev",
+        "baselinewma",
+        "trendcount",
+        "trendmax",
+        "trendmin",
+        "trendstl",
+        "trendsum",
+        "varpop",
+        "varsamp"
+      ]
+    },
+    "7.4": {
+      "image": "zabbix/zabbix-web-nginx-pgsql@sha256:4e2ee7da48a3fcec5524bda190889d4d0c928cf1f0b78822fded5cdff4b1e87c",
+      "source": {
+        "/usr/share/zabbix/include/classes/data/CMathFunctionData.php": {
+          "sha256": "c468cd6dad86cef9ce94fb40d10853ee8c6e29da7e9d17054f7084a768176960"
+        },
+        "/usr/share/zabbix/include/classes/data/CHistFunctionData.php": {
+          "sha256": "b91b612ce06e808892351811fd24a97d71ec4652286550c2f4e9409c1123a787"
+        }
+      },
+      "math": {
+        "abs": [
+          {
+            "count": 1
+          }
+        ],
+        "acos": [
+          {
+            "count": 1
+          }
+        ],
+        "ascii": [
+          {
+            "count": 1
+          }
+        ],
+        "asin": [
+          {
+            "count": 1
+          }
+        ],
+        "atan": [
+          {
+            "count": 1
+          }
+        ],
+        "atan2": [
+          {
+            "count": 2
+          }
+        ],
+        "avg": [
+          {
+            "min": 1
+          }
+        ],
+        "between": [
+          {
+            "count": 3
+          }
+        ],
+        "bitand": [
+          {
+            "count": 2
+          }
+        ],
+        "bitlength": [
+          {
+            "count": 1
+          }
+        ],
+        "bitlshift": [
+          {
+            "count": 2
+          }
+        ],
+        "bitnot": [
+          {
+            "count": 1
+          }
+        ],
+        "bitor": [
+          {
+            "count": 2
+          }
+        ],
+        "bitrshift": [
+          {
+            "count": 2
+          }
+        ],
+        "bitxor": [
+          {
+            "count": 2
+          }
+        ],
+        "bytelength": [
+          {
+            "count": 1
+          }
+        ],
+        "cbrt": [
+          {
+            "count": 1
+          }
+        ],
+        "ceil": [
+          {
+            "count": 1
+          }
+        ],
+        "char": [
+          {
+            "count": 1
+          }
+        ],
+        "concat": [
+          {
+            "min": 2
+          }
+        ],
+        "cos": [
+          {
+            "count": 1
+          }
+        ],
+        "cosh": [
+          {
+            "count": 1
+          }
+        ],
+        "cot": [
+          {
+            "count": 1
+          }
+        ],
+        "count": [
+          {
+            "min": 1,
+            "max": 3
+          }
+        ],
+        "date": [
+          {
+            "count": 0
+          }
+        ],
+        "dayofmonth": [
+          {
+            "count": 0
+          }
+        ],
+        "dayofweek": [
+          {
+            "count": 0
+          }
+        ],
+        "degrees": [
+          {
+            "count": 1
+          }
+        ],
+        "e": [
+          {
+            "count": 0
+          }
+        ],
+        "exp": [
+          {
+            "count": 1
+          }
+        ],
+        "expm1": [
+          {
+            "count": 1
+          }
+        ],
+        "floor": [
+          {
+            "count": 1
+          }
+        ],
+        "histogram_quantile": [
+          {
+            "min": 5,
+            "step": 2
+          },
+          {
+            "count": 2
+          }
+        ],
+        "in": [
+          {
+            "min": 2
+          }
+        ],
+        "insert": [
+          {
+            "count": 4
+          }
+        ],
+        "jsonpath": [
+          {
+            "min": 2,
+            "max": 3
+          }
+        ],
+        "kurtosis": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "left": [
+          {
+            "count": 2
+          }
+        ],
+        "length": [
+          {
+            "count": 1
+          }
+        ],
+        "log": [
+          {
+            "count": 1
+          }
+        ],
+        "log10": [
+          {
+            "count": 1
+          }
+        ],
+        "ltrim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "mad": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "max": [
+          {
+            "min": 1
+          }
+        ],
+        "mid": [
+          {
+            "count": 3
+          }
+        ],
+        "min": [
+          {
+            "min": 1
+          }
+        ],
+        "mod": [
+          {
+            "count": 2
+          }
+        ],
+        "now": [
+          {
+            "count": 0
+          }
+        ],
+        "pi": [
+          {
+            "count": 0
+          }
+        ],
+        "power": [
+          {
+            "count": 2
+          }
+        ],
+        "radians": [
+          {
+            "count": 1
+          }
+        ],
+        "rand": [
+          {
+            "count": 0
+          }
+        ],
+        "repeat": [
+          {
+            "count": 2
+          }
+        ],
+        "replace": [
+          {
+            "count": 3
+          }
+        ],
+        "right": [
+          {
+            "count": 2
+          }
+        ],
+        "round": [
+          {
+            "count": 2
+          }
+        ],
+        "rtrim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "signum": [
+          {
+            "count": 1
+          }
+        ],
+        "sin": [
+          {
+            "count": 1
+          }
+        ],
+        "sinh": [
+          {
+            "count": 1
+          }
+        ],
+        "skewness": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "sqrt": [
+          {
+            "count": 1
+          }
+        ],
+        "stddevpop": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "stddevsamp": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "sum": [
+          {
+            "min": 1
+          }
+        ],
+        "sumofsquares": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "tan": [
+          {
+            "count": 1
+          }
+        ],
+        "time": [
+          {
+            "count": 0
+          }
+        ],
+        "trim": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "truncate": [
+          {
+            "count": 2
+          }
+        ],
+        "varpop": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "varsamp": [
+          {
+            "min": 1,
+            "max": 2
+          }
+        ],
+        "xmlxpath": [
+          {
+            "min": 2,
+            "max": 3
+          }
+        ]
+      },
+      "history": [
+        "avg",
+        "avg_foreach",
+        "bucket_percentile",
+        "bucket_rate_foreach",
+        "change",
+        "changecount",
+        "count",
+        "count_foreach",
+        "countunique",
+        "exists_foreach",
+        "find",
+        "first",
+        "firstclock",
+        "forecast",
+        "fuzzytime",
+        "item_count",
+        "kurtosis",
+        "last",
+        "lastclock",
+        "last_foreach",
+        "logeventid",
+        "logseverity",
+        "logsource",
+        "logtimestamp",
+        "mad",
+        "max",
+        "max_foreach",
+        "min",
+        "min_foreach",
+        "monodec",
+        "monoinc",
+        "nodata",
+        "percentile",
+        "rate",
+        "skewness",
+        "stddevpop",
+        "stddevsamp",
+        "sum",
+        "sum_foreach",
+        "sumofsquares",
+        "timeleft",
+        "trendavg",
+        "baselinedev",
+        "baselinewma",
+        "trendcount",
+        "trendmax",
+        "trendmin",
+        "trendstl",
+        "trendsum",
+        "varpop",
+        "varsamp"
+      ]
+    }
+  }
+}

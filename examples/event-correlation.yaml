@@ -1,0 +1,41 @@
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ./state
+host_objects: {enabled: false}
+dataway: {url: 'http://127.0.0.1:8080'}
+# Set dataway.token_file to a private credential file before delivery.
+# Optional API sync: zabbix_api.sync_correlations: true (default false).
+correlations:
+  - name: Replace old problem for the same port
+    status: ENABLED
+    filter:
+      evaltype: AND
+      conditions:
+        - {formulaid: A, type: NEW_EVENT_TAG, tag: new}
+        - {formulaid: B, type: EVENT_TAG_PAIR, oldtag: port, newtag: port}
+    operations: [{type: CLOSE_OLD}]
+hosts:
+  - host: old
+    allowed_ips: [127.0.0.1]
+    agent_interfaces:
+      - {id: main, address: "agent-old.example:10050", ip: 192.0.2.10, dns: agent-old.example, use_ip: false}
+    items: [{key: value, value_type: uint}]
+    triggers:
+      - id: old-problem
+        name: Old problem
+        event_name: '{HOST.HOST} {HOST.IP} {HOST.DNS} {HOST.CONN}:{HOST.PORT}'
+        expression: last(/old/value)>0
+        recovery_mode: NONE
+        tags: {old: [''], port: ['443']}
+  - host: new
+    allowed_ips: [127.0.0.1]
+    address: agent-new.example:10050
+    items: [{key: value, value_type: uint}]
+    triggers:
+      - id: new-problem
+        name: New problem
+        expression: last(/new/value)>0
+        recovery_mode: NONE
+        tags: {new: [''], port: ['443']}
+# Send old/value=1, then new/value=1: the new problem closes the matching old
+# problem. Both are committed with the correlated recovery in the event WAL.

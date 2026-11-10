@@ -1,0 +1,409 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/dataway"
+	"zabbix-proxy/internal/engine"
+	"zabbix-proxy/internal/native"
+	"zabbix-proxy/internal/store"
+	"zabbix-proxy/internal/wire"
+)
+
+type Gateway struct {
+	Config                *config.Config
+	Store                 *store.Store
+	current               atomic.Pointer[config.Snapshot]
+	syncError             atomic.Bool
+	replicaSourceMismatch atomic.Bool
+	source                atomic.Pointer[config.Config]
+	watched               atomic.Pointer[config.Config]
+	reloadMu              sync.Mutex
+	statusMu              sync.RWMutex
+	configStatus          ConfigurationStatus
+	consoleMu             sync.Mutex
+	sender                *dataway.Sender
+	passiveLegacy         sync.Map
+}
+
+func New(ctx context.Context, c *config.Config, s *store.Store) (*Gateway, error) {
+	return newGateway(ctx, c, s, false)
+}
+
+func newGateway(ctx context.Context, c *config.Config, s *store.Store, replicated bool) (*Gateway, error) {
+	if c.Console.Enabled {
+		if err := validateConsoleOrigin(c.Console.Origin); err != nil {
+			return nil, err
+		}
+		if _, err := consoleKey(c.Console.TokenFile); err != nil {
+			return nil, err
+		}
+	}
+	g := &Gateway{Config: c, Store: s, sender: dataway.New(s, c.Dataway)}
+	g.source.Store(c)
+	g.watched.Store(c)
+	if replicated {
+		old, err := s.Snapshot(ctx, 0)
+		if err != nil && err != store.ErrEmpty {
+			return nil, err
+		}
+		if old != nil && !replicaSourcesMatch(c, old) {
+			if err := g.restoreSnapshot(old); err != nil {
+				return nil, err
+			}
+			g.replicaSourceMismatch.Store(true)
+			g.configStatus.Path, g.configStatus.Mode = c.Path, c.ReloadMode
+			g.configStatus.UsingLastValid = true
+			g.configStatus.LastError = "local configuration differs from replicated sources; review and explicitly publish before resuming automatic refresh"
+			slog.Warn(g.configStatus.LastError)
+			return g, nil
+		}
+	}
+	if e := g.reload(ctx); e != nil {
+		old, err := s.Snapshot(ctx, 0)
+		if err != nil {
+			return nil, e
+		}
+		if err = g.restoreSnapshot(old); err != nil {
+			return nil, err
+		}
+		slog.Warn("configuration refresh failed; using durable snapshot", "error", e)
+	}
+	return g, nil
+}
+
+func (g *Gateway) restoreSnapshot(snap *config.Snapshot) error {
+	if err := engine.Validate(snap); err != nil {
+		return err
+	}
+	g.current.Store(snap)
+	if snap.Dataway != nil {
+		g.sender.Configure(*snap.Dataway)
+	}
+	g.syncError.Store(true)
+	return nil
+}
+
+func replicaSourcesMatch(c *config.Config, snap *config.Snapshot) bool {
+	matched := false
+	for _, src := range snap.Sources {
+		if src.Kind == "local" || src.Kind == "import" {
+			if src.Digest == "" || c.Files[src.Name] != src.Digest {
+				return false
+			}
+			matched = matched || src.Kind == "local" && src.Name == c.Path
+		}
+	}
+	return matched
+}
+func (g *Gateway) reload(ctx context.Context) error {
+	_, err := g.Reload(ctx, g.Config.Path, "")
+	return err
+}
+func (g *Gateway) Run(ctx context.Context) error {
+	if err := g.Store.ResetRuntimeCaches(ctx); err != nil {
+		return err
+	}
+	return g.run(ctx, true)
+}
+
+func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var listener net.Listener
+	if acceptAgents {
+		var err error
+		listener, err = net.Listen("tcp", g.Config.Listen)
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+	}
+	admin, e := net.Listen("tcp", g.Config.Admin)
+	if e != nil {
+		return e
+	}
+	defer admin.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		status, e := g.Store.Status(r.Context())
+		if e != nil || status["inbox"]+status["outbox"]+status["failed"] >= int64(g.Config.MaxPending) {
+			http.Error(w, "not ready", 503)
+			return
+		}
+		w.Write([]byte("ready\n"))
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		status, e := g.Store.Status(r.Context())
+		if e != nil {
+			http.Error(w, "storage unavailable", 503)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		for k, v := range status {
+			fmt.Fprintf(w, "zabbix_proxy_%s %d\n", k, v)
+		}
+		n := 0
+		if g.syncError.Load() {
+			n = 1
+		}
+		fmt.Fprintf(w, "zabbix_proxy_config_sync_error %d\n", n)
+	})
+	g.mountConsole(mux)
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second}
+	errs := make(chan error, 5)
+	var wg sync.WaitGroup
+	start := func(fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if e := fn(); e != nil && ctx.Err() == nil {
+				select {
+				case errs <- e:
+				default:
+				}
+			}
+		}()
+	}
+	start(func() error { return server.Serve(admin) })
+	eng := &engine.Engine{Store: g.Store}
+	start(func() error { return eng.Run(ctx) })
+	for _, cat := range []string{"metric", "logging", "keyevent", "object"} {
+		cat := cat
+		start(func() error { return g.sender.Run(ctx, cat) })
+	}
+	start(func() error { g.poll(ctx); return nil })
+	start(func() error { g.refresh(ctx); return nil })
+	if g.Config.SNMPTraps.Listen != "" {
+		start(func() error { return g.receiveSNMPTraps(ctx) })
+	}
+	if g.Config.SNMPTraps.File != "" {
+		start(func() error { return g.readSNMPTrapFile(ctx) })
+	}
+	start(func() error {
+		calculate := time.NewTicker(time.Second)
+		defer calculate.Stop()
+		timer := time.NewTicker(30 * time.Second)
+		defer timer.Stop()
+		prune := time.NewTicker(time.Minute)
+		defer prune.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-calculate.C:
+				snap, err := g.Store.ActiveSnapshotView(ctx)
+				if err != nil {
+					return err
+				}
+				if err = eng.Schedule(ctx, snap, time.Now().Unix()); err != nil {
+					slog.Warn("calculated scheduling deferred", "error", err)
+				}
+				if err := g.Store.QueueHostObjects(ctx, snap, time.Now().Unix()); err != nil {
+					slog.Warn("host object scheduling deferred", "error", err)
+				}
+			case <-timer.C:
+				if err := g.Store.ExpireSNMPReceipts(ctx, time.Now().Unix()); err != nil {
+					return err
+				}
+				snap, err := g.Store.ActiveSnapshotView(ctx)
+				if err != nil {
+					return err
+				}
+				if err := g.Store.QueueTimer(ctx, snap); err != nil {
+					slog.Warn("timer enqueue deferred", "error", err)
+				}
+			case <-prune.C:
+				if err := g.Store.Prune(ctx, g.current.Load()); err != nil {
+					return err
+				}
+			}
+		}
+	})
+	if listener != nil {
+		slots := make(chan struct{}, g.Config.Workers)
+		start(func() error {
+			for {
+				conn, e := listener.Accept()
+				if e != nil {
+					return e
+				}
+				select {
+				case slots <- struct{}{}:
+					wg.Add(1)
+					go func() { defer wg.Done(); defer func() { <-slots }(); g.handle(ctx, conn.(*net.TCPConn)) }()
+				default:
+					conn.Close()
+				}
+			}
+		})
+	}
+	var result error
+	select {
+	case <-ctx.Done():
+	case result = <-errs:
+	}
+	cancel()
+	if listener != nil {
+		listener.Close()
+	}
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	server.Shutdown(shutdown)
+	stop()
+	wg.Wait()
+	return result
+}
+
+const maxPSKFileBytes = 4096
+
+func (g *Gateway) tlsConfig(snap *config.Snapshot) (native.TLSConfig, map[string]string) {
+	routes := map[string]agentRoute{}
+	for _, h := range snap.Hosts {
+		if config.Active(h.Enabled) && config.AgentAccepts(h, "psk") {
+			routes[h.Name] = agentRoute{PSKIdentity: h.PSKIdentity, PSKFile: h.PSKFile}
+		}
+	}
+	return agentTLSConfig(g.Config.TLS, routes)
+}
+func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
+	defer tcp.Close()
+	stop := context.AfterFunc(ctx, func() { tcp.Close() })
+	defer stop()
+	deadline := time.Now().Add(10 * time.Second)
+	tcp.SetDeadline(deadline)
+	addr, _, _ := net.SplitHostPort(tcp.RemoteAddr().String())
+	snap, release, err := g.Store.AcquireSnapshot(ctx)
+	if err != nil {
+		return
+	}
+	defer release()
+	g.current.Store(snap)
+	encrypted, e := native.IsTLS(tcp)
+	if e != nil {
+		return
+	}
+	var conn io.ReadWriteCloser = tcp
+	var secure *native.Conn
+	var proof string
+	if encrypted {
+		tc, digests := g.tlsConfig(snap)
+		tc.Deadline = deadline
+		tc.Context = ctx
+		secure, e = native.TLS(tcp, tc, true)
+		if e != nil {
+			return
+		}
+		defer secure.Close()
+		conn = secure
+		proof = digests[secure.Identity]
+	}
+	b, e := wire.Read(conn, g.Config.MaxFrame)
+	if e != nil {
+		return
+	}
+	var req wire.Request
+	if e = json.Unmarshal(b, &req); e != nil {
+		return
+	}
+	g.respondAgent(ctx, conn, snap, req, secure, addr, proof)
+}
+
+func agentRequestHost(req wire.Request) string {
+	if req.Host == "" && len(req.Data) > 0 {
+		return req.Data[0].Host
+	}
+	return req.Host
+}
+
+func (g *Gateway) respondAgent(ctx context.Context, conn io.Writer, snap *config.Snapshot, req wire.Request, secure *native.Conn, addr, pskProof string) {
+	host := agentRequestHost(req)
+	var h *config.Host
+	for i := range snap.Hosts {
+		if snap.Hosts[i].Name == host {
+			h = &snap.Hosts[i]
+			break
+		}
+	}
+	if h == nil || !config.Active(h.Enabled) || !authorized(h, secure, addr) {
+		wire.JSON(conn, map[string]any{"response": "failed", "info": "host is not authorized"})
+		return
+	}
+	if secure != nil && secure.Identity != "" {
+		key, err := config.ReadRegularFile(h.PSKFile, maxPSKFileBytes)
+		if err != nil || pskDigest(string(key)) != pskProof {
+			wire.JSON(conn, map[string]any{"response": "failed", "info": "host is not authorized"})
+			return
+		}
+	}
+	switch req.Request {
+	case "active checks":
+		if e := g.Store.Touch(ctx, host, "last_config"); e != nil {
+			return
+		}
+		if req.Revision == snap.Revision && req.Revision != 0 {
+			wire.JSON(conn, map[string]any{"response": "success"})
+			return
+		}
+		g.sendActiveChecks(ctx, conn, h, snap.Revision, req)
+	case "agent data":
+		ok, failed, e := g.Store.AcceptAgent(ctx, snap, host, req.Session, req.Data)
+		if e != nil {
+			wire.JSON(conn, map[string]any{"response": "failed", "info": "durable storage unavailable"})
+			return
+		}
+		wire.JSON(conn, map[string]any{"response": "success", "info": fmt.Sprintf("processed: %d; failed: %d; total: %d; seconds spent: 0.000001", ok, failed, ok+failed)})
+	case "active check heartbeat":
+		if e := g.Store.Heartbeat(ctx, host, req.Heartbeat); e != nil {
+			return
+		}
+		wire.JSON(conn, map[string]any{"response": "success"})
+	default:
+		wire.JSON(conn, map[string]any{"response": "failed", "info": "unsupported request"})
+	}
+}
+func versionMajor(v string) int { n, _ := strconv.Atoi(strings.SplitN(v, ".", 2)[0]); return n }
+func authorized(h *config.Host, c *native.Conn, addr string) bool {
+	mode := "unencrypted"
+	if c != nil {
+		mode = "cert"
+		if c.Identity != "" {
+			mode = "psk"
+		}
+	}
+	return config.AgentAccepts(*h, mode) && authorizedMode(h, c, addr, mode)
+}
+func authorizedMode(h *config.Host, c *native.Conn, addr, mode string) bool {
+	switch mode {
+	case "psk":
+		return c != nil && c.Identity == h.PSKIdentity
+	case "cert":
+		return c != nil && c.Identity == "" && c.Subject == h.Subject && (h.Issuer == "" || c.Issuer == h.Issuer)
+	case "unencrypted":
+		if c != nil {
+			return false
+		}
+		ip := net.ParseIP(addr)
+		for _, a := range h.Allowed {
+			if candidate := net.ParseIP(a); candidate != nil && candidate.Equal(ip) {
+				return true
+			}
+			if _, network, e := net.ParseCIDR(a); e == nil && network.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}

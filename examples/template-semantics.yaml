@@ -1,0 +1,90 @@
+reload_mode: auto
+semantics_version: '7.4'
+timezone: Asia/Shanghai
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: ../var/template-state
+dataway:
+  url: http://127.0.0.1:8080
+  token_file: token.example
+macros:
+  '{$FS.MAX.USED.PCT}': '90'
+  '{$FS.MAX.USED.PCT:"/data"}': '95'
+regular_expressions:
+  ApplicationErrors:
+    - expression: 'error|failure'
+      expression_type: 3
+      case_sensitive: false
+hosts:
+  - host: demo-agent
+    allowed_ips: [127.0.0.1/32]
+    items:
+      - key: system.cpu.load[all,avg1]
+        value_type: float
+        delay: 10s
+        trends: 30d
+      - key: vm.memory.size[pavailable]
+        value_type: float
+        delay: 10s
+      - key: vfs.fs.discovery
+        value_type: text
+        delay: 60s
+        discovery:
+          lifetime: 1d
+          filter:
+            evaltype: AND_OR
+            conditions:
+              - {macro: '{#FSTYPE}', operator: MATCHES_REGEX, value: '^ext4$'}
+              - {macro: '{#FSTYPE}', operator: MATCHES_REGEX, value: '^xfs$'}
+              - {macro: '{#FSNAME}', operator: NOT_MATCHES_REGEX, value: '^/(proc|sys|dev)($|/)'}
+          item_prototypes:
+            - key: vfs.fs.size[{#FSNAME},used]
+              value_type: uint
+              delay: 30s
+              trends: 30d
+              tags: {component: filesystem}
+            - key: vfs.fs.size[{#FSNAME},total]
+              value_type: uint
+              delay: 30s
+            - key: fs.used.headroom[{#FSNAME}]
+              mode: calculated
+              value_type: float
+              delay: 30s
+              formula: '{$FS.MAX.USED.PCT:"{#FSNAME}"} - 100*last(//vfs.fs.size[{#FSNAME},used])/last(//vfs.fs.size[{#FSNAME},total])'
+          trigger_prototypes:
+            - id: fs-headroom-low
+              name: 'Filesystem {#FSNAME} headroom exhausted'
+              expression: last(//fs.used.headroom[{#FSNAME}])<0
+              recovery_expression: last(//fs.used.headroom[{#FSNAME}])>5
+              manual_close: true
+              tags: {filesystem: '{#FSNAME}'}
+              severity: 3
+          overrides:
+            - name: Data filesystem severity
+              step: '1'
+              stop: YES
+              filter:
+                conditions:
+                  - {macro: '{#FSNAME}', value: '^/data$'}
+              operations:
+                - operationobject: TRIGGER_PROTOTYPE
+                  operator: LIKE
+                  value: Filesystem
+                  severity: HIGH
+      - key: fs.used.total
+        mode: calculated
+        value_type: float
+        delay: 30s
+        formula: 'sum(last_foreach(//vfs.fs.size[*,used]?[tag="component:filesystem"]))'
+    triggers:
+      - id: high-load
+        name: High load
+        expression: last(//system.cpu.load[all,avg1])>5
+        recovery_expression: last(//system.cpu.load[all,avg1])<4
+        severity: 3
+      - id: low-memory
+        name: Low available memory
+        expression: last(//vm.memory.size[pavailable])<10
+        recovery_expression: last(//vm.memory.size[pavailable])>15
+        severity: 3
+        dependencies: [high-load]

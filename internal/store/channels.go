@@ -1,0 +1,273 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"zabbix-proxy/internal/config"
+)
+
+// Each output channel owns segments and a sequence. The core checkpoint publishes
+// all positions together so an input's history, state and outputs stay atomic.
+type journalWriter struct {
+	dir                          string
+	journal                      *os.File
+	segment                      uint64
+	offset                       int64
+	sequence, checkpointSequence uint64
+	bytesSinceCheckpoint         int64
+}
+
+var outputCategories = [...]string{"metric", "logging", "keyevent", "object"}
+
+func (s *Store) recoverChannels() error {
+	s.channels = map[string]*journalWriter{}
+	for _, category := range outputCategories {
+		dir := filepath.Join(s.dir, "outbox", category)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+		w := &journalWriter{dir: dir, sequence: s.data.ChannelSequences[category], checkpointSequence: s.data.ChannelSequences[category]}
+		s.channels[category] = w
+		if s.checkpointMissing {
+			ids, err := w.segments()
+			if err != nil {
+				return err
+			}
+			if len(ids) != 0 {
+				return fmt.Errorf("coordinator checkpoint missing with existing %s WAL", category)
+			}
+		}
+		if err := w.replay(func(t transaction, ref recordRef) error {
+			// Outputs are prepared records. Only a core transaction may publish them;
+			// a crash before that transaction leaves harmless, reclaimable orphans.
+			if len(t.Updates) != 0 {
+				ref.Channel = category
+				s.apply(transaction{Updates: t.Updates}, ref)
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("%s WAL: %w", category, err)
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return syncDir(s.dir)
+}
+
+func (s *Store) recordPath(ref recordRef) (string, error) {
+	if ref.Channel == "" {
+		return filepath.Join(s.dir, segmentName(ref.Segment)), nil
+	}
+	for _, category := range outputCategories {
+		if ref.Channel == category {
+			return filepath.Join(s.dir, "outbox", category, segmentName(ref.Segment)), nil
+		}
+	}
+	return "", fmt.Errorf("invalid WAL channel %q", ref.Channel)
+}
+func (s *Store) recordSequence(ref recordRef) uint64 {
+	if ref.Channel == "" {
+		return s.sequence
+	}
+	if w := s.channels[ref.Channel]; w != nil {
+		return w.sequence
+	}
+	return 0
+}
+func (s *Store) maybeCheckpoint() error {
+	needed := s.sequence-s.checkpointSequence >= 4096 || s.bytesSinceCheckpoint >= checkpointBytes
+	for _, w := range s.channels {
+		needed = needed || w.sequence-w.checkpointSequence >= 4096 || w.bytesSinceCheckpoint >= checkpointBytes
+	}
+	if needed {
+		if err := s.checkpoint(); err != nil {
+			s.fault = err
+			return err
+		}
+	}
+	return nil
+}
+func (s *Store) commitCore(t transaction) error {
+	ref, err := s.journalWriter.appendRecord(t)
+	if err != nil {
+		s.fault = err
+		return err
+	}
+	s.apply(t, ref)
+	return nil
+}
+func (s *Store) append(ctx context.Context, t transaction) error {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	if err := s.maybeCheckpoint(); err != nil {
+		return err
+	}
+	if t.Snapshot != nil {
+		config.PrepareHostObjects(t.Snapshot)
+		for hi := range t.Snapshot.Hosts {
+			h := &t.Snapshot.Hosts[hi]
+			for ii := range h.Items {
+				it := &h.Items[ii]
+				if it.HostObjectItem && it.ID == 0 {
+					it.ID = s.itemID(&t, config.HostIdentity(*h), it.Key)
+				}
+			}
+		}
+		if err := s.preprocessingEpochs(t.Snapshot); err != nil {
+			return err
+		}
+	}
+	if s.replica != nil {
+		return s.replicate(ctx, t)
+	}
+	return s.appendLocal(t)
+}
+
+func (s *Store) appendLocal(t transaction) error {
+	if len(t.Outputs) > 0 {
+		// Validate the entire computation before any channel is prepared.
+		p, err := json.Marshal(t)
+		if err != nil {
+			return err
+		}
+		if len(p) > maxRecord {
+			return fmt.Errorf("transaction exceeds WAL record limit")
+		}
+		prepared, err := s.prepareOutputs(t.Outputs)
+		if err != nil {
+			return err
+		}
+		t.Outputs = prepared
+	}
+	return s.commitCore(t)
+}
+func (s *Store) prepareOutputs(outputs []queuedOutput) ([]queuedOutput, error) {
+	groups := map[string][]queuedOutput{}
+	for _, out := range outputs {
+		if s.channels[out.Category] == nil {
+			return nil, fmt.Errorf("invalid output category %q", out.Category)
+		}
+		groups[out.Category] = append(groups[out.Category], out)
+	}
+	refs := map[int64]valueRef{}
+	for _, category := range outputCategories {
+		group := groups[category]
+		if len(group) == 0 {
+			continue
+		}
+		ref, err := s.channels[category].appendRecord(transaction{Outputs: group})
+		if err != nil {
+			s.fault = err
+			return nil, err
+		}
+		ref.Channel = category
+		for i, out := range group {
+			refs[out.ID] = valueRef{ref, i}
+		}
+	}
+	prepared := make([]queuedOutput, len(outputs))
+	for i, out := range outputs {
+		ref := refs[out.ID]
+		out.Ref = &ref
+		out.PayloadBytes = len(out.Payload)
+		out.Payload = nil
+		prepared[i] = out
+	}
+	return prepared, nil
+}
+func (s *Store) appendDelivery(ctx context.Context, updates []deliveryUpdate) error {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	if err := s.maybeCheckpoint(); err != nil {
+		return err
+	}
+	groups := map[string][]deliveryUpdate{}
+	for _, u := range updates {
+		out, ok := s.data.Outbox[u.ID]
+		if !ok {
+			return fmt.Errorf("outbox record %d no longer exists", u.ID)
+		}
+		if s.channels[out.Category] == nil {
+			return fmt.Errorf("invalid output category %q", out.Category)
+		}
+		groups[out.Category] = append(groups[out.Category], u)
+	}
+	if s.replica != nil {
+		// Keep delivery markers in the replicated core transaction. The four
+		// payload WALs retain their independent batching and retry indexes.
+		return s.replicate(ctx, transaction{Updates: updates})
+	}
+	for _, category := range outputCategories {
+		if len(groups[category]) == 0 {
+			continue
+		}
+		t := transaction{Updates: groups[category]}
+		ref, err := s.channels[category].appendRecord(t)
+		if err != nil {
+			s.fault = err
+			return err
+		}
+		ref.Channel = category
+		s.apply(t, ref)
+	}
+	return nil
+}
+func (s *Store) migrateOutputs() error {
+	var ids []int64
+	for id, out := range s.data.Outbox {
+		if out.Ref.Record.Channel == "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for len(ids) > 0 {
+		if err := s.maybeCheckpoint(); err != nil {
+			return err
+		}
+		var outputs []queuedOutput
+		bytes := 0
+		for len(ids) > 0 && len(outputs) < 500 {
+			id := ids[0]
+			v := s.data.Outbox[id]
+			t, err := s.read(v.Ref.Record)
+			if err != nil {
+				return err
+			}
+			if v.Ref.Index < 0 || v.Ref.Index >= len(t.Outputs) || t.Outputs[v.Ref.Index].ID != id {
+				return fmt.Errorf("invalid legacy output reference")
+			}
+			out := t.Outputs[v.Ref.Index]
+			if len(outputs) > 0 && bytes+len(out.Payload) > maxBatchBytes {
+				break
+			}
+			outputs = append(outputs, out)
+			bytes += len(out.Payload)
+			ids = ids[1:]
+		}
+		prepared, err := s.prepareOutputs(outputs)
+		if err != nil {
+			return err
+		}
+		moves := map[int64]valueRef{}
+		for _, out := range prepared {
+			moves[out.ID] = *out.Ref
+		}
+		if err := s.commitCore(transaction{Relocations: moves}); err != nil {
+			return err
+		}
+	}
+	return s.checkpoint()
+}

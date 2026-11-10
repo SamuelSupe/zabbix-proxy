@@ -1,0 +1,183 @@
+package store
+
+import (
+	"sort"
+	"zabbix-proxy/internal/config"
+)
+
+type admissionHost struct {
+	agent      config.Host
+	agentEpoch map[string]int64
+	snmp       map[int64]config.SNMPInterface
+	snmpEpoch  map[string]int64
+	passive    map[int64]config.AgentInterface
+	items      map[int64]string
+	keys       map[string]int64
+}
+type admissionVersion struct {
+	snmpAvailability config.AgentAvailability
+	availability     config.AgentAvailability
+	revision         int64
+	hosts            map[string]admissionHost
+}
+
+func (s *Store) admission(revision int64) (*admissionVersion, error) {
+	if revision == 0 {
+		revision = s.data.Revision
+	}
+	if _, ok := s.data.Snapshots[revision]; !ok {
+		return nil, ErrEmpty
+	}
+	for i, v := range s.admissions {
+		if v.hosts != nil && v.revision == revision {
+			if i == 1 {
+				s.admissions[0], s.admissions[1] = s.admissions[1], s.admissions[0]
+			}
+			return &s.admissions[0], nil
+		}
+	}
+	var snap *config.Snapshot
+	var err error
+	if revision == s.data.Revision {
+		snap, err = s.activeView()
+	} else {
+		snap, err = s.snapshot(revision)
+	}
+	if err != nil {
+		return nil, err
+	}
+	v := admissionVersion{snmpAvailability: snap.SNMPAvailability, availability: snap.AgentAvailability, revision: revision, hosts: map[string]admissionHost{}}
+	for _, h := range snap.Hosts {
+		if !config.Active(h.Enabled) {
+			continue
+		}
+		host := admissionHost{snmp: map[int64]config.SNMPInterface{}, snmpEpoch: map[string]int64{}, agent: h, agentEpoch: map[string]int64{}, passive: map[int64]config.AgentInterface{}, items: map[int64]string{}, keys: map[string]int64{}}
+		for _, it := range h.Items {
+			if !config.Active(it.Enabled) {
+				continue
+			}
+			host.items[it.ID] = it.Mode
+			if it.Mode == "passive" {
+				a, err := config.AgentForItem(h, it)
+				if err != nil {
+					return nil, err
+				}
+				host.passive[it.ID] = a
+				host.agentEpoch[a.ID] = passiveEpoch(snap, h, a)
+			}
+			if it.Mode == "snmp" {
+				a, err := config.SNMPForItem(h, it)
+				if err != nil {
+					return nil, err
+				}
+				host.snmp[it.ID] = a
+				host.snmpEpoch[a.ID] = snmpEpoch(snap, h, a)
+			}
+
+			host.keys[it.Key] = it.ID
+			if it.OriginalKey != "" {
+				host.keys[it.OriginalKey] = it.ID
+			}
+		}
+		v.hosts[h.Name] = host
+	}
+	s.admissions[1] = s.admissions[0]
+	s.admissions[0] = v
+	return &s.admissions[0], nil
+}
+
+// These indexes are rebuilt from committed state, never a second persistence path.
+type outputIndex struct {
+	pending, failed int64
+	ids             []int64
+	head, stale     int
+}
+
+func (s *Store) rebuildIndexes() {
+	s.inboxOrder = nil
+	s.inboxHead = 0
+	for id := range s.data.Inbox {
+		s.inboxOrder = append(s.inboxOrder, id)
+	}
+	sort.Slice(s.inboxOrder, func(i, j int) bool { return s.inboxOrder[i] < s.inboxOrder[j] })
+	s.outboxOrder = map[string]*outputIndex{}
+	s.failedCount = 0
+	s.historyCount = 0
+	for id, v := range s.data.Outbox {
+		q := s.outboxOrder[v.Category]
+		if q == nil {
+			q = &outputIndex{}
+			s.outboxOrder[v.Category] = q
+		}
+		q.ids = append(q.ids, id)
+		if v.Failed {
+			s.failedCount++
+			q.failed++
+		} else {
+			q.pending++
+		}
+	}
+	for _, q := range s.outboxOrder {
+		sort.Slice(q.ids, func(i, j int) bool { return q.ids[i] < q.ids[j] })
+	}
+	for _, rows := range s.data.History {
+		s.historyCount += int64(len(rows))
+		less := func(i, j int) bool { return historyNewer(rows[j], rows[i]) }
+		if !sort.SliceIsSorted(rows, less) {
+			sort.Slice(rows, less)
+		}
+	}
+}
+
+func (s *Store) addHistory(item int64, ref historyRef) {
+	rows := s.data.History[item]
+	if len(rows) == 0 || !historyNewer(rows[len(rows)-1], ref) {
+		s.data.History[item] = append(rows, ref)
+		return
+	}
+	// Most samples append in time order. Late samples pay an O(N) insertion,
+	// keeping every subsequent shifted/count lookup bounded by its result size.
+	pos := sort.Search(len(rows), func(i int) bool { return historyNewer(rows[i], ref) })
+	rows = append(rows, historyRef{})
+	copy(rows[pos+1:], rows[pos:])
+	rows[pos] = ref
+	s.data.History[item] = rows
+}
+
+func (s *Store) outputIDs(category string) []int64 {
+	q := s.outboxOrder[category]
+	if q == nil {
+		return nil
+	}
+	for q.head < len(q.ids) {
+		if _, ok := s.data.Outbox[q.ids[q.head]]; ok {
+			break
+		}
+		q.head++
+		q.stale--
+	}
+	if q.head == len(q.ids) {
+		q.ids = nil
+		q.head = 0
+		q.stale = 0
+		return nil
+	}
+	// A quarantined problem can pin the first ID while later streams are delivered.
+	// Compact those holes as well as the normal consumed prefix, keeping index memory
+	// proportional to remaining records instead of the lifetime delivery count.
+	if q.stale >= 4096 && q.stale*2 >= len(q.ids)-q.head {
+		kept := make([]int64, 0, len(q.ids)-q.head-q.stale)
+		for _, id := range q.ids[q.head:] {
+			if _, ok := s.data.Outbox[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		q.ids = kept
+		q.head = 0
+		q.stale = 0
+	} else if q.head >= 4096 && q.head*2 >= len(q.ids) {
+		q.ids = append([]int64(nil), q.ids[q.head:]...)
+		q.head = 0
+	}
+	return q.ids[q.head:]
+}

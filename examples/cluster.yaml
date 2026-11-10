@@ -1,0 +1,22 @@
+node: node-a
+listen: 0.0.0.0:10051
+internal_listen: 0.0.0.0:10443
+# At least one worker per domain reserves a dispatch slot for each domain.
+workers: 64
+internal_tls:
+  ca: pki/cluster-ca.crt
+  cert: pki/node-a.crt
+  key: pki/node-a.key
+# Required when accepting Agent certificates. PSK files are defined per host.
+# agent_tls: {ca: pki/agent-ca.crt, cert: pki/agent-ingress.crt, key: pki/agent-ingress.key}
+proxy_from: [192.0.2.10/32]
+nodes:
+  node-a: https://node-a.example.net:10443
+  node-b: https://node-b.example.net:10443
+  node-c: https://node-c.example.net:10443
+domains:
+  linux:
+    primary: node-a
+    standby: node-b
+    epoch: 1
+    config: cluster-domain.yaml

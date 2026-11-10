@@ -1,0 +1,334 @@
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/gosnmp/gosnmp"
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/snmp"
+	"zabbix-proxy/internal/wire"
+)
+
+func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
+	address, err := net.ResolveUDPAddr("udp", g.Config.SNMPTraps.Listen)
+	if err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP("udp", address)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	id, boots, err := g.Store.SNMPEngine(ctx, g.Config.SNMPTraps.EngineID)
+	if err != nil {
+		return err
+	}
+	started := time.Now()
+	var codec *gosnmp.GoSNMP
+	var revision int64
+	var refreshed time.Time
+	var salt uint64
+	var lastStorageError time.Time
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	buffer := make([]byte, 65535)
+	for ctx.Err() == nil {
+		if release != nil {
+			release()
+			release = nil
+		}
+		n, peer, err := conn.ReadFromUDP(buffer)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		snapshot, unpin, err := g.Store.AcquireSnapshot(ctx)
+		if err != nil {
+			continue
+		}
+		release = unpin
+		if codec == nil || snapshot.Revision != revision || time.Since(refreshed) > 5*time.Second {
+			table := gosnmp.NewSnmpV3SecurityParametersTable(gosnmp.Logger{})
+			for _, host := range snapshot.Hosts {
+				if !config.Active(host.Enabled) {
+					continue
+				}
+				for _, iface := range host.SNMPInterfaces {
+					if iface.Version == "3" {
+						sec, _, e := snmp.Security(iface)
+						if e != nil {
+							continue
+						}
+						if e = table.Add(iface.SecurityName, sec); e != nil {
+							continue
+						}
+					}
+				}
+			}
+			codec = &gosnmp.GoSNMP{Version: gosnmp.Version3, SecurityModel: gosnmp.UserSecurityModel}
+			codec.SetTrapSecurityParametersTable(table)
+			revision = snapshot.Revision
+			refreshed = time.Now()
+		}
+		packet, err := codec.UnmarshalTrap(append([]byte(nil), buffer[:n]...), true)
+		if err != nil {
+			probe := &gosnmp.GoSNMP{Version: gosnmp.Version3, SecurityModel: gosnmp.UserSecurityModel, SecurityParameters: &gosnmp.UsmSecurityParameters{}}
+			packet, err = probe.UnmarshalTrap(append([]byte(nil), buffer[:n]...), true)
+			if err != nil || packet.Version != gosnmp.Version3 || packet.PDUType != gosnmp.GetRequest || len(packet.Variables) != 0 || packet.MsgFlags&gosnmp.AuthPriv != gosnmp.NoAuthNoPriv {
+				continue
+			}
+			packet.PDUType = gosnmp.Report
+			packet.MsgFlags = gosnmp.NoAuthNoPriv
+			packet.ContextEngineID = id
+			packet.MsgMaxSize = 65535
+			packet.SecurityParameters = &gosnmp.UsmSecurityParameters{AuthoritativeEngineID: id, AuthoritativeEngineBoots: boots, AuthoritativeEngineTime: uint32(time.Since(started) / time.Second)}
+			packet.Variables = []gosnmp.SnmpPDU{{Name: ".1.3.6.1.6.3.15.1.1.4.0", Type: gosnmp.Counter32, Value: uint32(1)}}
+			if encoded, e := packet.MarshalMsg(); e == nil {
+				conn.WriteToUDP(encoded, peer)
+			}
+			continue
+		}
+		if packet.PDUType != gosnmp.SNMPv2Trap && packet.PDUType != gosnmp.Trap && packet.PDUType != gosnmp.InformRequest {
+			continue
+		}
+		if packet.Version == gosnmp.Version3 && packet.PDUType == gosnmp.InformRequest {
+			sec, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters)
+			if !ok {
+				continue
+			}
+			if sec.AuthoritativeEngineID != id || sec.AuthoritativeEngineBoots != boots || abs64(int64(sec.AuthoritativeEngineTime)-int64(time.Since(started)/time.Second)) > 150 {
+				packet.PDUType = gosnmp.Report
+				packet.MsgFlags &= gosnmp.AuthNoPriv
+				sec.AuthoritativeEngineID = id
+				sec.AuthoritativeEngineBoots = boots
+				sec.AuthoritativeEngineTime = uint32(time.Since(started) / time.Second)
+				packet.Variables = []gosnmp.SnmpPDU{{Name: ".1.3.6.1.6.3.15.1.1.2.0", Type: gosnmp.Counter32, Value: uint32(1)}}
+				if encoded, e := packet.MarshalMsg(); e == nil {
+					conn.WriteToUDP(encoded, peer)
+				}
+				continue
+			}
+		}
+		message, err := trapText(packet, peer.IP.String())
+		if err != nil {
+			continue
+		}
+		receipt := ""
+		if packet.PDUType == gosnmp.InformRequest {
+			identity := fmt.Sprintf("%s\x00%d\x00%s\x00%s\x00%s", peer.IP, packet.RequestID, packet.Community, packet.ContextName, message)
+			if u, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok {
+				identity += u.UserName + u.AuthoritativeEngineID
+			}
+			receipt = fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
+		}
+		valid := false
+		committed := true
+		now := time.Now()
+		for _, host := range snapshot.Hosts {
+			if !config.Active(host.Enabled) {
+				continue
+			}
+			var values []wire.Value
+			updates := map[string]string{}
+			for _, iface := range host.SNMPInterfaces {
+				if !trapPeer(ctx, iface, peer.IP) || !trapCredentials(iface, packet) {
+					continue
+				}
+				if sec, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok && packet.PDUType != gosnmp.InformRequest && packet.MsgFlags&gosnmp.AuthPriv >= gosnmp.AuthNoPriv {
+					key := fmt.Sprintf("snmp:usm-clock:%x", sha256.Sum256([]byte(host.Name+"\x00"+sec.UserName+"\x00"+sec.AuthoritativeEngineID)))
+					raw, e := g.Store.State(ctx, key)
+					if e != nil {
+						committed = false
+						break
+					}
+					var prev struct {
+						Boots, Clock uint32
+						Observed     int64
+					}
+					if raw != "" {
+						if json.Unmarshal([]byte(raw), &prev) != nil {
+							committed = false
+							break
+						}
+						expected := int64(prev.Clock) + now.Unix() - prev.Observed
+						if sec.AuthoritativeEngineBoots < prev.Boots || sec.AuthoritativeEngineBoots == prev.Boots && abs64(int64(sec.AuthoritativeEngineTime)-expected) > 150 {
+							continue
+						}
+						// An accepted older packet must not move the USM clock window
+						// backwards and keep replayed notifications valid indefinitely.
+						if sec.AuthoritativeEngineBoots == prev.Boots && int64(sec.AuthoritativeEngineTime) < expected {
+							sec.AuthoritativeEngineTime = uint32(expected)
+						}
+					}
+					prev.Boots = sec.AuthoritativeEngineBoots
+					prev.Clock = sec.AuthoritativeEngineTime
+					prev.Observed = now.Unix()
+					b, _ := json.Marshal(prev)
+					updates[key] = string(b)
+				}
+				valid = true
+				matched := matchingTrapItems(host, iface.ID, message)
+				for _, item := range matched {
+					v := message
+					timestamp := int64(0)
+					if item.ValueType == "log" {
+						timestamp = snmp.LogTimestamp(message, item.LogTimeFormat)
+					}
+					values = append(values, wire.Value{ItemID: item.ID, Value: &v, Clock: now.Unix(), NS: int64(now.Nanosecond()), Timestamp: timestamp})
+				}
+			}
+			if len(values) > 0 || len(updates) > 0 {
+				if _, failed, e := g.Store.AcceptCollected(ctx, snapshot, host.Name, values, updates, receipt); e != nil || failed > 0 {
+					if time.Since(lastStorageError) >= time.Second {
+						slog.Warn("SNMP notification not committed; Inform will not be acknowledged", "host", host.Name, "inform", packet.PDUType == gosnmp.InformRequest)
+						lastStorageError = time.Now()
+					}
+					committed = false
+					break
+				}
+			}
+		}
+		if !valid || !committed || packet.PDUType != gosnmp.InformRequest {
+			continue
+		}
+		packet.PDUType = gosnmp.GetResponse
+		packet.Error = gosnmp.NoError
+		packet.ErrorIndex = 0
+		packet.MsgFlags &= gosnmp.AuthPriv
+		if sec, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok {
+			sec.AuthoritativeEngineBoots = boots
+			sec.AuthoritativeEngineTime = uint32(time.Since(started) / time.Second)
+			if packet.MsgFlags&gosnmp.AuthPriv == gosnmp.AuthPriv {
+				salt++
+				if salt == 0 {
+					return fmt.Errorf("SNMP privacy salt exhausted")
+				}
+				sec.PrivacyParameters = make([]byte, 8)
+				if sec.PrivacyProtocol == gosnmp.DES {
+					if salt > 1<<32-1 {
+						return fmt.Errorf("SNMP DES privacy salt exhausted")
+					}
+					binary.BigEndian.PutUint32(sec.PrivacyParameters, boots)
+					binary.BigEndian.PutUint32(sec.PrivacyParameters[4:], uint32(salt))
+				} else {
+					binary.BigEndian.PutUint64(sec.PrivacyParameters, salt)
+				}
+			}
+		}
+		if encoded, e := packet.MarshalMsg(); e == nil {
+			conn.WriteToUDP(encoded, peer)
+		}
+	}
+	return nil
+}
+
+func abs64(n int64) int64 {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+func trapPeer(ctx context.Context, s config.SNMPInterface, ip net.IP) bool {
+	sources := s.TrapSources
+	if len(sources) == 0 {
+		host, _, e := net.SplitHostPort(s.Address)
+		if e != nil {
+			return false
+		}
+		sources = []string{host}
+	}
+	for _, source := range sources {
+		if prefix, err := netip.ParsePrefix(source); err == nil {
+			addr, ok := netip.AddrFromSlice(ip)
+			if ok && prefix.Contains(addr.Unmap()) {
+				return true
+			}
+			continue
+		}
+		if parsed := net.ParseIP(source); parsed != nil {
+			if parsed.Equal(ip) {
+				return true
+			}
+			continue
+		}
+		lookup, cancel := context.WithTimeout(ctx, time.Second)
+		addresses, _ := net.DefaultResolver.LookupIP(lookup, "ip", source)
+		cancel()
+		for _, addr := range addresses {
+			if addr.Equal(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func trapCredentials(s config.SNMPInterface, p *gosnmp.SnmpPacket) bool {
+	community, auth, priv, e := s.Credentials()
+	if e != nil {
+		return false
+	}
+	if p.Version != gosnmp.Version3 {
+		return (s.Version == "1" && p.Version == gosnmp.Version1 || s.Version == "2c" && p.Version == gosnmp.Version2c) && subtle.ConstantTimeCompare([]byte(community), []byte(p.Community)) == 1
+	}
+	u, ok := p.SecurityParameters.(*gosnmp.UsmSecurityParameters)
+	if !ok || s.Version != "3" || u.UserName != s.SecurityName || p.ContextName != s.ContextName {
+		return false
+	}
+	expected, flags, e := snmp.Security(s)
+	if e != nil || p.MsgFlags&gosnmp.AuthPriv != flags {
+		return false
+	}
+	if flags == gosnmp.NoAuthNoPriv {
+		return true
+	}
+	if u.AuthenticationProtocol != expected.AuthenticationProtocol || subtle.ConstantTimeCompare([]byte(auth), []byte(u.AuthenticationPassphrase)) != 1 {
+		return false
+	}
+	return flags != gosnmp.AuthPriv || u.PrivacyProtocol == expected.PrivacyProtocol && subtle.ConstantTimeCompare([]byte(priv), []byte(u.PrivacyPassphrase)) == 1
+}
+
+func trapText(p *gosnmp.SnmpPacket, source string) (string, error) {
+	var text strings.Builder
+	fmt.Fprintf(&text, "SNMP trap from %s\n", source)
+	if p.Version == gosnmp.Version1 {
+		fmt.Fprintf(&text, "enterprise=%s generic=%d specific=%d agent=%s uptime=%d\n", p.Enterprise, p.GenericTrap, p.SpecificTrap, p.AgentAddress, p.Timestamp)
+		if p.GenericTrap >= 0 && p.GenericTrap < 6 {
+			text.WriteString([]string{"coldStart", "warmStart", "linkDown", "linkUp", "authenticationFailure", "egpNeighborLoss"}[p.GenericTrap] + "\n")
+		}
+	}
+	known := map[string]string{".1.3.6.1.6.3.1.1.5.1": "coldStart", ".1.3.6.1.6.3.1.1.5.2": "warmStart", ".1.3.6.1.6.3.1.1.5.3": "linkDown", ".1.3.6.1.6.3.1.1.5.4": "linkUp", ".1.3.6.1.6.3.1.1.5.5": "authenticationFailure"}
+	for _, v := range p.Variables {
+		line, e := snmp.FormatPDU(v, true)
+		if e != nil {
+			return "", e
+		}
+		text.WriteString(line)
+		text.WriteByte('\n')
+		if v.Type == gosnmp.ObjectIdentifier {
+			if label := known["."+strings.TrimPrefix(fmt.Sprint(v.Value), ".")]; label != "" {
+				text.WriteString(label + "\n")
+			}
+		}
+	}
+	return text.String(), nil
+}

@@ -1,0 +1,46 @@
+listen: 127.0.0.1:10051
+admin: 127.0.0.1:10052
+state_dir: ./state
+host_objects: {enabled: false}
+dataway: {url: 'http://127.0.0.1:8080'}
+snmp_availability:
+  unreachable_period: 45s
+  unreachable_delay: 15s
+  unavailable_delay: 60s
+# For certificate connections set tls.ca/cert/key and optionally tls.crl.
+# CRL changes require a restart. Certificate hosts require an explicit subject.
+templates:
+  - name: Defaults
+    source_id: '10001'
+    macros: {'{$LIMIT}': '80'}
+hosts:
+  - host: nested-example
+    semantics_version: '7.4'
+    templates: [Defaults]
+    allowed_ips: [127.0.0.1]
+    tls_connect: unencrypted
+    tls_accept: [unencrypted]
+    # These directions are independent. For example tls_connect: cert with
+    # tls_accept: [psk] additionally requires subject and psk_identity/psk_file.
+    items:
+      - key: databases
+        mode: active
+        value_type: text
+        discovery:
+          macro_paths: {'{#DB}': '$.database'}
+          lifetime_type: DELETE_IMMEDIATELY
+          item_prototypes:
+            - key: 'tables[{#DB}]'
+              mode: nested
+              value_type: text
+              preprocessing: [{type: JSONPATH, parameters: ['$.tables']}]
+              discovery:
+                macro_paths: {'{#TABLE}': '$.name'}
+                lifetime_type: DELETE_IMMEDIATELY
+                item_prototypes:
+                  - key: 'table[{#DB},{#TABLE}]'
+                    mode: active
+                    value_type: uint
+                    delay: 60s
+# Sample databases input:
+# [{"database":"one","tables":[{"name":"a"},{"name":"b"}]}]

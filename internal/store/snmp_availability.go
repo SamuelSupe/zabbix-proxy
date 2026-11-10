@@ -1,0 +1,104 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/wire"
+)
+
+func snmpEndpoint(a config.SNMPInterface) string {
+	a.Meta, a.Main, a.Combined, a.Retries = nil, nil, nil, nil
+	a.MaxRepetitions, a.TrapSources = 0, nil
+	b, _ := json.Marshal(a)
+	return identityKey(a.ID, string(b))
+}
+func snmpEpoch(snap *config.Snapshot, h config.Host, a config.SNMPInterface) int64 {
+	return snap.SNMPInterfaceEpochs[h.Name][a.ID]
+}
+func snmpStateKey(h config.Host, a config.SNMPInterface, epoch int64) string {
+	return fmt.Sprintf("snmp:reachability:%s:%d", identityKey(config.HostIdentity(h), snmpEndpoint(a)), epoch)
+}
+func hasSNMPItems(h config.Host, id string) bool {
+	for _, it := range h.Items {
+		if config.Active(h.Enabled) && config.Active(it.Enabled) && it.Mode == "snmp" {
+			if a, err := config.SNMPForItem(h, it); err == nil && a.ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+func (s *Store) snmpState(h config.Host, a config.SNMPInterface, epoch int64) (PassiveAvailability, error) {
+	v := PassiveAvailability{Available: 2}
+	if raw := s.data.State[snmpStateKey(h, a, epoch)]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			return v, fmt.Errorf("invalid SNMP interface state: %w", err)
+		}
+	} else if epoch == 0 {
+		// Only unchanged pre-v18 interfaces retain their old 0/1 observation.
+		if raw := s.data.State[SNMPAvailabilityKey(config.HostIdentity(h), a.ID)]; raw != "" {
+			value, err := strconv.Atoi(raw)
+			if err != nil || value < 0 || value > 2 {
+				return v, fmt.Errorf("invalid legacy SNMP state")
+			}
+			v.Available = value
+		}
+	}
+	return v, nil
+}
+func (s *Store) SNMPInterfaceState(ctx context.Context, snap *config.Snapshot, h config.Host, a config.SNMPInterface) (PassiveAvailability, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return PassiveAvailability{}, err
+	}
+	return s.snmpState(h, a, snmpEpoch(snap, h, a))
+}
+func (s *Store) AcceptSNMP(ctx context.Context, snap *config.Snapshot, host string, item int64, values []wire.Value, reachable bool, clock int64) (int, int, error) {
+	return s.accept(ctx, snap, host, "", values, nil, "", &passiveObservation{item: item, reachable: reachable, clock: clock, snmp: true}, false)
+}
+func (s *Store) observeSNMP(t *transaction, h config.Host, a config.SNMPInterface, epoch int64, policy config.AgentAvailability, o passiveObservation) error {
+	state, err := s.snmpState(h, a, epoch)
+	if err != nil {
+		return err
+	}
+	state, err = availabilityAfter(state, policy, o)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	v := string(b)
+	t.State[snmpStateKey(h, a, epoch)] = &v
+	return nil
+}
+func (s *Store) snmpEpochs(next, old *config.Snapshot) {
+	previous := map[string]config.Host{}
+	if old != nil {
+		for _, h := range old.Hosts {
+			previous[config.HostIdentity(h)] = h
+		}
+	}
+	next.SNMPInterfaceEpochs = map[string]map[string]int64{}
+	for _, h := range next.Hosts {
+		epochs := map[string]int64{}
+		before, found := previous[config.HostIdentity(h)]
+		for _, a := range h.SNMPInterfaces {
+			epoch := next.Revision
+			if found && hasSNMPItems(before, a.ID) && hasSNMPItems(h, a.ID) {
+				prior, err := config.SNMPForItem(before, config.Item{SNMPInterface: a.ID})
+				if err == nil && snmpEndpoint(prior) == snmpEndpoint(a) {
+					epoch = snmpEpoch(old, before, prior)
+				}
+			}
+			epochs[a.ID] = epoch
+		}
+		next.SNMPInterfaceEpochs[h.Name] = epochs
+	}
+}

@@ -1,0 +1,8 @@
+/bin/
+/dist/
+/var/
+/test-results/
+*.lock
+__pycache__/
+
+/web/node_modules/

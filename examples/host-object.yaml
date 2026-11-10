@@ -1,0 +1,19 @@
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: /var/lib/zabbix-proxy/state
+host_objects:
+  enabled: true
+  interval: 60s
+dataway:
+  url: http://127.0.0.1:9528
+  token_file: /etc/zabbix-proxy/dataway.token
+hosts:
+  - host: linux-01
+    address: 192.0.2.10:10050
+    allowed_ips: [192.0.2.10]
+    tags:
+      service: payments
+    items:
+      - key: agent.ping
+        mode: active
+        value_type: uint
