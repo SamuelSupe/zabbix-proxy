@@ -1,8 +1,7 @@
 # zabbix-proxy
 
 Go gateway for existing Zabbix Agent/Agent 2 and direct SNMP v1/v2c/v3 collection, forwarding metrics, logs, events and HOST objects to
-DataWay. **Work in progress: full template compatibility and release acceptance
-are not complete.** Predictive functions, seasonal baselines, STL anomaly rates and event macros are described in
+DataWay. See the [Linux deployment guide](docs/linux-deployment.md) and [GitLab releases](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/releases) for arm64 and amd64 packages. Predictive functions, seasonal baselines, STL anomaly rates and event macros are described in
 [the latest execution report](docs/preprocessing-state-20261108.md). See [the compatibility and release gates](docs/compatibility.md).
 
 本轮补齐函数契约、逐样本时序、API 检查项身份和运行验收，见 [四项兼容补齐报告](docs/sequence-closure-20261109.md)。
@@ -31,6 +30,8 @@ make test
 make check
 make build
 ```
+
+Run `make release VERSION=v0.1.0` from a committed source tree to package both Linux architectures and produce SHA-256 checksums.
 
 The build uses Go 1.26, OpenSSL, libcurl, PCRE2, libxml2, Duktape, Net-SNMP and Guance
 `cliutils/point`. `bin/zabbix-proxy` and `bin/mock-dataway` are Linux executables

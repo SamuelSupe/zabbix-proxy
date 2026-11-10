@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 	"zabbix-proxy/internal/store"
 )
 
+var version = "dev"
+var revision = "unknown"
+
 func main() {
 	if e := run(); e != nil {
 		slog.Error("zabbix-proxy", "error", e)
@@ -28,9 +32,13 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: zabbix-proxy run|run-cluster|check-config|inspect-config|compatibility-report|preview-config|reload-config|status|replay-failed|problems|close-problem|set-discovered-state -config path")
+		return fmt.Errorf("usage: zabbix-proxy version or zabbix-proxy run|run-cluster|check-config|inspect-config|compatibility-report|preview-config|reload-config|status|replay-failed|problems|close-problem|set-discovered-state -config path")
 	}
 	command := os.Args[1]
+	if command == "version" {
+		fmt.Printf("zabbix-proxy %s %s/%s %s\n", version, runtime.GOOS, runtime.GOARCH, revision)
+		return nil
+	}
 	if command == "native-eval" {
 		return native.EvalWorker()
 	}

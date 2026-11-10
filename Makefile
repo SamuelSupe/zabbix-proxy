@@ -1,4 +1,4 @@
-.PHONY: dev-image test build check image web
+.PHONY: dev-image test build check image web release
 DEV_IMAGE ?= zabbix-proxy-dev
 IMAGE ?= zabbix-proxy:dev
 OUT ?= bin
@@ -12,6 +12,9 @@ build:
 	$(DOCKER_RUN) go build -trimpath -o $(OUT)/mock-dataway ./cmd/mock-dataway
 check:
 	$(DOCKER_RUN) go vet ./...
+
+release:
+	sh scripts/package-linux-release.sh "$(VERSION)"
 
 image:
 	$(MAKE) OUT=bin build

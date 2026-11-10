@@ -1,0 +1,21 @@
+reload_mode: auto
+listen: 0.0.0.0:10051
+admin: 127.0.0.1:10052
+state_dir: /var/lib/zabbix-proxy/state
+max_pending: 1000000
+workers: 16
+dataway:
+  url: https://dataway.example.com
+  token_file: /etc/zabbix-proxy/dataway.token
+  batch: 500
+hosts:
+  - host: demo-agent
+    transport: unencrypted
+    allowed_ips: [127.0.0.1/32]
+    items:
+      - key: system.uptime
+        value_type: uint
+        delay: 30s
+      - key: agent.version
+        value_type: text
+        delay: 60s
