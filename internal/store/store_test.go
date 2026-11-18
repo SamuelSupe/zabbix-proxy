@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"slices"
 	"time"
 
 	"errors"
@@ -523,5 +524,56 @@ func TestAdmissionPinsRevisionAndRejectsDisabledItemWithoutCursorMutation(t *tes
 	in, err := s.Next(ctx)
 	if err != nil || in.Revision != old.Revision {
 		t.Fatal(in, err)
+	}
+}
+
+func TestHostObjectScheduleFitsPartialCapacity(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snap := &config.Snapshot{Hash: "object-queue", HostObjects: &config.HostObjects{Interval: "10s"}, Hosts: []config.Host{{Name: "a"}, {Name: "b"}, {Name: "c"}}}
+	if err := s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if err := s.QueueHostObjects(ctx, snap, 1700000000+10*int64(i)); err != nil {
+			t.Fatal(err)
+		}
+		in, err := s.Next(ctx)
+		if err != nil || in.Host != want {
+			t.Fatal(in, err)
+		}
+		if err = s.Commit(ctx, in, Result{State: map[string]string{"hostobject:queued:" + in.Host: ""}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestProblemsUsesFrozenNamesAndLegacySingleFault(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(t.TempDir(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snap := &config.Snapshot{Hash: "problems", Hosts: []config.Host{{Name: "h", Triggers: []config.Trigger{{ID: "a", Name: "new label", ManualClose: true}, {ID: "b", Name: "legacy"}}}}}
+	if err = s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	m := `{"Problem":true,"Faults":["two","one"],"FaultNames":{"one":"frozen"}}`
+	legacy := `{"Problem":true,"Fault":"old"}`
+	if err = s.append(ctx, transaction{State: map[string]*string{"trigger:h:a": &m, "trigger:h:b": &legacy}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Problems(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Problem{{"h", "a", "frozen", "one", true}, {"h", "a", "new label", "two", true}, {"h", "b", "legacy", "old", false}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("problems %+v, want %+v", got, want)
 	}
 }

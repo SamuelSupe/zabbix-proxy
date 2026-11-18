@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -73,7 +74,7 @@ type ProblemEvent struct {
 }
 type Result struct {
 	ProblemEvents []ProblemEvent
-	Discovery     *DiscoveryResult
+	Discoveries   []*DiscoveryResult
 	History       []Sample
 	Outputs       []Output
 	State         map[string]string
@@ -85,6 +86,10 @@ type Batch struct {
 }
 
 type Store struct {
+	online                             bool
+	checkpointDone                     chan struct{}
+	checkpointHistory                  map[int64][]historyRef
+	calculatedCursor, hostObjectCursor int
 	journalWriter
 	replica                   *ReplicaOptions
 	pendingReplica            *replicaRecord
@@ -180,6 +185,7 @@ type deliveryUpdate struct {
 
 // Each transaction is one checksummed WAL record and exactly one durability boundary.
 type transaction struct {
+	Maintenance   bool                        `json:",omitempty"`
 	Replica       *replicaHead                `json:",omitempty"`
 	HistoryCopy   bool                        `json:",omitempty"`
 	Relocations   map[int64]valueRef          `json:",omitempty"`
@@ -269,11 +275,18 @@ func open(path string, max int, replica *ReplicaOptions) (*Store, error) {
 			return nil, err
 		}
 	}
+	s.online = true
 	return s, nil
 }
 func (s *Store) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for s.checkpointDone != nil {
+		done := s.checkpointDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
 	if s.closed {
 		return
 	}
@@ -526,8 +539,17 @@ func (s *Store) applyConfiguration(ctx context.Context, snap *config.Snapshot, e
 
 func (s *Store) apply(t transaction, ref recordRef) {
 	d := &s.data
-	if t.Snapshot != nil || len(t.DropSnapshots)+len(t.State)+len(t.History)+len(t.Prune)+len(t.Consume)+len(t.Outputs) != 0 {
+	if t.Snapshot != nil || len(t.DropSnapshots)+len(t.History)+len(t.Prune)+len(t.Consume)+len(t.Outputs) != 0 {
 		s.computationGeneration++
+	} else {
+		// Poller reachability is read when scheduling an internal item. Its
+		// value is captured in the input before the computation worker sees it.
+		for key := range t.State {
+			if !strings.HasPrefix(key, "agent:availability:") && !strings.HasPrefix(key, "snmp:reachability:") {
+				s.computationGeneration++
+				break
+			}
+		}
 	}
 	if t.Replica != nil {
 		d.Replica = t.Replica
@@ -694,6 +716,8 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		} else if first > len(rows)/2 {
 			d.History[id] = slices.Clone(rows[first:])
 		} else {
+			s.detachHistory(id)
+			rows = d.History[id]
 			d.History[id] = rows[:copy(rows, rows[first:])]
 		}
 	}

@@ -1,0 +1,58 @@
+# 运行时问题修复与回归
+
+基线为 `f0cc468`。下列用例在 Linux 上运行，覆盖 8 项 P1 和 9 项 P2。用例名可直接用于 `go test -run`。
+
+## P1
+
+| 编号 | 修复及回归场景 | 核验结果 |
+|---|---|---|
+| 1 | 小时时区偏移不是整数时，按触发器所属主机的本地日历窗口选取完整 UTC 趋势小时。运行 `TestFractionalTimezoneTimerRecovery` 并用新旧可执行文件接力打开同一 WAL。 | 旧进程在定时输入处退出。修复版两次重启均就绪，跨过下一轮定时计算，收件、发件和失败队列均为 0。Kolkata 的测试日选中 23 个完整小时。 |
+| 2 | 同一主项驱动多个低级发现规则时，按顺序验证并在一个事务中合并结果。`TestSiblingDependentDiscovery`、`TestLLDCollisionsIsolateDependentChainsAndRetainHistory`。 | 一条输入生成两个规则各自的检查项，配置修订只增加一次。既有冲突隔离及历史保留用例通过。 |
+| 3 | Trap 文件接收器重启时按 WAL 的设备号、inode、偏移续读已轮转文件。`TestTrapArchiveRecoveredAfterRestart`、`TestTrapFileDrainsRenamedHandleAndSkipsIncompleteTail`。 | 停机期间连续轮转两次，重开后核对四条记录的内容、顺序和条数。活动文件暂缺时仍可读完已打开的旧文件。 |
+| 4 | `diff`、`change` 在指定窗口内不足两条历史时返回 Unknown。`TestChangeWithInsufficientHistory`。 | 两个函数首条均不报问题，第二个不同的值均正确触发告警。 |
+| 5 | calculated、internal 和 HOST 对象根据空闲槽位分批入队，将调度标记和相应任务一并提交。`TestCalculatedCapacityMakesProgress`、`TestHostObjectScheduleFitsPartialCapacity`。 | 三个计算项共享两个槽位、三台主机共享一个槽位时，旧版两种场景都在首次调度报满。修复后两种场景都轮到全部任务。 |
+| 6 | SNMP 合并轮询的提交批量受 `max_pending` 约束。`TestPollBatchFitsQueue`。 | 三个 OID、两个槽位、一个 worker 和不可达设备。旧版持续重试达 8 秒仍无入队；修复后同一用例约 0.55 秒通过，WAL 中可读到 unsupported 样本。 |
+| 7 | 开放问题查询按触发器一次解码，释放存储锁后生成和排序结果。`TestProblemsUsesFrozenNamesAndLegacySingleFault`。 | 保留事件发生时的标题、旧式单条 Fault、默认名称和排序。性能对照另核对全部 2,000 条结果。 |
+| 8 | Trap 文件遇到超长记录或损坏前缀时记录告警，继续寻找记录头。文件 I/O 临时错误由接收器独立重试。`TestTrapReaderResumesAtNextHeader` 及双进程投递测试。 | 用无效文件启动实际网关，再换成包含损坏前缀、140,000 字节坏记录和正常记录的文件，帧限为 1 KiB。网关保持就绪，mock DataWay 仅收到末尾一条日志，最终历史为 1，队列均为 0。 |
+
+## P2
+
+| 编号 | 修复及回归场景 | 核验结果 |
+|---|---|---|
+| 9 | 主节点复制维护标记，备节点整理自己的稀疏 WAL 段并发布检查点。`TestStandbyCompactsSparseWAL`、`TestSynchronousWALRecoversLostReplicaReplyAndPromotesColdSeed`。 | 主备都释放了原有大段，备节点仅用自己的目录重开后可以读取保留的样本。丢失复制响应、冷拷贝及提升用例通过。 |
+| 10 | `nodata` 在时间索引上判断窗口内是否存在样本，并计入计算批次内的暂存样本。`TestNodataWithDenseHistory`。 | 两天窗口中有 100,001 条历史时返回 0。旧版在同一数据上返回 Unknown。 |
+| 11 | CSV 转 JSON 使用分隔符、引号和表头标志。`TestHeaderlessCSVWithCustomQuotes`。 | 无表头输入保留第一行，列名从 1 起，自定义引号中的逗号和成对引号还原正确。 |
+| 12 | 逻辑运算前按数值语义解释数值文本。`TestNegationOfNumericText`。 | 对 `not last(//running)`，文本 `"1"` 不报警，文本 `"0"` 报警，后续非数值文本不会错误关闭该告警。 |
+| 13 | DataWay 按 JSON 对象内容识别成功响应。`TestDatawayContractAndAcknowledgements`。 | 带空白或换行的空对象成功；`null`、未知对象、错误码和非成功 HTTP 状态仍报错。 |
+| 14 | 计算计划为检查项建立触发器反向索引，保留拓扑顺序及定时选择。`TestTriggerDependencyWaitsForFreshDependentSamples`、`TestTriggerUnknownPreservesProblemAndReleasesDependencies`、`TestTrendOnlyTriggerWaitsForCalendarBoundary`。 | 跨级依赖等待新数据、Unknown 与恢复事件、跨日定时评估的行为均通过。对照另测 10,000 个无关触发器的单样本耗时。 |
+| 15 | 独立的被动接口可用性更新保留无关的在途计算批次。`TestPassiveObservationPreservesUnrelatedBatch`、`TestPassiveAvailabilityTransitionsPersistAndPinScheduledValues`。 | 一次接口观测插入 32 条计算和提交之间，批次一次提交，历史 32 条，收件积压为 0。 |
+| 16 | 检查点封段后在锁外编码、同步和回收；覆盖旧历史前按需复制。`TestCheckpointReplaysConcurrentLateSamplesAndPrune`、`TestDiskFullCheckpointKeepsPreviousIndexAndSegments`、`TestCheckpointLargerThanTransactionLimitRecoversLiveQueues`。 | 并发乱序写入和裁剪后，重开 WAL 恢复了全部应保留的值及顺序。磁盘写满时保留上一次检查点。超过 256 MiB 的检查点也能恢复活动队列。 |
+| 17 | 单机监听器按配置快照缓存 PSK 目录，原生握手按身份取一把密钥，每次 Agent 请求仍校验目标主机当前密钥。`TestStandaloneTLSDirectoryRefreshesFilesAndSnapshots`、`TestStandaloneBadPSKDoesNotBlockOtherHosts`。 | 正常主机通过实际握手并取得主动检查；损坏密钥的主机被拒绝。握手后、发请求前轮换密钥，旧连接的请求同样被拒绝。另验证刷新和删除身份。 |
+
+## 性能对照方法
+
+两个版本使用同一 OrbStack Linux/arm64 容器、Go 1.26.7、相同依赖、2 CPU、5 GiB 内存、`GOMAXPROCS=2` 和容器本地临时盘。分别从空 WAL 写入同样的数据，沿用项目的 fsync 与同步主备确认。运行三轮，每轮两版依次执行，第二轮交换顺序。表中取三轮中位数。
+
+每轮开放问题查询返回并核对 2,000 条。触发器计时预热后处理同一输入 200 次。密集历史计时运行 5 次。混合计算从已入队的 32 条开始，直至收件清空并核对历史条数。检查点测试写入 1,000 个检查项各 1,000 条历史，在维护开始持锁时并发提交一笔真实 Agent 收件，每轮取 3 次平均。TLS 测试建立 3,000 个独立 PSK 文件，预热一次，随后测量 40 次本机 TCP 加 OpenSSL 双端握手。备节点磁盘数字只统计主 WAL 段文件，测试保留一条小历史，执行三轮维护。
+
+| 同一负载下的指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| 2,000 个开放问题，完整列表 | 1.587 s | 1.334 ms |
+| 10,000 个无关触发器，处理单个输入 | 1.280 ms | 1.807 µs |
+| 100,001 条历史，单次 `nodata` | 61.827 ms，Unknown | 2.050 µs，返回 0 |
+| 32 条收件及一次被动观测，计算到清空 | 8.171 ms，2 次尝试 | 4.582 ms，1 次尝试 |
+| 100 万条历史，显式检查点期间的持久化收件确认 | 311.422 ms | 1.667 ms |
+| 同一次显式检查点的总用时 | 311.490 ms | 327.083 ms |
+| 100 万条历史，周期维护期间的持久化收件确认 | 285.545 ms | 16.592 ms |
+| 同一次周期维护的总用时 | 285.574 ms | 304.285 ms |
+| 3,000 个独立 PSK，完整 TLS 握手 | 13.108 ms | 0.392 ms |
+| 回收后备节点 WAL 段大小 | 2,099,538 B | 278 B |
+| 相同场景主节点 WAL 段大小 | 259 B | 278 B |
+
+前台确认延迟降幅主要来自缩短持锁时间。显式检查点和周期维护的总用时分别增加约 5.0% 和 6.6%。收件耗时止于 WAL 确认，DataWay 投递与生产端到端吞吐需另行测量。
+
+## 验证范围
+
+`go vet ./...`、Linux 网关编译和 `go test -race -count=1 ./...` 通过。按顶层用例计，竞态测试通过 261 项，跳过 27 项。其中 256 MiB 格式边界用例另开进程运行并通过，另外 26 项需要原生 Zabbix 对照数据或环境。磁盘写满用例在 2 MiB tmpfs 上实际运行。前端模型测试通过 9 项。Trap 文件接收、模拟 DataWay 入账及恢复使用独立进程验证。此次未连接生产 DataWay，也未执行跨物理主机的切换和长时间满载测试。
+
+随后已对这 26 项补跑三个原生版本，78 项组合全部通过。逐项结果和对照工具修复见[原生三版本回归报告](native-matrix-20261118.md)。

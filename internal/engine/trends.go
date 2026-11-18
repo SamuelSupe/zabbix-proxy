@@ -145,10 +145,16 @@ func trendWindow(argument string, clock int64, zone string) (int64, int64, error
 	if err != nil {
 		return 0, 0, err
 	}
-	if end.Sub(start).Hours() > 100000 || start.Unix()%3600 != 0 || end.Unix()%3600 != 0 {
-		return 0, 0, fmt.Errorf("trend window exceeds 100000 hours or is not aligned to UTC hours")
+	if end.Sub(start).Hours() > 100000 {
+		return 0, 0, fmt.Errorf("trend window exceeds 100000 hours")
 	}
-	return start.Unix(), end.Unix(), nil
+	// Trend rows represent complete UTC hours. A local calendar boundary can
+	// split a bucket in zones with a fractional UTC offset.
+	first := start.Truncate(time.Hour)
+	if first.Before(start) {
+		first = first.Add(time.Hour)
+	}
+	return first.Unix(), end.Truncate(time.Hour).Unix(), nil
 }
 func (e *Engine) trend(ctx context.Context, h *config.Host, item *config.Item, in *store.Input, r *store.Result, fn string, args []string) val {
 	if len(args) != 2 || item.ValueType != "float" && item.ValueType != "uint" {

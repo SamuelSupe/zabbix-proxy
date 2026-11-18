@@ -339,5 +339,12 @@ func (s *Store) ApplyReplica(ctx context.Context, from string, body []byte) erro
 		s.fault = err
 		return err
 	}
+	if r.Tx.Maintenance {
+		if err := s.compactHistory(); err != nil {
+			s.fault = err
+			return err
+		}
+		return s.startCheckpoint()
+	}
 	return nil
 }

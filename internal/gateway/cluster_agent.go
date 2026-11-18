@@ -169,10 +169,12 @@ func agentTLSConfig(t config.TLS, routes map[string]agentRoute) (native.TLSConfi
 	digests := map[string]string{}
 	for id, key := range keys {
 		if !conflicts[id] {
-			tc.Keys = append(tc.Keys, native.PSK{Identity: id, Hex: key})
 			digests[id] = pskDigest(key)
+		} else {
+			delete(keys, id)
 		}
 	}
+	tc.ServerKeys = keys
 	return tc, digests
 }
 

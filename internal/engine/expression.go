@@ -22,6 +22,18 @@ type val struct {
 func num(n float64) val { return val{n: n, known: !math.IsInf(n, 0) && !math.IsNaN(n)} }
 func unum(n uint64) val { return val{n: float64(n), u: n, integer: true, known: true} }
 
+func (v val) numericOperand() val {
+	if v.str {
+		if n, err := strconv.ParseUint(v.s, 10, 64); err == nil {
+			return unum(n)
+		}
+		if n, err := strconv.ParseFloat(v.s, 64); err == nil {
+			return num(n)
+		}
+	}
+	return v
+}
+
 type expr struct {
 	op          string
 	literal     val
@@ -284,7 +296,7 @@ func (x *expr) eval(call func(string, []string) val) val {
 	if x.args != nil {
 		return call(x.op, x.args)
 	}
-	a := x.left.eval(call)
+	a := x.left.eval(call).numericOperand()
 	if x.op == "neg" {
 		if !a.known || a.str || a.vector {
 			return val{}
@@ -292,12 +304,12 @@ func (x *expr) eval(call func(string, []string) val) val {
 		return num(-a.n)
 	}
 	if x.op == "not" {
-		if !a.known {
+		if !a.known || a.str || a.vector {
 			return val{}
 		}
 		return boolean(a.n == 0)
 	}
-	b := x.right.eval(call)
+	b := x.right.eval(call).numericOperand()
 	if x.op == "and" {
 		if a.known && !a.str && a.n == 0 || b.known && !b.str && b.n == 0 {
 			return num(0)
@@ -310,22 +322,6 @@ func (x *expr) eval(call func(string, []string) val) val {
 	}
 	if !a.known || !b.known || a.vector || b.vector {
 		return val{}
-	}
-	if a.str {
-		if n, e := strconv.ParseUint(a.s, 10, 64); e == nil {
-			a = unum(n)
-		} else if n, e := strconv.ParseFloat(a.s, 64); e == nil {
-			a.n = n
-			a.str = false
-		}
-	}
-	if b.str {
-		if n, e := strconv.ParseUint(b.s, 10, 64); e == nil {
-			b = unum(n)
-		} else if n, e := strconv.ParseFloat(b.s, 64); e == nil {
-			b.n = n
-			b.str = false
-		}
 	}
 	if a.str || b.str {
 		if x.op == "=" || x.op == "<>" {

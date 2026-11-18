@@ -241,9 +241,14 @@ func (s *Store) Commit(ctx context.Context, in *Input, r Result) error {
 	if err := s.stageComputation(&t, in, r); err != nil {
 		return err
 	}
-	if r.Discovery != nil {
-		if err := s.discover(&t, r.Discovery); err != nil {
+	for _, discovery := range r.Discoveries {
+		if err := s.discover(&t, discovery); err != nil {
 			return err
+		}
+	}
+	if t.Snapshot != nil {
+		for i := range t.Inputs {
+			t.Inputs[i].Revision = t.Snapshot.Revision
 		}
 	}
 	return s.append(ctx, t)
@@ -295,6 +300,21 @@ func (s *Store) State(ctx context.Context, key string) (string, error) {
 }
 func (s *Store) History(ctx context.Context, item, since int64, limit int) ([]Sample, error) {
 	return s.history(ctx, item, since, 1<<63-1, 999999999, limit)
+}
+
+// InPeriod applies the open lower and closed upper sample-time boundaries.
+func (v Sample) InPeriod(since, end, ns int64) bool {
+	return (v.Clock > since || v.Clock == since && v.NS > ns) && (v.Clock < end || v.Clock == end && v.NS <= ns)
+}
+func (s *Store) HasHistoryInPeriod(ctx context.Context, item, since, end, ns int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return false, err
+	}
+	rows := s.data.History[item]
+	i := sort.Search(len(rows), func(i int) bool { return rows[i].Clock > end || rows[i].Clock == end && rows[i].NS > ns })
+	return i > 0 && (rows[i-1].Clock > since || rows[i-1].Clock == since && rows[i-1].NS > ns), nil
 }
 
 // HistoryAt bounds references before applying the count limit, so future or
@@ -625,6 +645,7 @@ func (s *Store) Prune(ctx context.Context, snap *config.Snapshot) error {
 	if err != nil {
 		return err
 	}
+	t.Maintenance = true
 	if e := s.append(ctx, t); e != nil {
 		return e
 	}
@@ -632,11 +653,7 @@ func (s *Store) Prune(ctx context.Context, snap *config.Snapshot) error {
 		s.fault = e
 		return e
 	}
-	if e := s.checkpoint(); e != nil {
-		s.fault = e
-		return e
-	}
-	return nil
+	return s.checkpointLocked(ctx)
 }
 
 func (s *Store) retiredInput(in *Input, key string) (bool, error) {

@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -425,103 +424,17 @@ func (w *journalWriter) seal() error {
 	}
 	return nil
 }
-func (s *Store) checkpoint() error {
-	if err := s.journalWriter.seal(); err != nil {
-		return err
-	}
-	if s.data.ChannelSequences == nil {
-		s.data.ChannelSequences = map[string]uint64{}
-	}
-	for category, channel := range s.channels {
-		if err := channel.seal(); err != nil {
-			return err
-		}
-		s.data.ChannelSequences[category] = channel.sequence
-	}
-	p, e := json.Marshal(s.data)
-	if e != nil {
-		return e
-	}
-	name := filepath.Join(s.dir, "checkpoint.tmp")
-	f, e := os.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
-	}
-	// Avoid duplicating the entire serialized index just to prepend its header.
-	h := framePrefix(s.sequence, p)
-	for _, part := range [][]byte{h[:], p} {
-		n, err := f.Write(part)
-		if err == nil && n != len(part) {
-			err = io.ErrShortWrite
-		}
-		if err != nil {
-			e = err
-			break
-		}
-	}
-	if e == nil {
-		e = f.Sync()
-	}
-	closeErr := f.Close()
-	if e == nil {
-		e = closeErr
-	}
-	if e != nil {
-		return e
-	}
-	if e = os.Rename(name, filepath.Join(s.dir, "checkpoint")); e != nil {
-		return e
-	}
-	if e = syncDir(s.dir); e != nil {
-		return e
-	}
-	s.checkpointSequence = s.sequence
-	s.checkpointMissing = false
-	s.bytesSinceCheckpoint = 0
-	refs := s.liveRecords()
-	if err := s.journalWriter.reclaim(refs, ""); err != nil {
-		return err
-	}
-	for category, channel := range s.channels {
-		channel.checkpointSequence = channel.sequence
-		channel.bytesSinceCheckpoint = 0
-		if err := channel.reclaim(refs, category); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-func (w *journalWriter) reclaim(refs []recordRef, category string) error {
-	live := map[uint64]bool{}
-	for _, r := range refs {
-		if r.Channel == category {
-			live[r.Segment] = true
-		}
-	}
+func (w *journalWriter) reclaim(live map[uint64]bool, through uint64) error {
 	ids, err := w.segments()
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
-		if !live[id] && id <= w.checkpointSequence {
+		if !live[id] && id <= through {
 			if err := os.Remove(filepath.Join(w.dir, segmentName(id))); err != nil {
 				return err
 			}
 		}
 	}
 	return syncDir(w.dir)
-}
-
-// Checkpoint publishes a durable index before reclaiming any unreferenced segments.
-func (s *Store) Checkpoint(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e := s.ready(ctx); e != nil {
-		return e
-	}
-	if e := s.checkpoint(); e != nil {
-		s.fault = e
-		return e
-	}
-	return nil
 }

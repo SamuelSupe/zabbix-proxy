@@ -88,6 +88,9 @@ func (s *Store) maybeCheckpoint() error {
 		needed = needed || w.sequence-w.checkpointSequence >= 4096 || w.bytesSinceCheckpoint >= checkpointBytes
 	}
 	if needed {
+		if s.online {
+			return s.startCheckpoint()
+		}
 		if err := s.checkpoint(); err != nil {
 			s.fault = err
 			return err

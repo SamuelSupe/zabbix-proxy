@@ -236,8 +236,10 @@ func feedConfiguration(t *testing.T, g *Gateway, key, value string, checkedAt ..
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Discovery != nil && len(checkedAt) != 0 {
-		result.Discovery.CheckedAt = checkedAt[0]
+	if len(checkedAt) != 0 {
+		for _, d := range result.Discoveries {
+			d.CheckedAt = checkedAt[0]
+		}
 	}
 	if err := g.Store.Commit(ctx, in, result); err != nil {
 		t.Fatal(err)

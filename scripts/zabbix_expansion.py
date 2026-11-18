@@ -1,7 +1,7 @@
 """Native oracles for interface recovery, macro ties, JS reuse and nested LLD."""
-import json,time,threading,pathlib
+import json,time,threading,pathlib,tempfile
 
-def capture(api,wait,docker,trapper,launch_snmp,run,group,version,name,containers):
+def capture(api,wait,docker,trapper,launch_snmp,run,group,version,name,containers,token):
     template_group=group if version.startswith("6.0.") else api("templategroup.create",{"name":name+"-templates"})["groupids"][0]
     templates=[]
     for label,value in [('low','11'),('high','22')]:
@@ -14,11 +14,13 @@ def capture(api,wait,docker,trapper,launch_snmp,run,group,version,name,container
     macro={'templates':templates,'value':expected}
     # Exercise the gateway API reader against the live official API, including
     # host TLS flags and source template IDs absent from configuration.export.
-    (run/'api-token').write_text(__import__('sys').modules['__main__'].token)
-    cfg={'host_objects':{'enabled':False},'dataway':{'url':'http://127.0.0.1:9'},'zabbix_api':{'url':'http://web:8080/api_jsonrpc.php','token_file':'/evidence/api-token','hosts':['macro.native']},'hosts':[{'host':'macro.native','allowed_ips':['127.0.0.1']}]}
-    (run/'api-proxy.json').write_text(json.dumps(cfg))
-    root=pathlib.Path(__file__).resolve().parents[1]
-    report=docker('run','--rm','--network',name,'-v',str(root)+':/src','-v',str(run)+':/evidence','-v',str(pathlib.Path.home()/'go/pkg/mod')+':/go/pkg/mod','-v','zabbix-proxy-go-build:/root/.cache/go-build','zabbix-proxy-dev','go','run','./cmd/zabbix-proxy','compatibility-report','-config','/evidence/api-proxy.json')
+    with tempfile.NamedTemporaryFile(mode='w',dir=run,prefix='.native-api-') as secret:
+        secret.write(token)
+        secret.flush()
+        cfg={'host_objects':{'enabled':False},'dataway':{'url':'http://127.0.0.1:9'},'zabbix_api':{'url':'http://web:8080/api_jsonrpc.php','token_file':'/evidence/'+pathlib.Path(secret.name).name,'hosts':['macro.native']},'hosts':[{'host':'macro.native','allowed_ips':['127.0.0.1']}]}
+        (run/'api-proxy.json').write_text(json.dumps(cfg))
+        root=pathlib.Path(__file__).resolve().parents[1]
+        report=docker('run','--rm','--network',name,'-v',str(root)+':/src','-v',str(run)+':/evidence','-v',str(pathlib.Path.home()/'go/pkg/mod')+':/go/pkg/mod','-v','zabbix-proxy-go-build:/root/.cache/go-build','zabbix-proxy-dev','go','run','./cmd/zabbix-proxy','compatibility-report','-config','/evidence/api-proxy.json')
     decoded=json.loads(report);assert decoded['status']=='ready' and decoded['graph_validation']=='passed',decoded
     (run/'api-report.json').write_text(json.dumps(decoded,indent=2))
     launch_snmp();peer=name+'-snmp'

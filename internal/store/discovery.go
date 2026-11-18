@@ -10,9 +10,13 @@ import (
 )
 
 func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
-	snap, e := s.snapshot(0)
-	if e != nil {
-		return e
+	snap := t.Snapshot
+	if snap == nil {
+		var err error
+		snap, err = s.snapshot(0)
+		if err != nil {
+			return err
+		}
 	}
 	if d.ConfigHash != "" && d.ConfigHash != snap.Hash {
 		return nil
@@ -224,7 +228,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 			if !remaining[tr.ID] {
 				identity := config.HostIdentity(before)
 				t.State["trigger:"+identity+":"+tr.ID] = nil
-				retired := strconv.FormatInt(s.data.NextInput, 10) + "/" + strconv.FormatInt(snap.Revision+1, 10)
+				retired := strconv.FormatInt(s.data.NextInput, 10) + "/" + strconv.FormatInt(s.data.Revision+1, 10)
 				t.State["trigger:retired:"+identity+":"+tr.ID] = &retired
 			}
 		}
@@ -268,7 +272,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		changed = changed || expired
 	}
 	if changed {
-		snap.Revision++
+		snap.Revision = s.data.Revision + 1
 		t.Snapshot = snap
 	}
 	for _, nested := range d.Nested {
@@ -411,7 +415,7 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 		key := identity + ":" + tr.ID
 		retired = append(retired, RetiredTrigger{Host: h, Trigger: tr, State: state("trigger:" + key)})
 		t.State["trigger:"+key] = nil
-		fence := strconv.FormatInt(s.data.NextInput, 10) + "/" + strconv.FormatInt(snap.Revision+1, 10)
+		fence := strconv.FormatInt(s.data.NextInput, 10) + "/" + strconv.FormatInt(s.data.Revision+1, 10)
 		t.State["trigger:retired:"+key] = &fence
 		changed = true
 	}

@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -295,30 +294,7 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				value, discard, err = js.Run(ctx, fmt.Sprintf("%d:%d", it.ID, idx), strconv.FormatInt(it.PreprocessingEpoch, 10), p(0), value)
 			}
 		case "CSV_TO_JSON":
-			r := csv.NewReader(strings.NewReader(value))
-			if p(0) != "" {
-				r.Comma = []rune(p(0))[0]
-			}
-			var rows [][]string
-			rows, err = r.ReadAll()
-			if err == nil {
-				if len(rows) == 0 {
-					value = "[]"
-				} else {
-					var out []map[string]string
-					header := rows[0]
-					for _, row := range rows[1:] {
-						m := map[string]string{}
-						for i, v := range row {
-							m[header[i]] = v
-						}
-						out = append(out, m)
-					}
-					b, e := json.Marshal(out)
-					err = e
-					value = string(b)
-				}
-			}
+			value, err = csvToJSON(value, p(0), p(1), p(2) != "0")
 		case "CHECK_NOT_SUPPORTED": // handled before the normal-value pipeline
 		default:
 			err = fmt.Errorf("unsupported preprocessing %s", s.Type)

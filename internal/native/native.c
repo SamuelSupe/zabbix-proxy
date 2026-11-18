@@ -10,12 +10,30 @@
 #include <libxml/xpath.h>
 #include <duktape.h>
 struct entry {char *id;uchar key[256];unsigned int n;struct entry *next;};
-struct zconfig {struct entry *keys;const char *client;char identity[512];};
+struct zconfig {uintptr_t server_keys;struct entry *keys;const char *client;char identity[512];};
 struct zconn {SSL_CTX *ctx;SSL *ssl;char issuer[4096],subject[4096],identity[512];};
-zconfig *zconfig_new(void){return calloc(1,sizeof(zconfig));}
+zconfig *zconfig_new(uintptr_t server_keys) {
+ zconfig *config = calloc(1, sizeof(*config));
+ if (config) config->server_keys = server_keys;
+ return config;
+}
 void zconfig_key(zconfig*c,const char*id,const uchar*k,int n){struct entry *e=calloc(1,sizeof(*e));e->id=strdup(id);memcpy(e->key,k,n);e->n=n;e->next=c->keys;c->keys=e;}
 void zconfig_free(zconfig*c){struct entry *e=c->keys;while(e){struct entry*n=e->next;free(e->id);OPENSSL_cleanse(e->key,sizeof(e->key));free(e);e=n;}free(c);}
-static unsigned int server_psk(SSL*s,const char*id,unsigned char*key,unsigned int max){zconfig*c=SSL_get_app_data(s);if(!c||!id||strlen(id)>=sizeof(c->identity))return 0;for(struct entry*e=c->keys;e;e=e->next)if(strcmp(id,e->id)==0&&e->n<=max){memcpy(key,e->key,e->n);strcpy(c->identity,id);return e->n;}return 0;}
+extern unsigned int zlookup_psk(uintptr_t, char *, unsigned char *, unsigned int);
+static unsigned int server_psk(SSL *ssl, const char *id, unsigned char *key, unsigned int capacity) {
+ zconfig *config = SSL_get_app_data(ssl);
+ if (!config || !id || strlen(id) >= sizeof(config->identity)) return 0;
+ unsigned int size = 0;
+ if (config->server_keys) {
+  size = zlookup_psk(config->server_keys, (char *)id, key, capacity);
+ } else {
+  for (struct entry *e = config->keys; e; e = e->next) {
+   if (!strcmp(id,e->id) && e->n <= capacity) {size=e->n;memcpy(key,e->key,size);break;}
+  }
+ }
+ if (size) strcpy(config->identity, id);
+ return size;
+}
 static unsigned int client_psk(SSL*s,const char*hint,char*id,unsigned int maxid,unsigned char*key,unsigned int max){zconfig*c=SSL_get_app_data(s);if(!c)return 0;for(struct entry*e=c->keys;e;e=e->next)if(strcmp(c->client,e->id)==0&&strlen(e->id)<maxid&&strlen(e->id)<sizeof(c->identity)&&e->n<=max){strcpy(id,e->id);strcpy(c->identity,e->id);memcpy(key,e->key,e->n);return e->n;}return 0;}
 static void dn(X509_NAME*n,char*out,size_t max){BIO*b=BIO_new(BIO_s_mem());X509_NAME_print_ex(b,n,0,XN_FLAG_RFC2253);int len=BIO_read(b,out,max-1);out[len>0?len:0]=0;BIO_free(b);}
 zconn *zconnect(int fd,int server,const char*ca,const char*crl,const char*cert,const char*key,const char*identity,zconfig*c,char**err){

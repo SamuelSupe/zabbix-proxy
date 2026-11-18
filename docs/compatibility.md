@@ -92,6 +92,9 @@ Subsequent performance and boundary corrections are recorded in the
 - PCRE2, XPath, Duktape (isolated subprocess with deadline and heap budget), JSONPath
   paths/wildcards/unions/filters/slices/recursive queries/chained functions, unsupported-value handling and numeric conversion,
   arithmetic/change/throttle/string/range/CSV preprocessing, dependent items.
+  CSV accepts a delimiter, a quote character and a header flag. With flag `0`, the
+  first row is data and column keys start at `"1"`. Omitting the flag retains the
+  existing YAML header default. See [Zabbix CSV to JSON](https://www.zabbix.com/documentation/7.4/en/manual/config/items/preprocessing/csv_to_json).
 - LLD macro paths and boolean/PCRE2 filters, contextual macros, item/Trigger prototypes,
   ordered item/Trigger overrides, automatic lost-resource disable/rediscovery and deletion policies with correlated recovery; deterministic identities and unchanged discovery
   do not force configuration revisions. Discovery documents are not exported as events.
@@ -99,11 +102,16 @@ Subsequent performance and boundary corrections are recorded in the
   log metadata functions, nested string/math/aggregate functions,
   problem/recovery expressions, Unknown state, recursive trigger dependencies, NONE
   recovery mode, MULTIPLE problem associations and severity mapping, timer input.
+  Windowed `diff` and `change` return Unknown until two samples are available.
+  `nodata` checks for a sample in the requested window, including staged batch
+  values, independently of the history aggregation row limit.
 - Periodic calculated items, durable scheduling, compiled references and graph cycle
   validation. See [the semantic qualification report](template-semantics.md).
 - Compiled foreach selection and vectors, group/item-tag filters, histogram functions,
   extended statistics/strings/bit operations, exact uint equality and hourly WAL trends.
-  Calendar boundaries use the configured IANA timezone; zone data is bundled in the binary.
+  Calendar boundaries use the configured IANA timezone. Hourly trends include
+  complete UTC buckets inside that local calendar period, including in zones
+  with fractional UTC offsets. Zone data is bundled in the binary.
 - Macro functions with source-version gates, nearest-template macro inheritance,
   local file/environment secrets and HashiCorp/CyberArk adapters. Unresolved masked
   secrets or ambiguous same-depth template macros require explicit local values.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,6 +174,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		}
 		return e.readState(ctx, k)
 	}
+	var discoveryGraph *config.Snapshot
 	var process func(config.Item, string, string) error
 	process = func(item config.Item, raw, problem string) error {
 		if !config.Active(item.Enabled) {
@@ -214,18 +216,28 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 					}
 				}
 			}
+			if discoveryGraph != nil {
+				graph = discoveryGraph
+				for _, candidate := range graph.Hosts {
+					if candidate.Name == owner.Name {
+						owner = candidate
+						break
+					}
+				}
+			}
 			discovered, discoveryErr := discover(&owner, item, value, in.Value.Clock, graph.Hosts, in.ID)
 			if discoveryErr != nil {
 				problem = discoveryErr.Error()
 			} else {
 				discovered.CheckedAt = checkedAt
 				discovered.ConfigHash = snap.Hash
-				if err := validateDiscovered(graph, discovered); err != nil {
+				if candidate, err := validateDiscovered(graph, discovered); err != nil {
 					problem = err.Error()
 				} else {
 					discovered.References = discoveryTriggerRefs
 					discovered.Recover = discoveryRecoveryOutputs
-					r.Discovery = discovered
+					discoveryGraph = candidate
+					r.Discoveries = append(r.Discoveries, discovered)
 					problem = strings.Join(discovered.Errors, "; ")
 				}
 			}
@@ -329,24 +341,8 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			return r, err
 		}
 	}
-	for _, tp := range plan.triggers {
-		if !config.Active(tp.trigger.Enabled) {
-			continue
-		}
-		changed := len(tp.refs) == 0
-		for _, sample := range r.History {
-			if tp.refs[sample.ItemID] {
-				changed = true
-			}
-		}
-		for id := range tp.refs {
-			if _, ok := r.State[fmt.Sprintf("item:%d", id)]; ok {
-				changed = true
-			}
-		}
-		if !changed && !(tp.timer && timer) {
-			continue
-		}
+	for _, index := range plan.affectedTriggers(&r, timer) {
+		tp := plan.triggers[index]
 		retired, err := e.Store.TriggerRetired(ctx, in, tp.stateHost, tp.trigger.ID)
 		if err != nil {
 			return r, err
@@ -354,19 +350,27 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if retired {
 			continue
 		}
+		var owner *config.Host
+		for i := range snap.Hosts {
+			if snap.Hosts[i].Name == tp.host {
+				owner = &snap.Hosts[i]
+				break
+			}
+		}
 		if len(tp.trendWindows) > 0 {
 			if !timer {
 				continue
 			}
 			var token strings.Builder
 			for _, window := range tp.trendWindows {
-				start, end, err := trendWindow(window, in.Value.Clock, h.Timezone)
+				start, end, err := trendWindow(window, in.Value.Clock, owner.Timezone)
 				if err != nil {
-					return r, err
+					token.WriteString("invalid;")
+					continue
 				}
 				fmt.Fprintf(&token, "%d:%d;", start, end)
 			}
-			key := "trendeval:" + tp.stateHost + ":" + tp.trigger.ID + ":" + stable(tp.trigger.Expression, tp.trigger.Recovery, h.Timezone)
+			key := "trendeval:" + tp.stateHost + ":" + tp.trigger.ID + ":" + stable(tp.trigger.Expression, tp.trigger.Recovery, owner.Timezone)
 			previous, err := get(key)
 			if err != nil {
 				return r, err
@@ -396,13 +400,6 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if blocked {
 			continue
 		}
-		var owner *config.Host
-		for i := range snap.Hosts {
-			if snap.Hosts[i].Name == tp.host {
-				owner = &snap.Hosts[i]
-				break
-			}
-		}
 		if err := e.trigger(ctx, snap, owner, tp, in, &r); err != nil {
 			return r, err
 		}
@@ -418,6 +415,27 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 	}
 	r.History = retained
 	return r, nil
+}
+
+// Merge item, unconditional and timer subscriptions in dependency evaluation order.
+func (p *executionPlan) affectedTriggers(r *store.Result, timer bool) []int {
+	indices := slices.Clone(p.always)
+	if timer {
+		indices = append(indices, p.timed...)
+	}
+	for key := range r.State {
+		if id, ok := strings.CutPrefix(key, "item:"); ok {
+			n, err := strconv.ParseInt(id, 10, 64)
+			if err == nil {
+				indices = append(indices, p.byItem[n]...)
+			}
+		}
+	}
+	for _, sample := range r.History {
+		indices = append(indices, p.byItem[sample.ItemID]...)
+	}
+	slices.Sort(indices)
+	return slices.Compact(indices)
 }
 func stable(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))

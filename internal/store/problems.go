@@ -25,48 +25,65 @@ type Problem struct {
 func ManualCloseKey(host string, close ProblemClose) string {
 	return "manual:queued:" + host + ":" + close.TriggerID + ":" + close.Fault
 }
-func problemFaults(raw string) ([]string, error) {
-	var state struct {
-		Problem bool
-		Fault   string
-		Faults  []string
-	}
+
+type problemState struct {
+	Problem    bool
+	Fault      string
+	Faults     []string
+	FaultNames map[string]string
+}
+
+func decodeProblems(raw string) (problemState, error) {
+	var state problemState
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &state); err != nil {
-			return nil, err
+			return state, err
 		}
 	}
 	if len(state.Faults) == 0 && state.Problem && state.Fault != "" {
 		state.Faults = []string{state.Fault}
 	}
-	return state.Faults, nil
+	return state, nil
 }
 func (s *Store) Problems(ctx context.Context) ([]Problem, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ready(ctx); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
-	snap, err := s.snapshot(0)
+	snap, err := s.activeView()
 	if err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
-	result := []Problem{}
+	// Snapshot and state strings are immutable once published.
+	type row struct {
+		problem Problem
+		raw     string
+	}
+	var rows []row
 	for _, h := range snap.Hosts {
+		identity := config.HostIdentity(h)
 		for _, tr := range h.Triggers {
-			faults, err := problemFaults(s.data.State["trigger:"+config.HostIdentity(h)+":"+tr.ID])
-			if err != nil {
-				return nil, err
+			if raw := s.data.State["trigger:"+identity+":"+tr.ID]; raw != "" {
+				rows = append(rows, row{Problem{Host: h.Name, TriggerID: tr.ID, Name: tr.Name, ManualClose: tr.ManualClose}, raw})
 			}
-			for _, fault := range faults {
-				var state struct{ FaultNames map[string]string }
-				json.Unmarshal([]byte(s.data.State["trigger:"+config.HostIdentity(h)+":"+tr.ID]), &state)
-				name := tr.Name
-				if stored, ok := state.FaultNames[fault]; ok {
-					name = stored
-				}
-				result = append(result, Problem{h.Name, tr.ID, name, fault, tr.ManualClose})
+		}
+	}
+	s.mu.Unlock()
+	result := []Problem{}
+	for _, row := range rows {
+		state, err := decodeProblems(row.raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, fault := range state.Faults {
+			p := row.problem
+			p.Fault = fault
+			if name, ok := state.FaultNames[fault]; ok {
+				p.Name = name
 			}
+			result = append(result, p)
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -113,12 +130,12 @@ func (s *Store) QueueProblemClose(ctx context.Context, host string, close Proble
 	if queued := s.data.State[marker]; queued != "" {
 		return strconv.ParseInt(queued, 10, 64)
 	}
-	faults, err := problemFaults(s.data.State["trigger:"+identity+":"+close.TriggerID])
+	state, err := decodeProblems(s.data.State["trigger:"+identity+":"+close.TriggerID])
 	if err != nil {
 		return 0, err
 	}
 	found := false
-	for _, fault := range faults {
+	for _, fault := range state.Faults {
 		found = found || fault == close.Fault
 	}
 	if !found {

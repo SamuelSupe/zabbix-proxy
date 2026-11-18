@@ -25,7 +25,9 @@ func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clo
 		return err
 	}
 	t := transaction{State: map[string]*string{}}
-	for _, h := range snap.Hosts {
+	for step := range snap.Hosts {
+		i := (s.hostObjectCursor + step) % len(snap.Hosts)
+		h := snap.Hosts[i]
 		if !config.Active(h.Enabled) || len(h.SNMPInterfaces) > 0 && !config.HasAgentItems(h) {
 			continue
 		}
@@ -44,7 +46,11 @@ func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clo
 			continue
 		}
 		if len(s.data.Inbox)+len(s.data.Outbox)+len(t.Inputs) >= s.MaxPending {
-			return ErrFull
+			s.hostObjectCursor = i
+			if len(t.Inputs) == 0 {
+				return ErrFull
+			}
+			break
 		}
 		id := s.data.NextInput + int64(len(t.Inputs)) + 1
 		marker := strconv.FormatInt(id, 10)

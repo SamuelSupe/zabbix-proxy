@@ -306,10 +306,7 @@ func (g *Gateway) poll(ctx context.Context) {
 				for _, key := range order {
 					group := groups[key]
 					for len(group) > 0 {
-						n := len(group)
-						if n > 128 {
-							n = 128
-						}
+						n := min(len(group), 128, g.Config.MaxPending)
 						batch := group[:n]
 						group = group[n:]
 						when := next[batch[0].ID]

@@ -28,24 +28,26 @@ type triggerPlan struct {
 	dependencies         []string
 }
 type executionPlan struct {
-	targets      map[int64]itemSelection
-	dependents   map[int64][]config.Item
-	foreach      map[string][]itemSelection
-	noHistory    map[int64]bool
-	formulas     map[int64]*expr
-	triggers     []*triggerPlan
-	calculated   []store.CalculatedCheck
-	singleCommit map[int64]bool
+	targets       map[int64]itemSelection
+	dependents    map[int64][]config.Item
+	foreach       map[string][]itemSelection
+	noHistory     map[int64]bool
+	formulas      map[int64]*expr
+	triggers      []*triggerPlan
+	byItem        map[int64][]int
+	always, timed []int
+	calculated    []store.CalculatedCheck
+	singleCommit  map[int64]bool
 }
 
 func triggerKey(host, id string) string { return host + "\x00" + id }
 func expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, allowMissing ...bool) (map[int64]bool, bool, error) {
 	refs := map[int64]bool{}
 	timer := false
-	profile := ""
+	profile, zone := "", ""
 	for _, owner := range s.Hosts {
 		if owner.Name == host {
-			profile = owner.SemanticsVersion
+			profile, zone = owner.SemanticsVersion, owner.Timezone
 		}
 	}
 	var walk func(*expr) error
@@ -154,7 +156,7 @@ func expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, a
 				if len(x.args) != 2 {
 					return fmt.Errorf("trend function requires period and shift")
 				}
-				if _, _, err := trendWindow(x.args[1], 1700000000, ""); err != nil {
+				if _, _, err := trendWindow(x.args[1], 1700000000, zone); err != nil {
 					return err
 				}
 				timer = true
@@ -475,6 +477,21 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 		}
 	}
 
+	p.byItem = map[int64][]int{}
+	for index, tp := range p.triggers {
+		if !config.Active(tp.trigger.Enabled) {
+			continue
+		}
+		if len(tp.refs) == 0 {
+			p.always = append(p.always, index)
+		}
+		if tp.timer {
+			p.timed = append(p.timed, index)
+		}
+		for id := range tp.refs {
+			p.byItem[id] = append(p.byItem[id], index)
+		}
+	}
 	var compileFilters func(*expr, string) error
 	compileFilters = func(x *expr, host string) error {
 		if x == nil {

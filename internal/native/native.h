@@ -1,8 +1,9 @@
 #include <stddef.h>
+#include <stdint.h>
 typedef unsigned char uchar;
 typedef struct zconfig zconfig;
 typedef struct zconn zconn;
-zconfig *zconfig_new(void);
+zconfig *zconfig_new(uintptr_t);
 void zconfig_free(zconfig*);
 void zconfig_key(zconfig*, const char*,const uchar*,int);
 zconn *zconnect(int,int,const char*,const char*,const char*,const char*,const char*,zconfig*,char**);

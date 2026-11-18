@@ -78,6 +78,35 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	if err != nil {
 		return val{}
 	}
+	if fn == "nodata" {
+		for _, sample := range r.History {
+			if sample.ItemID == item.ID && sample.InPeriod(w.Since, w.End, w.NS) {
+				return num(0)
+			}
+		}
+		var found bool
+		if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
+			found, err = batch.HasHistoryInPeriod(ctx, item.ID, w.Since, w.End, w.NS)
+		} else {
+			found, err = e.Store.HasHistoryInPeriod(ctx, item.ID, w.Since, w.End, w.NS)
+		}
+		if err != nil {
+			return val{}
+		}
+		if !found {
+			raw, err := e.readState(ctx, "runtime:started")
+			if err != nil {
+				return val{}
+			}
+			if raw != "" {
+				started, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil || started > w.Since {
+					return val{}
+				}
+			}
+		}
+		return boolean(!found)
+	}
 	hs, err := e.readHistory(ctx, item.ID, w.Since, w.End, w.NS, w.Limit)
 	if err != nil {
 		slog.Error("history lookup", "error", err)
@@ -120,25 +149,10 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	if fn == "forecast" || fn == "timeleft" {
 		return predictiveValue(fn, args, hs, in.Value.Clock, h.SemanticsVersion)
 	}
-	if fn == "nodata" {
-		if len(hs) == 0 {
-			raw, err := e.readState(ctx, "runtime:started")
-			if err != nil {
-				return val{}
-			}
-			if raw != "" {
-				started, err := strconv.ParseInt(raw, 10, 64)
-				if err != nil || started > w.Since {
-					return val{}
-				}
-			}
-		}
-		return boolean(len(hs) == 0)
-	}
 	if len(hs) == 0 && (fn == "count" || fn == "find" || fn == "countunique") {
 		return num(0)
 	}
-	if len(hs) == 0 || ((singleHistoryValue(fn) || fn == "change" || fn == "diff") && count > 0 && len(hs) < count) {
+	if len(hs) == 0 || (fn == "change" || fn == "diff") && len(hs) < 2 || (singleHistoryValue(fn) || fn == "change" || fn == "diff") && len(hs) < count {
 		return val{}
 	}
 	if value, handled := extendedHistory(fn, args, hs, w, in.Value.Clock); handled {

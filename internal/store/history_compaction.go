@@ -115,6 +115,7 @@ func (s *Store) copyHistorySegment(segment uint64, path string) error {
 		}
 		s.data.Sequence = ref.Sequence
 		for i, pos := range moved[start:end] {
+			s.detachHistory(pos.item)
 			row := &s.data.History[pos.item][pos.index]
 			row.OrderSeq, row.OrderIdx = row.order()
 			row.Ref = valueRef{ref, i}

@@ -137,18 +137,21 @@ def capture_predictions(host):
   'empty-timeleft':'timeleft(//prediction.empty,#1,10)',
   'negative-threshold':'timeleft(//prediction.negative,#8,-8)'
  }.items():prediction_formulas[key]=formula
- prediction_calcs={key:api('item.create',{'hostid':host,'name':key,'key_':'prediction.result['+str(i)+']','type':15,'value_type':0,'delay':'1s','params':formula})['itemids'][0] for i,(key,formula) in enumerate(prediction_formulas.items())}
+ prediction_calcs={key:api('item.create',{'hostid':host,'name':key,'key_':'prediction.result['+str(i)+']','type':15,'status':1,'value_type':0,'delay':'1s','params':formula})['itemids'][0] for i,(key,formula) in enumerate(prediction_formulas.items())}
  api('history.push',[dict({'itemid':prediction_ids[row['key']]},**{k:v for k,v in row.items() if k not in ['key','type']}) for row in prediction_samples])
  def prediction_results():
   rows=api('item.get',{'itemids':list(prediction_calcs.values()),'output':['itemid','lastvalue','lastclock','state','error']});indexed={row['itemid']:row for row in rows}
   (run/'prediction-runtime.json').write_text(json.dumps(indexed,indent=2))
   return indexed if all(id in indexed and int(indexed[id].get('lastclock',0))>=prediction_clock and indexed[id]['state']=='0' for id in prediction_calcs.values()) else None
- prediction_results=wait(prediction_results)
  def stored_prediction_samples():
   rows=api('history.get',{'history':0,'itemids':list(prediction_ids.values()),'output':['itemid','clock','ns','value']})
   indexed={(row['itemid'],int(row['clock'])):int(row['ns']) for row in rows}
   return indexed if all((prediction_ids[row['key']],row['clock']) in indexed for row in prediction_samples) else None
  prediction_ns=wait(stored_prediction_samples)
+ # A valid forecast on empty history is -1. Enable the calculated items only
+ # after all source rows are visible, so their first evaluation uses the seed.
+ api('item.update',[{'itemid':id,'status':0} for id in prediction_calcs.values()])
+ prediction_results=wait(prediction_results)
  (run/'prediction-history.json').write_text(json.dumps(api('history.get',{'history':0,'itemids':list(prediction_ids.values()),'output':'extend'}),indent=2))
  for row in prediction_samples:row['ns']=prediction_ns[(prediction_ids[row['key']],row['clock'])]
  (run/'prediction.json').write_text(json.dumps({'version':args.version,'keys':list(prediction_ids),'samples':prediction_samples,'vectors':[{'name':key,'formula':formula,'clock':int(prediction_results[prediction_calcs[key]]['lastclock']),'value':prediction_results[prediction_calcs[key]]['lastvalue']} for key,formula in prediction_formulas.items()]},indent=2))
@@ -163,11 +166,14 @@ def capture_event_macros(group):
  ]
  macro_host=api('host.create',{'host':'macro.events','groups':[{'groupid':group}],'macros':[{'macro':'{$LIMIT}','value':'17'}]})['hostids'][0]
  for index,case in enumerate(macro_definitions):
+  if args.version=='7.4' and case['key']=='macro.fallback':
+   case['name']+=';ts={TIMESTAMP}'
   item=api('item.create',{'hostid':macro_host,'name':case['key'],'key_':case['key'],'type':7 if case['type']=='log' else 2,'value_type':2 if case['type']=='log' else 3,'delay':'60s' if case['type']=='log' else '0'})['itemids'][0]
   trigger=api('trigger.create',{'description':case.get('name',case['key']),'event_name':case['title'],'expression':case['expression']})['triggerids'][0]
   time.sleep(3);steps=[]
   for sequence,value in enumerate(case['values']):
-   clock=int(time.time());sample={'value':value,'clock':clock,'ns':sequence+1}
+   # Keep the sample timestamp distinct from the server's macro expansion time.
+   clock=int(time.time())-30;sample={'value':value,'clock':clock,'ns':sequence+1}
    if case['type']=='log':
     sample.update(source='Provider',severity=4,eventid=4625,timestamp=1700000000)
     wait(lambda:'failed: 0;' in trapper({'request':'agent data','host':'macro.events','session':'abcdef0123456789abcdef0123456789','version':version,'variant':1,'data':[dict({'host':'macro.events','itemid':item,'id':sequence+1,'key':case['key']},**sample)]}).get('info',''))
@@ -301,15 +307,32 @@ def capture_stateful_preprocessing(group):
  host_name='stateful.preproc'
  host=api('host.create',{'host':host_name,'groups':[{'groupid':group}]})['hostids'][0]
  marker=api('item.create',{'hostid':host,'name':'cache marker','key_':'cache.marker','type':7,'value_type':3,'delay':'1s'})['itemids'][0]
+ probe=api('item.create',{'hostid':host,'name':'preprocessing marker','key_':'preproc.marker','type':2,'value_type':3})['itemids'][0]
  generation=1
+ last_sync=0
  def cache_ready():
   result=trapper({'request':'active checks','host':host_name},check=False)
   return any(row.get('key')=='cache.marker' and str(row['delay']).removesuffix('s')==str(generation) for row in (result if isinstance(result,list) else result.get('data',[])))
- def sync_config():
-  nonlocal generation
-  generation+=1;api('item.update',{'itemid':marker,'delay':str(generation)+'s'})
+ def sync_config(change=None):
+  nonlocal generation,last_sync
+  # 6.0 identifies preprocessing cache revisions with second-resolution timestamps.
+  if args.version=='6.0':wait(lambda:int(time.time())>last_sync)
+  generation+=1
+  changes=[{'itemid':marker,'delay':str(generation)+'s'},
+           {'itemid':probe,'preprocessing':[{'type':1,'params':str(generation),'error_handler':0,'error_handler_params':''}]}]
+  if change:changes.append(change)
+  api('item.update',changes)
   docker('exec',server,'zabbix_server','-R','config_cache_reload')
   wait(cache_ready)
+  # An active-check response only observes the configuration cache. Exercise a
+  # separate item so the preprocessing manager observes this same revision
+  # without changing the history of the item under comparison.
+  def preprocessing_ready():
+   trapper({'request':'sender data','data':[{'host':host_name,'key':'preproc.marker','value':'1'}]})
+   rows=api('item.get',{'itemids':[probe],'output':['lastvalue']})
+   return rows and rows[0]['lastvalue']==str(generation)
+  wait(preprocessing_ready)
+  last_sync=int(time.time())
  def step(kind,params=None,on_fail=None):
   row={'type':kind,'parameters':params or []}
   if on_fail:row.update(on_fail=on_fail,error_value='7' if on_fail!='discard' else '')
@@ -349,9 +372,9 @@ def capture_stateful_preprocessing(group):
     previous=case['samples'][index-1]
     wait(lambda:api('history.get',{'itemids':[item],'history':native_type,'output':['clock'],'time_from':previous['clock'] if not case['name'].startswith('throttle') else base}))
    for steps in sample.get('changes',[]):
-    api('item.update',{'itemid':item,'preprocessing':native_steps(steps)});sync_config()
+    sync_config({'itemid':item,'preprocessing':native_steps(steps)})
    if 'steps' in sample:
-    api('item.update',{'itemid':item,'preprocessing':native_steps(sample['steps'])});sync_config()
+    sync_config({'itemid':item,'preprocessing':native_steps(sample['steps'])})
    if sample.get('restart'):
     docker('restart',server);server_port=int(wait(lambda:docker('port',server,'10051/tcp')).split(':')[-1]);wait(cache_ready)
    if sample.get('state'):
@@ -507,7 +530,7 @@ try:
  if args.expansion_only:
   from zabbix_expansion import capture
   group=api('hostgroup.create',{'name':name})['groupids'][0]
-  capture(api,wait,docker,trapper,launch_snmp,run,group,version,name,containers)
+  capture(api,wait,docker,trapper,launch_snmp,run,group,version,name,containers,token)
   result={'version':version,'expansion_only':True,'server_image':server_image,'web_image':web_image,'gateway_comparison':'not_run'}
   (run/'result.json').write_text(json.dumps(result,indent=2))
   if not args.capture_only:

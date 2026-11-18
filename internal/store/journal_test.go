@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -786,5 +787,53 @@ func TestSparseHistoryCompactionSurvivesUnpublishedCopyAndPreservesTieOrder(t *t
 	batch, err := s.Batch(ctx, "metric", 1)
 	if err != nil || string(batch.Payload) != "queued before compaction" {
 		t.Fatal("pending outbox payload changed during compaction", batch, err)
+	}
+}
+
+func TestCheckpointReplaysConcurrentLateSamplesAndPrune(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, snap := seedQueue(t, dir)
+	defer s.Close()
+	id := snap.Hosts[0].Items[0].ID
+	add := func(clock int64) transaction {
+		return transaction{History: []Sample{{ItemID: id, Clock: clock, Value: strconv.FormatInt(clock, 10)}}}
+	}
+	for _, clock := range []int64{10, 20, 30} {
+		if err := s.append(ctx, add(clock)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	// Keep the boundary deterministic: the tail is durable before the captured
+	// checkpoint finishes, regardless of how quickly the filesystem responds.
+	err := s.startCheckpoint()
+	if err == nil {
+		err = s.append(ctx, add(15))
+	}
+	if err == nil {
+		err = s.append(ctx, transaction{Prune: map[int64]int64{id: 15}})
+	}
+	if err == nil {
+		err = s.append(ctx, add(40))
+	}
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	restored, err := Open(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	rows, err := restored.History(ctx, id, 0, -1)
+	if err != nil || len(rows) != 4 {
+		t.Fatal(rows, err)
+	}
+	for i, want := range []int64{40, 30, 20, 15} {
+		if rows[i].Clock != want || rows[i].Value != strconv.FormatInt(want, 10) {
+			t.Fatal(rows)
+		}
 	}
 }

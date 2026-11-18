@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime/cgo"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +29,7 @@ type PSK struct{ Identity, Hex string }
 type TLSConfig struct {
 	CA, CRL, Cert, Key string
 	Keys               []PSK
+	ServerKeys         map[string]string
 	ClientIdentity     string
 	Deadline           time.Time
 	Context            context.Context
@@ -41,6 +43,19 @@ type Conn struct {
 	deadline                  *time.Timer
 	closed                    bool
 	stopContext               func() bool
+}
+
+//export zlookup_psk
+func zlookup_psk(handle C.uintptr_t, identity *C.char, out *C.uchar, capacity C.uint) C.uint {
+	key := cgo.Handle(handle).Value().(map[string]string)[C.GoString(identity)]
+	n := hex.DecodedLen(len(key))
+	if n < 16 || n > 256 || n > int(capacity) {
+		return 0
+	}
+	if _, err := hex.Decode(unsafe.Slice((*byte)(unsafe.Pointer(out)), n), []byte(key)); err != nil {
+		return 0
+	}
+	return C.uint(n)
 }
 
 func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
@@ -70,7 +85,15 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 	tv := syscall.NsecToTimeval(int64(time.Until(deadline)))
 	syscall.SetsockoptTimeval(int(f.Fd()), syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
 	syscall.SetsockoptTimeval(int(f.Fd()), syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv)
-	cfg := C.zconfig_new()
+	var keys cgo.Handle
+	if server && len(c.ServerKeys) > 0 {
+		keys = cgo.NewHandle(c.ServerKeys)
+		defer keys.Delete()
+	}
+	cfg := C.zconfig_new(C.uintptr_t(keys))
+	if cfg == nil {
+		return nil, fmt.Errorf("allocate TLS configuration")
+	}
 	defer C.zconfig_free(cfg)
 	for _, k := range c.Keys {
 		b, e := hex.DecodeString(strings.TrimSpace(k.Hex))

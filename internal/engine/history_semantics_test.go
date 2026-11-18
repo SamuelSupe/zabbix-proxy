@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -227,5 +228,49 @@ func TestEventLogMetadataSurvivesWALReopenAndDrivesTriggers(t *testing.T) {
 		if !got.known || got.n != tc.want {
 			t.Fatal(tc.fn, got, tc.want)
 		}
+	}
+}
+
+func TestNodataWithDenseHistory(t *testing.T) {
+	e, s, _ := semanticEngine(t, config.Host{Items: []config.Item{{Key: "k", ValueType: "uint"}}})
+	ctx := t.Context()
+	value := "1"
+	const n = 100001
+	clock := time.Now().Unix()
+	if _, _, err := e.Store.Accept(ctx, s, "h", "", []wire.Value{{Key: "k", Value: &value, Clock: clock}}); err != nil {
+		t.Fatal(err)
+	}
+	in, err := e.Store.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := make([]store.Sample, n)
+	for i := range n {
+		samples[i] = store.Sample{ItemID: in.ItemID, Type: "uint", Value: "1", Clock: clock - int64(n-1-i)}
+	}
+	if err = e.Store.Commit(ctx, in, store.Result{History: samples}); err != nil {
+		t.Fatal(err)
+	}
+	r := store.Result{}
+	v := e.function(ctx, s, &s.Hosts[0], in, &r, "nodata", []string{"//k", "2d"})
+	if !v.known || v.n != 0 {
+		t.Fail()
+	}
+}
+
+func TestNegationOfNumericText(t *testing.T) {
+	e, s, _ := semanticEngine(t, config.Host{Items: []config.Item{{Key: "running", ValueType: "text"}}, Triggers: []config.Trigger{{ID: "t", Name: "stopped", Expression: "not last(//running)"}}})
+	r := feedSemantic(t, e, s, "running", "1", 1700000000, 0)
+	kinds := eventKinds(t, r)
+	if slices.Contains(kinds, "trigger_problem") {
+		t.Fatal("numeric text 1 raised a stopped alarm")
+	}
+	r = feedSemantic(t, e, s, "running", "0", 1700000001, 0)
+	if !slices.Contains(eventKinds(t, r), "trigger_problem") {
+		t.Fatal("numeric text 0 did not raise a stopped alarm")
+	}
+	r = feedSemantic(t, e, s, "running", "unknown", 1700000002, 0)
+	if slices.Contains(eventKinds(t, r), "trigger_recovery") {
+		t.Fatal("nonnumeric input closed the alarm")
 	}
 }

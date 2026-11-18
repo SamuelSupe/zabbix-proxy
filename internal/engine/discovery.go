@@ -458,11 +458,11 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 	return d, nil
 }
 
-func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) error {
+func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) (*config.Snapshot, error) {
 	b, _ := json.Marshal(snap)
 	var candidate config.Snapshot
 	if err := json.Unmarshal(b, &candidate); err != nil {
-		return err
+		return nil, err
 	}
 	for hi := range candidate.Hosts {
 		h := &candidate.Hosts[hi]
@@ -472,11 +472,11 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) error {
 		for _, it := range d.Items {
 			index, err := config.DiscoveredItemIndex(h.Items, it)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			for i, old := range h.Items {
 				if old.Key == it.Key && i != index {
-					return fmt.Errorf("discovered item collides with key %s", it.Key)
+					return nil, fmt.Errorf("discovered item collides with key %s", it.Key)
 				}
 			}
 			if index < 0 {
@@ -491,7 +491,7 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) error {
 			for i, old := range h.Triggers {
 				if old.ID == tr.ID {
 					if old.DiscoveryParent != d.Rule.ID {
-						return fmt.Errorf("discovered trigger identity collision")
+						return nil, fmt.Errorf("discovered trigger identity collision")
 					}
 					h.Triggers[i] = tr
 					found = true
@@ -527,9 +527,9 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) error {
 	}
 
 	if _, err := buildPlan(&candidate); err != nil {
-		return fmt.Errorf("invalid discovered graph: %w", err)
+		return nil, fmt.Errorf("invalid discovered graph: %w", err)
 	}
-	return nil
+	return &candidate, nil
 }
 
 func discoveryTriggerRefs(expression string) ([]string, error) {

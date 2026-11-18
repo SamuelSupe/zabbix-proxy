@@ -137,6 +137,8 @@ func (s *Store) addHistory(item int64, ref historyRef) {
 	}
 	// Most samples append in time order. Late samples pay an O(N) insertion,
 	// keeping every subsequent shifted/count lookup bounded by its result size.
+	s.detachHistory(item)
+	rows = s.data.History[item]
 	pos := sort.Search(len(rows), func(i int) bool { return historyNewer(rows[i], ref) })
 	rows = append(rows, historyRef{})
 	copy(rows[pos+1:], rows[pos:])

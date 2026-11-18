@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,7 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
+
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +46,9 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			return err
 		}
 	}
+	resume := cursor.Inode != 0
+	openPath := path
+	var droppingLine bool
 	var file *os.File
 	var buffer []byte
 	var offset int64
@@ -65,20 +71,24 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 		if statErr != nil && !os.IsNotExist(statErr) {
 			return statErr
 		}
-		if file == nil && info == nil {
+		if file == nil && info == nil && !resume && openPath == path {
 			continue
 		}
 		var current *syscall.Stat_t
 		if file == nil {
-			file, err = config.OpenRegularFile(path)
+			if resume {
+				file, openPath, err = openTrapAtCursor(path, cursor)
+			} else {
+				file, err = config.OpenRegularFile(openPath)
+			}
 			if os.IsNotExist(err) {
+				openPath = path
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			// Rotation can occur between Stat(path) and Open(path). A cursor
-			// must only be applied to the actual descriptor's identity.
+			resume = false
 			info, err = file.Stat()
 			if err != nil {
 				return err
@@ -98,6 +108,17 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			}
 			cursor.Device = uint64(current.Dev)
 			cursor.Inode = current.Ino
+			// Publish the file identity before its first routed receipt. A crash
+			// between that receipt and the offset commit must still find this inode.
+			cursor.Offset = offset
+			snap, err := g.Store.ActiveSnapshotView(ctx)
+			if err != nil {
+				return err
+			}
+			data, _ := json.Marshal(cursor)
+			if _, _, err = g.Store.AcceptCollected(ctx, snap, "", nil, map[string]string{key: string(data)}, ""); err != nil {
+				return err
+			}
 			eof, truncated = false, false
 		} else if info != nil {
 			current, _ = info.Sys().(*syscall.Stat_t)
@@ -123,12 +144,28 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 		}
 		blocked = false
 		for len(buffer) > 0 {
+			if droppingLine {
+				n := bytes.IndexByte(buffer, '\n')
+				if n < 0 {
+					offset += int64(len(buffer))
+					buffer = nil
+					break
+				}
+				offset += int64(n + 1)
+				buffer = buffer[n+1:]
+				droppingLine = false
+				continue
+			}
 			headers := trapHeader.FindAllSubmatchIndex(buffer, 2)
 			if len(headers) == 0 {
 				break
 			}
 			if headers[0][0] != 0 {
-				return fmt.Errorf("invalid SNMP trap file header at offset %d", offset)
+				n := headers[0][0]
+				slog.Warn("skipping invalid SNMP trap file prefix", "path", path, "offset", offset, "bytes", n)
+				offset += int64(n)
+				buffer = buffer[n:]
+				continue
 			}
 			end := 0
 			if len(headers) > 1 {
@@ -140,7 +177,10 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				break
 			}
 			if end > g.Config.MaxFrame {
-				return fmt.Errorf("SNMP trap file record exceeds configured frame limit")
+				slog.Warn("skipping oversized SNMP trap file record", "path", path, "offset", offset, "bytes", end)
+				offset += int64(end)
+				buffer = buffer[end:]
+				continue
 			}
 			source := string(buffer[headers[0][2]:headers[0][3]])
 			marker := strings.LastIndex(string(buffer[:headers[0][2]]), "ZBXTRAP")
@@ -200,7 +240,15 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			buffer = buffer[end:]
 		}
 		if !blocked && len(buffer) > g.Config.MaxFrame {
-			return fmt.Errorf("SNMP trap file record exceeds configured frame limit")
+			slog.Warn("skipping oversized SNMP trap file record", "path", path, "offset", offset)
+			// Keep the last partial line: it may be the beginning of the next header.
+			n := bytes.LastIndexByte(buffer, '\n') + 1
+			if n == 0 {
+				n = len(buffer)
+				droppingLine = true
+			}
+			offset += int64(n)
+			buffer = buffer[n:]
 		}
 		if !blocked && (eof || truncated) && (rotated || truncated) {
 			if len(buffer) > 0 && time.Since(changed) >= time.Second {
@@ -209,6 +257,20 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				buffer = nil
 			}
 			if len(buffer) == 0 {
+				// Numbered archives are drained from older to newer before the active file.
+				if rotated {
+					archive, name, _ := trapArchive(path, cursor)
+					if archive != nil {
+						archive.Close()
+						openPath = name
+					}
+				}
+				n, _ := strconv.Atoi(strings.TrimPrefix(openPath, path+"."))
+				openPath = path
+				if n > 1 {
+					openPath = path + "." + strconv.Itoa(n-1)
+				}
+				droppingLine = false
 				file.Close()
 				file = nil
 				cursor = trapCursor{Generation: cursor.Generation}

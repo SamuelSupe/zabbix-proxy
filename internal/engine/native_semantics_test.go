@@ -843,16 +843,18 @@ func TestNativeEventMacrosComparison(t *testing.T) {
 			for i, sample := range tc.Steps {
 				expected := tc.Events[i]
 				generated, _ := strconv.ParseInt(expected.Clock, 10, 64)
+				hasWallTimestamp := false
 				if marker := strings.Index(expected.Name, ";ts="); marker >= 0 {
 					raw := strings.SplitN(expected.Name[marker+4:], ";", 2)[0]
 					if stamp, err := strconv.ParseInt(raw, 10, 64); err == nil {
 						generated = stamp
+						hasWallTimestamp = true
 					}
 				}
 				// TIME is wall-clock generation time, not the event's sample clock.
-				// Older profiles expose no TIMESTAMP macro; seed the replay from the
-				// observed native clock while timezone/date behavior has its own regression.
-				if fixture.Version != "7.4" && tc.Type != "log" {
+				// Some native titles expose TIME alone, including older 7.4
+				// captures. Recover the wall clock from that observation.
+				if !hasWallTimestamp && tc.Type != "log" {
 					wall := ""
 					if _, rest, ok := strings.Cut(expected.Name, ";time="); ok {
 						wall = strings.SplitN(rest, ";", 2)[0]

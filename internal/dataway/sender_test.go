@@ -26,7 +26,7 @@ func TestDatawayContractAndAcknowledgements(t *testing.T) {
 		body   string
 		status int
 		ok     bool
-	}{{"", 200, true}, {`{"error_code":"dataway.cached"}`, 200, true}, {"{}", 200, true}, {"<html>login</html>", 200, false}, {`{"error_code":"rejected"}`, 200, false}, {"", 302, false}, {"", 401, false}, {"", 429, false}, {"", 503, false}} {
+	}{{"", 200, true}, {`{"error_code":"dataway.cached"}`, 200, true}, {"{}", 200, true}, {"{\n  }", 200, true}, {"null", 200, false}, {`{"other":""}`, 200, false}, {"<html>login</html>", 200, false}, {`{"error_code":"rejected"}`, 200, false}, {"", 302, false}, {"", 401, false}, {"", 429, false}, {"", 503, false}} {
 		t.Run(tc.body+http.StatusText(tc.status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/v1/write/metric" || r.URL.Query().Get("token") != "test-token" {

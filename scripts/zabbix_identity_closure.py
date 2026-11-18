@@ -25,13 +25,14 @@ def capture(api,wait,docker,trapper,run,group,version,name,token):
         baseline=file
         return file
     def view(ids):
-        result={};problems={}
+        result={};problems={};observed_items=[]
         for h in api('host.get',{'hostids':ids,'output':['hostid','host','name','status'],'selectMacros':'extend'}):
-            items=api('item.get',{'hostids':[h['hostid']],'output':['itemid','key_','name','status','lastvalue','lastclock','type','delay','state'],'selectPreprocessing':'extend'})
+            items=api('item.get',{'hostids':[h['hostid']],'output':['hostid','itemid','key_','name','status','lastvalue','lastclock','type','delay','state'],'selectPreprocessing':'extend'})
+            observed_items.extend(items)
             active=api('trigger.get',{'hostids':[h['hostid']],'output':['triggerid','description','status']});descriptions={t['triggerid']:t['description'] for t in active}
             result[h['hostid']]={'host':h['host'],'name':h['name'],'enabled':h['status']=='0','macros':{m['macro']:m['value'] for m in h['macros']},'items':{i['key_']:{'id':i['itemid'],'name':i['name'],'enabled':i['status']=='0','delay':i['delay'],'value':i['lastvalue'],'state':i['state']} for i in items},'triggers':{t['description']:t['status']=='0' for t in active}}
             problems[h['hostid']]={descriptions[p['objectid']]:{'id':p['eventid'],'name':p['name']} for p in api('problem.get',{'hostids':[h['hostid']],'output':['eventid','objectid','name']}) if p['objectid'] in descriptions}
-        return result,problems
+        return result,problems,observed_items
     root_name='identity.items';root=host(root_name)
     api('usermacro.create',{'hostid':root,'macro':'{$THRESHOLD}','value':'1'})
     rule=api('discoveryrule.create',{'hostid':root,'name':'Direct items','key_':'discover','type':7,'delay':'60s','lifetime':'1h'})['itemids'][0]
@@ -52,10 +53,11 @@ def capture(api,wait,docker,trapper,run,group,version,name,token):
                 if h['status']=='1':continue
                 items=api('item.get',{'hostids':[h['hostid']],'output':['itemid','key_','type','status','lastclock','lastvalue'],'selectPreprocessing':'extend'})
                 packet(h['host'],[{'itemid':i['itemid'],'key':i['key_'],'value':'2'} for i in items if i['type']=='7' and i['status']=='0'])
-            v,p=view(ids);(run/'identity-current.json').write_text(json.dumps([v,p],indent=2))
+            v,p,items=view(ids);(run/'identity-current.json').write_text(json.dumps([v,p],indent=2))
             if not all(h['items'] for h in v.values()):return None
             if label=='trigger-name' and not all(n.startswith('Renamed ') for ps in p.values() for n in ps):return None
-            items=api('item.get',{'hostids':ids,'output':['hostid','lastclock','lastvalue','status','type','state'],'selectPreprocessing':'extend'})
+            # Check exactly the rows recorded in this stage. A later query can
+            # already see a completed sample while the captured value is stale.
             def ready(i):
                 if not v[i['hostid']]['enabled'] or i['status']=='1':return True
                 if i['type']=='15' and label in ['static-rename','static-item-disabled','static-host-disabled']:return i['state']=='1'

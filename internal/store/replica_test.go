@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/wire"
@@ -329,5 +331,80 @@ func seedReplica(t *testing.T, source, dest string) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStandbyCompactsSparseWAL(t *testing.T) {
+	ctx := t.Context()
+	r := ReplicaAssignment{Domain: "d", Epoch: 1, Primary: "a", Standby: "b"}
+	standbyDir := t.TempDir()
+	b, err := OpenReplicated(standbyDir, 100, ReplicaOptions{ReplicaAssignment: r, Node: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	a, err := OpenReplicated(t.TempDir(), 100, ReplicaOptions{ReplicaAssignment: r, Node: "a", Send: func(ctx context.Context, p []byte) error { return b.ApplyReplica(ctx, "a", p) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	snap := &config.Snapshot{Hash: "v1", Hosts: []config.Host{{Name: "h", Items: []config.Item{{Key: "k", Mode: "active", History: "7d"}}}}}
+	if err = a.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	id := snap.Hosts[0].Items[0].ID
+	clock := time.Now().Unix()
+	v := strings.Repeat("x", 2<<20)
+	if n, _, e := a.AcceptAgent(ctx, snap, "h", "s", []wire.Value{{ItemID: id, ID: 1, Clock: clock, Value: &v}}); e != nil || n != 1 {
+		t.Fatal(n, e)
+	}
+	in, err := a.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Commit(ctx, in, Result{History: []Sample{{ItemID: id, Type: "text", Value: "small", Clock: clock}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Store{a, b} {
+		if err = s.Checkpoint(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		if err = a.Prune(ctx, snap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bytes := func(s *Store) int64 {
+		segs, e := s.segments()
+		if e != nil {
+			t.Fatal(e)
+		}
+		var total int64
+		for _, seg := range segs {
+			fi, e := os.Stat(filepath.Join(s.dir, segmentName(seg)))
+			if e != nil {
+				t.Fatal(e)
+			}
+			total += fi.Size()
+		}
+		rows, e := s.History(ctx, id, 0, 1)
+		if e != nil || len(rows) != 1 || rows[0].Value != "small" {
+			t.Fatal(rows, e)
+		}
+		return total
+	}
+	// Closing waits for the last replicated maintenance checkpoint. The
+	// restarted standby must recover using only its own compacted segments.
+	b.Close()
+	recovered, err := OpenReplicated(standbyDir, 100, ReplicaOptions{ReplicaAssignment: r, Node: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	x, y := bytes(a), bytes(recovered)
+	t.Logf("same single live history sample after 3 maintenance passes: primary WAL %d bytes; standby WAL %d bytes", x, y)
+	if x >= 1<<20 || y >= 1<<20 {
+		t.Fatalf("sparse segment retained on primary or standby: %d, %d", x, y)
 	}
 }

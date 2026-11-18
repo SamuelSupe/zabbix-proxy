@@ -157,6 +157,8 @@ hosts explicitly; plaintext has no cryptographic identity and requires `allowed_
 PSK supports TLS 1.2 and TLS 1.3 with SHA256 suites (AES-128-GCM and
 ChaCha20-Poly1305). The listener can accept certificates and PSK together without
 losing the authenticated PSK identity. PSK paths must resolve to regular files.
+The standalone listener shares a PSK directory across handshakes for up to one
+second per configuration snapshot. Agent requests recheck the current host key.
 An unreadable or invalid key affects only the hosts using it. After the TLS handshake,
 the gateway verifies the authenticated key against the host named in the request.
 See the [qualification and Windows procedure](docs/compatibility-extension-20261107.md).
@@ -193,7 +195,8 @@ healthy neighbors; 401/403 and transient failures retain their pause/retry behav
 Batches are limited by both item count and 8 MiB of uncompressed Protobuf; an
 oversized single point is sent alone. Independent output WALs under `state_dir/outbox/{metric,logging,keyevent,object}` retain
 payloads and delivery state; a coordinated checkpoint preserves atomic computation.
-See [channel durability and v13 migration](docs/output-channels-20261108.md).
+See [channel durability and v13 migration](docs/output-channels-20261108.md) and
+[the runtime regression and performance results](docs/runtime-regressions.md).
 Per-category ordered indexes avoid scanning
 another category's backlog. Legacy passive check responses preserve JSON text
 as item content.

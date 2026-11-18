@@ -139,8 +139,15 @@ func TestStandaloneBadPSKDoesNotBlockOtherHosts(t *testing.T) {
 		}
 	}()
 	defer func() { ln.Close(); <-done }()
-	for _, test := range []struct{ host, response string }{{"good", "success"}, {"bad", "failed"}} {
-		t.Run(test.host, func(t *testing.T) {
+	for _, test := range []struct {
+		name, host, response string
+		rotateAfterHandshake bool
+	}{
+		{"valid key", "good", "success", false},
+		{"broken key", "bad", "failed", false},
+		{"key rotated after handshake", "good", "failed", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			tcp, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
 			if err != nil {
 				t.Fatal(err)
@@ -150,6 +157,11 @@ func TestStandaloneBadPSKDoesNotBlockOtherHosts(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
+			if test.rotateAfterHandshake {
+				if err := os.WriteFile(goodFile, []byte(strings.Repeat("cd", 32)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := wire.JSON(conn, wire.Request{Request: "active checks", Host: test.host, Version: "7.4.16"}); err != nil {
 				t.Fatal(err)
 			}
@@ -384,5 +396,34 @@ func TestActiveChecksPreserveCursorVersionAndRevisionOnWire(t *testing.T) {
 			reply.Regexps[1].Name != "z" || reply.Regexps[1].Case != 0 {
 			t.Fatal(string(raw))
 		}
+	}
+}
+
+func TestStandaloneTLSDirectoryRefreshesFilesAndSnapshots(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "device.psk")
+	set := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, fresh := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	set(old)
+	snap := &config.Snapshot{Hosts: []config.Host{{Name: "h", Transport: "psk", PSKIdentity: "device", PSKFile: p}}}
+	g := Gateway{Config: &config.Config{}}
+	first, digests := g.tlsConfig(snap)
+	if digests["device"] != pskDigest(old) {
+		t.Fatal("missing initial identity")
+	}
+	set(fresh)
+	// A handshake in progress keeps its immutable directory. New handshakes use the rotated key after refresh.
+	g.tlsRefresh = time.Time{}
+	next, digests := g.tlsConfig(snap)
+	if next.ServerKeys["device"] != fresh || first.ServerKeys["device"] != old || digests["device"] != pskDigest(fresh) {
+		t.Fatal("PSK rotation did not publish a new directory")
+	}
+	_, digests = g.tlsConfig(&config.Snapshot{Revision: 2})
+	if len(digests) != 0 {
+		t.Fatal("removed identity retained after configuration publication")
 	}
 }

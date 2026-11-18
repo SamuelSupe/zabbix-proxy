@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -365,5 +366,141 @@ func TestNativeSNMPTrapComparison(t *testing.T) {
 	}
 	if in.Value.Value == nil || *in.Value.Value != fixture.Native.Value || strconv.FormatInt(in.Value.Timestamp, 10) != fixture.Native.Timestamp || in.Value.Source != fixture.Native.Source {
 		t.Fatalf("native %+v gateway %+v", fixture.Native, in.Value)
+	}
+}
+
+func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
+	g, stop := snmpReceiver(t, []config.Host{trapHost("file", config.SNMPInterface{Version: "2c", Community: "unused"})}, 100)
+	stop()
+	path := filepath.Join(t.TempDir(), "traps.log")
+	g.Config.SNMPTraps.File = path
+	const header = "2026-11-07 ZBXTRAP 127.0.0.1\nlinkDown "
+	if err := os.WriteFile(path, []byte(header+"first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	read := func(count int64) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- g.readSNMPTrapFile(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		waitConfiguration(t, func() bool { st, _ := g.Store.Status(ctx); return st["inbox"] >= count })
+	}
+	read(1)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fmt.Fprint(f, header+"second\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(header+"third\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".1", path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(header+"fourth\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.Store.Close()
+	reopened, openErr := store.Open(g.Config.StateDir, 100)
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer reopened.Close()
+	g.Store = reopened
+	read(4)
+	var messages []string
+	for {
+		in, err := g.Store.Next(t.Context())
+		if err == store.ErrEmpty {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages = append(messages, *in.Value.Value)
+		if err = g.Store.Commit(t.Context(), in, store.Result{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"first", "second", "third", "fourth"}
+	if len(messages) != len(want) {
+		t.Fatalf("unexpected messages after restart: %v", messages)
+	}
+	for i, suffix := range want {
+		if !strings.HasSuffix(messages[i], suffix) {
+			t.Fatalf("record %d after restart: %q, want suffix %q", i, messages[i], suffix)
+		}
+	}
+}
+
+func TestPollBatchFitsQueue(t *testing.T) {
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := socket.LocalAddr().String()
+	socket.Close()
+	h := config.Host{Name: "device", SNMPInterfaces: []config.SNMPInterface{{ID: "snmp1", Version: "2c", Community: "test", Address: addr}}}
+	for i := range 3 {
+		h.Items = append(h.Items, config.Item{Key: fmt.Sprintf("k%d", i), Mode: "snmp", SNMPOID: fmt.Sprintf("1.3.6.1.2.1.1.%d.0", i+1), Delay: "30s", Timeout: "1s", ValueType: "text"})
+	}
+	g, stop := snmpReceiver(t, []config.Host{h}, 2)
+	stop()
+	g.Config.Workers = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { g.poll(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitConfiguration(t, func() bool { st, _ := g.Store.Status(ctx); return st["inbox"] > 0 })
+	// The SNMP read completes even for an unavailable endpoint. Its
+	// unsupported samples must reach the WAL before the worker takes another job.
+	first, err := g.Store.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Value.State != 1 {
+		t.Fatalf("expected unavailable endpoint sample, got %+v", first.Value)
+	}
+}
+
+func TestTrapReaderResumesAtNextHeader(t *testing.T) {
+	g, stop := snmpReceiver(t, []config.Host{trapHost("file", config.SNMPInterface{Version: "2c", Community: "unused"})}, 100)
+	stop()
+	path := filepath.Join(t.TempDir(), "traps.log")
+	g.Config.SNMPTraps.File = path
+	g.Config.MaxFrame = 1024
+	const header = "2026-11-07 ZBXTRAP 127.0.0.1\nlinkDown "
+	input := "bad prefix\n" + header + strings.Repeat("x", 140000) + "\n" + header + "valid\n"
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	waitConfiguration(t, func() bool { st, _ := g.Store.Status(ctx); return st["inbox"] == 1 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	in, err := g.Store.Next(t.Context())
+	if err != nil || !strings.HasSuffix(*in.Value.Value, "valid") {
+		t.Fatal(in, err)
 	}
 }

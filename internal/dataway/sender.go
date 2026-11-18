@@ -205,11 +205,12 @@ func (s *Sender) send(ctx context.Context, c config.Dataway, token, category str
 	if len(b) == 0 {
 		return resp.StatusCode, 0, nil
 	}
-	var r struct {
-		Error string `json:"error_code"`
-	}
-	if json.Unmarshal(b, &r) == nil && (r.Error == "dataway.cached" || string(b) == "{}") {
-		return resp.StatusCode, 0, nil
+	var object map[string]json.RawMessage
+	if json.Unmarshal(b, &object) == nil && object != nil {
+		var code string
+		if len(object) == 0 || json.Unmarshal(object["error_code"], &code) == nil && code == "dataway.cached" {
+			return resp.StatusCode, 0, nil
+		}
 	}
 	return resp.StatusCode, 0, fmt.Errorf("unexpected DataWay success body")
 }

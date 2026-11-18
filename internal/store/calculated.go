@@ -31,7 +31,9 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 		return ErrEmpty
 	}
 	t := transaction{State: map[string]*string{}}
-	for _, check := range checks {
+	for step := range checks {
+		i := (s.calculatedCursor + step) % len(checks)
+		check := checks[i]
 		it := check.Item
 		queuedKey := fmt.Sprintf("calculated:queued:%d", it.ID)
 		if s.data.State[queuedKey] != "" {
@@ -78,7 +80,11 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 			continue
 		}
 		if len(s.data.Inbox)+len(s.data.Outbox)+len(t.Inputs) >= s.MaxPending {
-			return ErrFull
+			s.calculatedCursor = i
+			if len(t.Inputs) == 0 {
+				return ErrFull
+			}
+			break
 		}
 		next := interval.Next(time.Unix(clock, 0).In(zone), uint64(it.ID))
 		prev.Next = next.Unix()

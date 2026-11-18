@@ -98,7 +98,7 @@ func (b *ComputationBatch) ready(ctx context.Context) error {
 
 func (b *ComputationBatch) Stage(ctx context.Context, in *Input, result Result) (bool, error) {
 	next := len(b.tx.Consume)
-	if result.Discovery != nil || next >= len(b.Inputs) || in.ID != b.Inputs[next].ID {
+	if len(result.Discoveries) != 0 || next >= len(b.Inputs) || in.ID != b.Inputs[next].ID {
 		return false, fmt.Errorf("result does not belong to the computation batch prefix")
 	}
 	bytes := computationBytes(result)
@@ -166,6 +166,14 @@ func (b *ComputationBatch) State(ctx context.Context, key string) (string, error
 	return b.store.State(ctx, key)
 }
 
+func (b *ComputationBatch) HasHistoryInPeriod(ctx context.Context, item, since, end, ns int64) (bool, error) {
+	for _, sample := range b.tx.History {
+		if sample.ItemID == item && sample.InPeriod(since, end, ns) {
+			return true, nil
+		}
+	}
+	return b.store.HasHistoryInPeriod(ctx, item, since, end, ns)
+}
 func (b *ComputationBatch) HistoryAt(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
 	base, err := b.store.HistoryAt(ctx, item, since, until, ns, limit)
 	if err != nil || limit == 0 {

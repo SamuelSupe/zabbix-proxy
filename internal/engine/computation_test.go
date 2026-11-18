@@ -93,3 +93,48 @@ func TestComputationBatchPreservesSequentialHistoryTrendsAndEvents(t *testing.T)
 		t.Fatalf("serial=%+v, batch=%+v", serial, batched)
 	}
 }
+
+func TestPassiveObservationPreservesUnrelatedBatch(t *testing.T) {
+	ctx := t.Context()
+	e, s, _ := semanticEngine(t, config.Host{Address: "127.0.0.1:10050", Items: []config.Item{{Key: "k", ValueType: "uint"}, {Key: "passive", Mode: "passive", ValueType: "text"}}})
+	v := "5"
+	values := make([]wire.Value, 32)
+	for i := range values {
+		values[i] = wire.Value{Key: "k", Value: &v, Clock: 1700000000 + int64(i)}
+	}
+	if count, _, err := e.Store.Accept(ctx, s, "h", "", values); err != nil || count != 32 {
+		t.Fatal(count, err)
+	}
+	batch, err := e.Store.BeginComputation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := context.WithValue(ctx, computationKey{}, batch)
+	for i := range batch.Inputs {
+		in := &batch.Inputs[i]
+		r, err := e.Process(view, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := batch.Stage(ctx, in, r)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	var passiveID int64
+	for _, it := range s.Hosts[0].Items {
+		if it.Mode == "passive" {
+			passiveID = it.ID
+		}
+	}
+	if _, _, err = e.Store.AcceptPassive(ctx, s, "h", passiveID, nil, true, 1700000001); err != nil {
+		t.Fatal(err)
+	}
+	if err = batch.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.Store.Status(ctx)
+	if err != nil || st["inbox"] != 0 || st["history"] != 32 {
+		t.Fatal(st, err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -94,8 +95,10 @@ func drainSemantic(t *testing.T, e *Engine, checkedAt ...int64) []store.Result {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Discovery != nil && len(checkedAt) != 0 && checkedAt[0] != 0 {
-			r.Discovery.CheckedAt = checkedAt[0]
+		if len(checkedAt) != 0 && checkedAt[0] != 0 {
+			for _, d := range r.Discoveries {
+				d.CheckedAt = checkedAt[0]
+			}
 		}
 		if err = e.Store.Commit(ctx, in, r); err != nil {
 			t.Fatal(err)
@@ -285,7 +288,7 @@ func TestLLDMissingMacroNegationKeepsValidRowsAndClearsDiagnostic(t *testing.T) 
 	}}}}
 	e, snap, _ := semanticEngine(t, h)
 	result := feedSemantic(t, e, snap, "discover", `[{"{#ID}":"missing"},{"{#ID}":"valid","{#FLAG}":"no"}]`, 1700000000, 0)
-	if result[0].Discovery == nil || len(result[0].Discovery.Errors) == 0 {
+	if len(result[0].Discoveries) == 0 || len(result[0].Discoveries[0].Errors) == 0 {
 		t.Fatal("missing filter diagnostic", result)
 	}
 	snap, err := e.Store.Snapshot(context.Background(), 0)
@@ -298,7 +301,7 @@ func TestLLDMissingMacroNegationKeepsValidRowsAndClearsDiagnostic(t *testing.T) 
 	id := snap.Hosts[0].Items[1].ID
 	feedSemantic(t, e, snap, "value[valid]", "17", 1700000001, 0)
 	result = feedSemantic(t, e, snap, "discover", `[{"{#ID}":"valid","{#FLAG}":"no"}]`, 1700000002, 0)
-	if result[0].Discovery == nil || len(result[0].Discovery.Errors) != 0 {
+	if len(result[0].Discoveries) == 0 || len(result[0].Discoveries[0].Errors) != 0 {
 		t.Fatal(result)
 	}
 	snap, _ = e.Store.Snapshot(context.Background(), 0)
@@ -326,7 +329,7 @@ func TestLLDCollisionsIsolateDependentChainsAndRetainHistory(t *testing.T) {
 	ctx := context.Background()
 	payload := `[{"{#ID}":"a"},{"{#ID}":"b"},{"{#ID}":"b"}]`
 	result := feedSemantic(t, e, snap, "discover", payload, 1700000000, 0)
-	if result[0].Discovery == nil || len(result[0].Discovery.Errors) == 0 {
+	if len(result[0].Discoveries) == 0 || len(result[0].Discoveries[0].Errors) == 0 {
 		t.Fatal(result)
 	}
 	snap, err := e.Store.Snapshot(ctx, 0)
@@ -386,7 +389,7 @@ func TestLLDCompositeMacroValuesFollowSourceVersion(t *testing.T) {
 				payload, _ := json.Marshal(rows)
 				e, snap, _ := semanticEngine(t, config.Host{SemanticsVersion: version, Items: []config.Item{{Key: "discover", ValueType: "text", Discovery: d}}})
 				result := feedSemantic(t, e, snap, "discover", string(payload), 1700000000, 0)
-				if result[0].Discovery == nil || len(result[0].Discovery.Errors) != 0 {
+				if len(result[0].Discoveries) == 0 || len(result[0].Discoveries[0].Errors) != 0 {
 					t.Fatal(result)
 				}
 				snap, err := e.Store.Snapshot(context.Background(), 0)
@@ -1036,5 +1039,118 @@ func TestLLDPrototypeEditsKeepHistoryAndProblemsAcrossRestart(t *testing.T) {
 	ps, err = state.Problems(ctx)
 	if err != nil || len(ps) != 1 || ps[0].Fault == fault {
 		t.Fatal("recreated trigger retained deleted problem", ps, err)
+	}
+}
+
+func TestSiblingDependentDiscovery(t *testing.T) {
+	h := config.Host{Items: []config.Item{{Key: "master", ValueType: "text"}}}
+	for _, key := range []string{"a", "b"} {
+		h.Items = append(h.Items, config.Item{Key: key, Mode: "dependent", Master: "master", ValueType: "text", Discovery: &config.Discovery{Lifetime: "1d", Prototypes: []config.Item{{Key: key + "[{#ID}]", ValueType: "uint", Mode: "active", Delay: "10s"}}}})
+	}
+	e, s, _ := semanticEngine(t, h)
+	feedSemantic(t, e, s, "master", `[{"{#ID}":"x"}]`, 1700000000, 0)
+	current, err := e.Store.Snapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Revision != s.Revision+1 {
+		t.Fatalf("sibling discoveries published %d revisions", current.Revision-s.Revision)
+	}
+	var keys []string
+	for _, item := range current.Hosts[0].Items {
+		keys = append(keys, item.Key)
+	}
+	if !slices.Contains(keys, "a[x]") || !slices.Contains(keys, "b[x]") {
+		t.Fatalf("missing sibling discovery from keys %v", keys)
+	}
+}
+
+func TestFractionalTimezoneTimerRecovery(t *testing.T) {
+	e, s, path := semanticEngine(t, config.Host{Timezone: "Asia/Kolkata", Items: []config.Item{{Key: "k", ValueType: "uint"}}, Triggers: []config.Trigger{{ID: "t", Name: "daily", Expression: "trendcount(//k,1d:now/d)>0"}}})
+	if err := e.Store.QueueTimer(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+
+	e.Store.Close()
+	reopened, err := store.Open(path, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	recovered := Engine{Store: reopened}
+	if err = recovered.processBatch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reopened.Next(t.Context()); err != store.ErrEmpty {
+		t.Fatal("timer still pending", err)
+	}
+	start, end, err := trendWindow("1d:now/d", 1700000000, "Asia/Kolkata")
+	if err != nil || start%3600 != 0 || end-start != 23*3600 {
+		t.Fatal(start, end, err)
+	}
+}
+
+func TestCalculatedCapacityMakesProgress(t *testing.T) {
+	h := config.Host{Items: []config.Item{{Key: "k", ValueType: "uint"}}}
+	for _, key := range []string{"a", "b", "c"} {
+		h.Items = append(h.Items, config.Item{Key: key, Mode: "calculated", Formula: "1", Delay: "10s"})
+	}
+	e, s, _ := semanticEngine(t, h)
+	e.Store.MaxPending = 2
+
+	seen := map[int64]bool{}
+	for i := range 3 {
+		if err := e.Schedule(t.Context(), s, 1700000000+int64(i)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			in, err := e.Store.Next(t.Context())
+			if err == store.ErrEmpty {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen[in.ItemID] = true
+			if err = e.processOne(t.Context(), in); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Consume the generated metrics to free the same bounded queue for the next tick.
+		b, err := e.Store.Batch(t.Context(), "metric", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.IDs) > 0 {
+			if err = e.Store.Delivered(t.Context(), b.IDs); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("scheduled %d of 3 items", len(seen))
+	}
+}
+
+func TestChangeWithInsufficientHistory(t *testing.T) {
+	for _, fn := range []string{"change", "diff"} {
+		e, s, _ := semanticEngine(t, config.Host{Items: []config.Item{{Key: "k", ValueType: "uint"}}, Triggers: []config.Trigger{{ID: "t", Name: "delta", Expression: fn + "(//k,30s)>0"}}})
+		results := feedSemantic(t, e, s, "k", "5", 1700000000, 0)
+		if slices.Contains(eventKinds(t, results), "trigger_problem") {
+			t.Fatal("one sample supplied a delta")
+		}
+		second := feedSemantic(t, e, s, "k", "7", 1700000001, 0)
+		if !slices.Contains(eventKinds(t, second), "trigger_problem") {
+			t.Fatalf("%s missed the delta after the second sample", fn)
+		}
+	}
+}
+
+func TestHeaderlessCSVWithCustomQuotes(t *testing.T) {
+	e, s, _ := semanticEngine(t, config.Host{Items: []config.Item{{Key: "inventory", ValueType: "text", Preprocessing: []config.Step{{Type: "CSV_TO_JSON", Params: []string{",", "'", "0"}}}}}})
+	r := feedSemantic(t, e, s, "inventory", "'a,b',1\n'b''c',2\n", 1700000000, 0)
+	v := r[0].History[0].Value
+	if v != `[{"1":"a,b","2":"1"},{"1":"b'c","2":"2"}]` {
+		t.Fatalf("unexpected CSV rows: %s", v)
 	}
 }

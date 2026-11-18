@@ -36,6 +36,11 @@ type Gateway struct {
 	consoleMu             sync.Mutex
 	sender                *dataway.Sender
 	passiveLegacy         sync.Map
+	tlsMu                 sync.Mutex
+	tlsSnapshot           *config.Snapshot
+	tlsRefresh            time.Time
+	agentTLS              native.TLSConfig
+	agentDigests          map[string]string
 }
 
 func New(ctx context.Context, c *config.Config, s *store.Store) (*Gateway, error) {
@@ -191,9 +196,25 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 		start(func() error { return g.receiveSNMPTraps(ctx) })
 	}
 	if g.Config.SNMPTraps.File != "" {
-		start(func() error { return g.readSNMPTrapFile(ctx) })
+		start(func() error {
+			for ctx.Err() == nil {
+				if err := g.readSNMPTrapFile(ctx); err != nil && ctx.Err() == nil {
+					if _, storageErr := g.Store.Status(ctx); storageErr != nil {
+						return storageErr
+					}
+					slog.Error("SNMP trap file reader paused", "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(5 * time.Second):
+				}
+			}
+			return nil
+		})
 	}
 	start(func() error {
+		hostsFirst := false
 		calculate := time.NewTicker(time.Second)
 		defer calculate.Stop()
 		timer := time.NewTicker(30 * time.Second)
@@ -209,12 +230,18 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 				if err != nil {
 					return err
 				}
-				if err = eng.Schedule(ctx, snap, time.Now().Unix()); err != nil {
-					slog.Warn("calculated scheduling deferred", "error", err)
+				clock := time.Now().Unix()
+				// Alternate priority so a saturated one-slot queue can serve both schedulers.
+				for _, hostObjects := range []bool{hostsFirst, !hostsFirst} {
+					if hostObjects {
+						if err := g.Store.QueueHostObjects(ctx, snap, clock); err != nil {
+							slog.Warn("host object scheduling deferred", "error", err)
+						}
+					} else if err := eng.Schedule(ctx, snap, clock); err != nil {
+						slog.Warn("calculated scheduling deferred", "error", err)
+					}
 				}
-				if err := g.Store.QueueHostObjects(ctx, snap, time.Now().Unix()); err != nil {
-					slog.Warn("host object scheduling deferred", "error", err)
-				}
+				hostsFirst = !hostsFirst
 			case <-timer.C:
 				if err := g.Store.ExpireSNMPReceipts(ctx, time.Now().Unix()); err != nil {
 					return err
@@ -270,13 +297,21 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 const maxPSKFileBytes = 4096
 
 func (g *Gateway) tlsConfig(snap *config.Snapshot) (native.TLSConfig, map[string]string) {
+	g.tlsMu.Lock()
+	defer g.tlsMu.Unlock()
+	if snap == g.tlsSnapshot && time.Now().Before(g.tlsRefresh) {
+		return g.agentTLS, g.agentDigests
+	}
 	routes := map[string]agentRoute{}
 	for _, h := range snap.Hosts {
 		if config.Active(h.Enabled) && config.AgentAccepts(h, "psk") {
 			routes[h.Name] = agentRoute{PSKIdentity: h.PSKIdentity, PSKFile: h.PSKFile}
 		}
 	}
-	return agentTLSConfig(g.Config.TLS, routes)
+	g.agentTLS, g.agentDigests = agentTLSConfig(g.Config.TLS, routes)
+	g.tlsSnapshot = snap
+	g.tlsRefresh = time.Now().Add(time.Second)
+	return g.agentTLS, g.agentDigests
 }
 func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
 	defer tcp.Close()
