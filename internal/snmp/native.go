@@ -15,7 +15,9 @@ static void proxy_snmp_init(void) {
  if(!getenv("MIBS")){
   register_mib_handlers();
   char no_modules[]="[snmp] mibs :";
-  netsnmp_config(no_modules);
+  // init_mib() does not process the library's queued configuration.
+  netsnmp_config_remember(no_modules);
+  netsnmp_config_process_memories();
  }
  init_mib();
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_PRINT_NUMERIC_OIDS,1);

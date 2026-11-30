@@ -278,9 +278,10 @@ func TestSNMPParameterQuotingPreservesStringIndexesAndTrapRegex(t *testing.T) {
 }
 
 func TestVendorMIBDisplayHints(t *testing.T) {
-	if os.Getenv("SNMP_HINT_FIXTURE") != "1" {
+	mode := os.Getenv("SNMP_HINT_FIXTURE")
+	if mode == "" {
 		dir := t.TempDir()
-		mib := `PROXY-TEST-MIB DEFINITIONS ::= BEGIN
+		mib := `UCD-SNMP-MIB DEFINITIONS ::= BEGIN
 proxyTest OBJECT IDENTIFIER ::= { iso 3 6 1 4 1 55555 }
 ProxyMac ::= TEXTUAL-CONVENTION
     DISPLAY-HINT "1x:"
@@ -295,21 +296,38 @@ deviceMac OBJECT-TYPE
     ::= { proxyTest 1 }
 END
 `
-		if err := os.WriteFile(filepath.Join(dir, "PROXY-TEST-MIB.txt"), []byte(mib), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "UCD-SNMP-MIB.txt"), []byte(mib), 0600); err != nil {
 			t.Fatal(err)
 		}
 		executable, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command(executable, "-test.run=^TestVendorMIBDisplayHints$")
-		cmd.Env = append(os.Environ(), "SNMP_HINT_FIXTURE=1", "MIBS=PROXY-TEST-MIB", "MIBDIRS="+dir)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("MIB subprocess: %v %s", err, output)
+		var env []string
+		for _, value := range os.Environ() {
+			if !strings.HasPrefix(value, "MIBS=") && !strings.HasPrefix(value, "MIBDIRS=") {
+				env = append(env, value)
+			}
+		}
+		for _, mode := range []string{"default", "enabled"} {
+			cmd := exec.Command(executable, "-test.run=^TestVendorMIBDisplayHints$")
+			cmd.Env = append(append([]string(nil), env...), "SNMP_HINT_FIXTURE="+mode, "MIBDIRS="+dir)
+			if mode == "enabled" {
+				cmd.Env = append(cmd.Env, "MIBS=UCD-SNMP-MIB")
+			}
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s MIB subprocess: %v %s", mode, err, output)
+			}
 		}
 		return
 	}
-	oid, err := ResolveOID("PROXY-TEST-MIB::deviceMac.0")
+	if mode == "default" {
+		if hasDisplayHint(".1.3.6.1.4.1.55555.1.0") {
+			t.Fatal("default MIB modules were loaded without an explicit MIBS setting")
+		}
+		return
+	}
+	oid, err := ResolveOID("UCD-SNMP-MIB::deviceMac.0")
 	if err != nil || oid != ".1.3.6.1.4.1.55555.1.0" {
 		t.Fatal(oid, err)
 	}
