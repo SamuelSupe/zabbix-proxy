@@ -26,6 +26,12 @@ type JavaScriptRuntime struct {
 	prune bool
 }
 
+type offlineScriptKey struct{}
+
+func WithoutScriptHTTP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, offlineScriptKey{}, true)
+}
+
 func NewJavaScriptRuntime() *JavaScriptRuntime {
 	r := &JavaScriptRuntime{}
 	runtime.SetFinalizer(r, func(r *JavaScriptRuntime) { r.Close() })
@@ -89,7 +95,8 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 			<-finished
 		}
 	}()
-	request, err := json.Marshal(JSRequest{Code: code, Value: value, CacheKey: key, Generation: generation, Prune: r.prune, Keys: r.keys})
+	offline, _ := ctx.Value(offlineScriptKey{}).(bool)
+	request, err := json.Marshal(JSRequest{Code: code, Value: value, CacheKey: key, Generation: generation, Prune: r.prune, Keys: r.keys, Offline: offline})
 	if err == nil && len(request) > 32<<20 {
 		return "", false, fmt.Errorf("JavaScript input exceeds 32 MiB")
 	}

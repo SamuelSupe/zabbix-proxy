@@ -37,7 +37,7 @@ zabbix-proxy compatibility-report -config /etc/zabbix-proxy/proxy.yaml > report.
 - `capabilities`：协议、配置、宏、LLD、预处理、计算项、Trigger、WAL、DataWay 和排除范围。
   `partial`、`mock_verified` 和 `out_of_scope` 分别表示部分实现/验证、模拟服务验证、产品范围外。
 - `implemented_preprocessing` 和 `implemented_expression_functions`：直接来自执行器支持集合。
-- `diagnostics`：独立对象错误、来源位置及建议动作。导入失败不会只保留第一个错误。
+- `diagnostics`：独立对象错误、来源位置及建议动作。导入报告会列出多个独立错误。含参数的检查项会隐藏参数，并保留错误类型，例如 `key http.secret[<redacted>]: unsupported item type HTTP_AGENT`。
 - `graph_validation`：最终完整计算图检查是否完成。有源文件/导入错误时保持 `not_run`。
 - `objects`、`counts`：已成功解析并展开的对象，包含启用状态、字段来源和稳定的 `ref`。
   被拒绝导入的对象在 diagnostics 中列出，不冒充已经成功展开的对象。
@@ -285,3 +285,9 @@ WAL 强杀回归暴露了离线 status 与服务冷启动的写锁竞态，现�
 后续 WAL v20 补全见 [关联阶段、接口宏及三级发现报告](correlation-edges-20261108.md)：新事件直接命中的关联规则先执行，涉及旧问题的规则再匹配并排队关闭；同次计算中新产生的问题不作为旧问题。Agent/SNMP 接口导入保留原始 `ip`、`dns`、`use_ip`，事件名和标签支持 `HOST.IP/DNS` 及按引用项绑定的索引宏。地址编辑会更新选中的 IP/DNS 字段并保留未使用字段，预览中同时展示二者。嵌套原型中父级已展开的字段保持固定；子行仍能提供其他宏的后备值。LLD 过滤器里的用户宏上下文按字面量查找及回退，不随当前行展开。这些是新确认的语义，更早报告中的缺口和父子宏描述是当时的记录。
 
 主机与原型改名迁移、持久手工启停见 [身份迁移操作](identity-closure-20261109.md#操作)。API 主机选择按已经绑定的原生 ID 延续；改名不会使本地允许 IP 策略转移到复用旧名称的其他主机。
+
+### 控制台探针与脚本
+
+服务端可在 `console.probe_urls` 中列出允许从控制台探测的 DataWay 或 Zabbix API 完整 URL。当前生效地址同时可探测。Zabbix API 地址包含 `/api_jsonrpc.php` 时按完整路径匹配。更换目标时应录入新 Token，控制台只会把已保存的 Token 发送给绑定的服务及 URL。外部宏和 Vault 连接由服务端配置文件维护，控制台样本试跑中的 JavaScript 不可发起 HTTP 请求。
+
+正常采集中的 JavaScript 可通过进程环境变量 `ZABBIX_PROXY_JAVASCRIPT_HTTP_ORIGINS` 限制出网。使用逗号分隔的小写 HTTP/HTTPS 源站，例如 `https://collector.example.net,https://api.example.org:8443`。启用后，脚本必须直接访问这些地址，重定向、代理、环回、链路本地和常见云实例元数据地址均被拒绝。设置为空字符串可禁用所有脚本 HTTP。省略该变量时沿用现有采集脚本的网络行为。

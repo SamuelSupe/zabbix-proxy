@@ -1,8 +1,10 @@
 package store
 
 import (
+	"container/list"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -11,12 +13,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
 	legacyLocalVersion   = 25
 	legacyReplicaVersion = 26
-	checkpointVersion    = 27
+	legacyChannelVersion = 27
+	checkpointVersion    = 28
 	frameHeader          = 28
 	maxRecord            = 256 << 20
 	segmentLimit         = 20 << 20
@@ -52,7 +56,7 @@ func frame(seq uint64, p []byte) []byte {
 }
 
 func readRecord(f *os.File, offset int64) ([]byte, uint64, int64, error) {
-	return readFrame(f, offset, maxRecord, false)
+	return readFrame(f, offset, maxRecord+128, false)
 }
 
 func readCheckpoint(f *os.File) ([]byte, uint64, error) {
@@ -124,18 +128,15 @@ func (s *Store) recover() error {
 	cp := filepath.Join(s.dir, "checkpoint")
 	f, e := os.Open(cp)
 	if e == nil {
-		p, seq, err := readCheckpoint(f)
+		seq, err := s.loadCheckpoint(f)
 		f.Close()
 		if err != nil {
 			return fmt.Errorf("checkpoint: %w", err)
 		}
-		if err = json.Unmarshal(p, &s.data); err != nil {
-			return err
-		}
 		version := s.data.Version
 		versionOK := version >= 1 && version <= legacyLocalVersion && s.data.Replica == nil ||
 			version == legacyReplicaVersion && s.replica != nil && s.data.Replica != nil ||
-			version == checkpointVersion && (s.data.Replica == nil || s.replica != nil)
+			(version == legacyChannelVersion || version == checkpointVersion) && (s.data.Replica == nil || s.replica != nil)
 		if !versionOK || s.data.Sequence != seq || s.data.Inbox == nil || s.data.Outbox == nil || s.data.Identity == nil || s.data.Snapshots == nil || s.data.History == nil || s.data.Cursors == nil || s.data.State == nil || s.data.Seen == nil || s.data.Hosts == nil {
 			return fmt.Errorf("invalid checkpoint state")
 		}
@@ -191,6 +192,11 @@ func (w *journalWriter) replay(apply func(transaction, recordRef) error) error {
 			if seq != w.sequence+1 {
 				f.Close()
 				return fmt.Errorf("WAL sequence gap at %s:%d", f.Name(), offset)
+			}
+			p, e = w.cipher.unseal(p, "wal:"+w.channel, seq)
+			if e != nil {
+				f.Close()
+				return e
 			}
 			var t transaction
 			if e = json.Unmarshal(p, &t); e != nil {
@@ -271,7 +277,16 @@ func (s *Store) validateLiveRecords() error {
 		if ref.Offset < 0 || ref.Size < frameHeader || ref.Offset+int64(ref.Size) > size || ref.Sequence > s.recordSequence(ref) {
 			return fmt.Errorf("invalid live WAL reference")
 		}
-		t, e := readTransaction(segment, ref)
+		if inbox[ref] == 0 && expected[ref] == 0 {
+			// History indexes are already recovered from the checkpoint. Keep
+			// startup checksum and authentication checks without decoding values
+			// that no inbox or delivery record needs to recover.
+			if _, e := s.readTransactionPayload(segment, ref); e != nil {
+				return fmt.Errorf("invalid live history WAL payload: %w", e)
+			}
+			continue
+		}
+		t, e := s.readTransaction(segment, ref)
 		if e != nil {
 			return fmt.Errorf("invalid live WAL payload: %w", e)
 		}
@@ -311,9 +326,13 @@ func (w *journalWriter) appendRecord(t transaction) (recordRef, error) {
 		return recordRef{}, e
 	}
 	if len(p) > maxRecord {
-		return recordRef{}, fmt.Errorf("transaction exceeds WAL record limit")
+		return recordRef{}, ErrRecordTooLarge
 	}
 	seq := w.sequence + 1
+	p, e = w.cipher.seal(p, "wal:"+w.channel, seq)
+	if e != nil {
+		return recordRef{}, e
+	}
 	b := frame(seq, p)
 	if w.journal != nil && w.offset > 0 && w.offset+int64(len(b)) > segmentLimit {
 		if e = w.journal.Close(); e != nil {
@@ -351,45 +370,88 @@ func (w *journalWriter) appendRecord(t transaction) (recordRef, error) {
 	return ref, nil
 }
 func (s *Store) read(ref recordRef) (t transaction, err error) {
-	defer func() {
-		if err != nil {
-			err = s.readFailure(err)
-		}
-	}()
-	writer := &s.journalWriter
-	if ref.Channel != "" {
-		writer = s.channels[ref.Channel]
+	s.readerLifetime.RLock()
+	t, err = s.readPinned(ref)
+	s.readerLifetime.RUnlock()
+	if err != nil {
+		err = s.readFailure(err)
 	}
-	if writer != nil && writer.journal != nil && writer.segment == ref.Segment {
-		return readTransaction(writer.journal, ref)
-	}
-	path, e := s.recordPath(ref)
-	if e != nil {
-		return t, e
-	}
-	f, e := os.Open(path)
-	if e != nil {
-		return t, e
-	}
-	defer f.Close()
-	return readTransaction(f, ref)
+	return t, err
 }
 
-func readTransaction(f *os.File, ref recordRef) (t transaction, err error) {
-	p, seq, size, e := readRecord(f, ref.Offset)
+// A shared lifetime pin prevents compaction or checkpoint publication from
+// unlinking captured references while the queue lock is released for disk I/O.
+func (s *Store) readPinned(ref recordRef) (t transaction, err error) {
+	path, err := s.recordPath(ref)
+	if err != nil {
+		return t, err
+	}
+	var payload []byte
+	s.readerMu.Lock()
+	entry := s.readerFiles[path]
+	if entry == nil {
+		var file *os.File
+		file, err = os.Open(path)
+		if err == nil {
+			if s.readerFiles == nil {
+				s.readerFiles = make(map[string]*list.Element)
+			}
+			if s.readerOrder.Len() == 16 {
+				s.closeSegment(s.readerOrder.Back().Value.(*os.File).Name())
+			}
+			entry = s.readerOrder.PushFront(file)
+			s.readerFiles[path] = entry
+		}
+	}
+	if err == nil {
+		s.readerOrder.MoveToFront(entry)
+		payload, err = s.readTransactionPayload(entry.Value.(*os.File), ref)
+	}
+	s.readerMu.Unlock()
+	if err == nil {
+		err = json.Unmarshal(payload, &t)
+	}
+	return t, err
+}
+
+func (s *Store) closeSegment(path string) {
+	if entry := s.readerFiles[path]; entry != nil {
+		entry.Value.(*os.File).Close()
+		s.readerOrder.Remove(entry)
+		delete(s.readerFiles, path)
+	}
+}
+
+func (s *Store) readTransaction(f *os.File, ref recordRef) (t transaction, err error) {
+	p, e := s.readTransactionPayload(f, ref)
 	if e != nil {
 		return t, e
 	}
-	if seq != ref.Sequence || size != int64(ref.Size) {
-		return t, fmt.Errorf("WAL reference mismatch")
+	err = json.Unmarshal(p, &t)
+	return t, err
+}
+
+func (s *Store) readTransactionPayload(f *os.File, ref recordRef) ([]byte, error) {
+	p, seq, size, e := readRecord(f, ref.Offset)
+	if e != nil {
+		return nil, e
 	}
-	e = json.Unmarshal(p, &t)
-	return t, e
+	if seq != ref.Sequence || size != int64(ref.Size) {
+		return nil, fmt.Errorf("WAL reference mismatch")
+	}
+	return s.cipher.unseal(p, "wal:"+ref.Channel, seq)
 }
 
 func (s *Store) readFailure(err error) error {
+	if IsTransientReadError(err) {
+		return err
+	}
 	s.fault = fmt.Errorf("WAL read failed; restart required: %w", err)
 	return s.fault
+}
+
+func IsTransientReadError(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.EINTR)
 }
 
 func (s *Store) liveRecords() []recordRef {
@@ -424,14 +486,16 @@ func (w *journalWriter) seal() error {
 	}
 	return nil
 }
-func (w *journalWriter) reclaim(live map[uint64]bool, through uint64) error {
+func (w *journalWriter) reclaim(live map[uint64]bool, through uint64, closeReader func(string)) error {
 	ids, err := w.segments()
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
 		if !live[id] && id <= through {
-			if err := os.Remove(filepath.Join(w.dir, segmentName(id))); err != nil {
+			path := filepath.Join(w.dir, segmentName(id))
+			closeReader(path)
+			if err := os.Remove(path); err != nil {
 				return err
 			}
 		}

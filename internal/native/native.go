@@ -40,9 +40,98 @@ type Conn struct {
 	Identity, Issuer, Subject string
 	Protocol                  string
 	mu                        sync.Mutex
+	ioMu                      sync.Mutex
+	deadlineAt                time.Time
 	deadline                  *time.Timer
 	closed                    bool
 	stopContext               func() bool
+}
+
+type tlsContextKey struct {
+	files       [4]string
+	server, psk bool
+}
+
+type cachedTLSContext struct {
+	value   *C.zcontext
+	files   [4]os.FileInfo
+	checked time.Time
+}
+
+var tlsContexts = struct {
+	sync.Mutex
+	entries map[tlsContextKey]cachedTLSContext
+}{entries: make(map[tlsContextKey]cachedTLSContext)}
+
+func acquireTLSContext(c TLSConfig, server bool) (*C.zcontext, error) {
+	key := tlsContextKey{files: [4]string{c.CA, c.CRL, c.Cert, c.Key}, server: server,
+		psk: server && (len(c.ServerKeys) != 0 || len(c.Keys) != 0) || !server && c.ClientIdentity != ""}
+	if !server && key.psk {
+		key.files = [4]string{}
+	}
+	tlsContexts.Lock()
+	defer tlsContexts.Unlock()
+	entry := tlsContexts.entries[key]
+	now := time.Now()
+	if entry.value != nil && now.Sub(entry.checked) < time.Second && C.zcontext_acquire(entry.value) == 1 {
+		return entry.value, nil
+	}
+	var files [4]os.FileInfo
+	unchanged := entry.value != nil
+	for i, path := range key.files {
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("TLS certificate or trust file unavailable: %w", err)
+		}
+		files[i] = info
+		prior := entry.files[i]
+		unchanged = unchanged && prior != nil && os.SameFile(prior, info) && prior.Size() == info.Size() && prior.ModTime() == info.ModTime()
+	}
+	if unchanged {
+		entry.checked = now
+		tlsContexts.entries[key] = entry
+	} else {
+		if entry.value != nil {
+			C.zcontext_release(entry.value)
+			delete(tlsContexts.entries, key)
+		}
+		var paths [4]*C.char
+		for i, path := range key.files {
+			paths[i] = C.CString(path)
+			defer C.free(unsafe.Pointer(paths[i]))
+		}
+		var mode, psk C.int
+		if server {
+			mode = 1
+		}
+		if key.psk {
+			psk = 1
+		}
+		value := C.zcontext_new(mode, psk, paths[0], paths[1], paths[2], paths[3])
+		if value == nil {
+			return nil, fmt.Errorf("TLS certificate or trust configuration is invalid")
+		}
+		if len(tlsContexts.entries) >= 32 {
+			var oldest time.Time
+			var evict tlsContextKey
+			for k, v := range tlsContexts.entries {
+				if oldest.IsZero() || v.checked.Before(oldest) {
+					oldest, evict = v.checked, k
+				}
+			}
+			C.zcontext_release(tlsContexts.entries[evict].value)
+			delete(tlsContexts.entries, evict)
+		}
+		entry = cachedTLSContext{value: value, files: files, checked: now}
+		tlsContexts.entries[key] = entry
+	}
+	if C.zcontext_acquire(entry.value) != 1 {
+		return nil, fmt.Errorf("cannot retain TLS context")
+	}
+	return entry.value, nil
 }
 
 //export zlookup_psk
@@ -64,15 +153,24 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 	if e != nil {
 		return nil, e
 	}
-	syscall.SetNonblock(int(f.Fd()), false)
+	if e = syscall.SetNonblock(int(f.Fd()), false); e != nil {
+		f.Close()
+		return nil, e
+	}
 	conn := &Conn{file: f}
 	deadline := c.Deadline
 	if deadline.IsZero() {
 		deadline = time.Now().Add(10 * time.Second)
 	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		f.Close()
+		return nil, os.ErrDeadlineExceeded
+	}
+	conn.deadlineAt = deadline
 	// tcp.File detaches Go's deadline handling. Shutdown interrupts blocking
 	// OpenSSL I/O at the original absolute deadline, including a stalled handshake.
-	conn.deadline = time.AfterFunc(time.Until(deadline), conn.Interrupt)
+	conn.deadline = time.AfterFunc(remaining, conn.Interrupt)
 	if c.Context != nil {
 		conn.stopContext = context.AfterFunc(c.Context, conn.Interrupt)
 	}
@@ -82,9 +180,6 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 			conn.Close()
 		}
 	}()
-	tv := syscall.NsecToTimeval(int64(time.Until(deadline)))
-	syscall.SetsockoptTimeval(int(f.Fd()), syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-	syscall.SetsockoptTimeval(int(f.Fd()), syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv)
 	var keys cgo.Handle
 	if server && len(c.ServerKeys) > 0 {
 		keys = cgo.NewHandle(c.ServerKeys)
@@ -101,23 +196,34 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 			return nil, fmt.Errorf("invalid PSK length/encoding")
 		}
 		id := C.CString(k.Identity)
-		C.zconfig_key(cfg, id, (*C.uchar)(unsafe.Pointer(&b[0])), C.int(len(b)))
+		added := C.zconfig_key(cfg, id, (*C.uchar)(unsafe.Pointer(&b[0])), C.int(len(b)))
 		C.free(unsafe.Pointer(id))
+		clear(b)
+		if added == 0 {
+			return nil, fmt.Errorf("allocate TLS PSK")
+		}
 	}
-	ca, crl, cert, key, id := C.CString(c.CA), C.CString(c.CRL), C.CString(c.Cert), C.CString(c.Key), C.CString(c.ClientIdentity)
-	defer C.free(unsafe.Pointer(ca))
-	defer C.free(unsafe.Pointer(crl))
-	defer C.free(unsafe.Pointer(cert))
-	defer C.free(unsafe.Pointer(key))
+	tlsContext, e := acquireTLSContext(c, server)
+	if e != nil {
+		return nil, e
+	}
+	defer C.zcontext_release(tlsContext)
+	id := C.CString(c.ClientIdentity)
 	defer C.free(unsafe.Pointer(id))
 	mode := 0
 	if server {
 		mode = 1
 	}
 	var err *C.char
-	z := C.zconnect(C.int(f.Fd()), C.int(mode), ca, crl, cert, key, id, cfg, &err)
+	z := C.zconnect(tlsContext, C.int(f.Fd()), C.int(mode), id, cfg, &err)
 	if z == nil {
 		defer C.free(unsafe.Pointer(err))
+		if c.Context != nil && c.Context.Err() != nil {
+			return nil, c.Context.Err()
+		}
+		if !time.Now().Before(deadline) {
+			return nil, os.ErrDeadlineExceeded
+		}
 		return nil, fmt.Errorf("TLS: %s", C.GoString(err))
 	}
 	conn.ssl = z
@@ -127,24 +233,42 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 	return conn, nil
 }
 func (c *Conn) Read(b []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, nil
-	}
-	n := C.zread(c.ssl, unsafe.Pointer(&b[0]), C.int(len(b)))
-	if n <= 0 {
-		return 0, io.EOF
-	}
-	return int(n), nil
+	return c.transfer(b, false)
 }
 func (c *Conn) Write(b []byte) (int, error) {
+	return c.transfer(b, true)
+}
+func (c *Conn) transfer(b []byte, write bool) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	n := C.zwrite(c.ssl, unsafe.Pointer(&b[0]), C.int(len(b)))
-	if n <= 0 {
-		return 0, fmt.Errorf("TLS write failed")
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
 	}
-	return int(n), nil
+	var n, errno C.int
+	if write {
+		n = C.zwrite(c.ssl, unsafe.Pointer(&b[0]), C.int(len(b)), &errno)
+	} else {
+		n = C.zread(c.ssl, unsafe.Pointer(&b[0]), C.int(len(b)), &errno)
+	}
+	if n > 0 {
+		return int(n), nil
+	}
+	if !time.Now().Before(c.deadlineAt) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if n == 0 && !write {
+		return 0, io.EOF
+	}
+	if errno != 0 {
+		return 0, syscall.Errno(errno)
+	}
+	return 0, fmt.Errorf("TLS I/O failed")
 }
 
 // Interrupt cancels blocking native I/O without freeing the active SSL object.
@@ -157,8 +281,8 @@ func (c *Conn) Interrupt() {
 }
 func (c *Conn) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
@@ -168,8 +292,14 @@ func (c *Conn) Close() error {
 	if c.stopContext != nil {
 		c.stopContext()
 	}
+	// Wake native I/O before waiting for its ownership of the SSL object.
+	_ = syscall.Shutdown(int(c.file.Fd()), syscall.SHUT_RDWR)
+	c.mu.Unlock()
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
 	if c.ssl != nil {
 		C.zclose(c.ssl)
+		c.ssl = nil
 	}
 	return c.file.Close()
 }
@@ -197,19 +327,71 @@ func Regex(pattern, value string) ([]string, error) {
 	return groups, err
 }
 
+var compiledRegex = struct {
+	sync.RWMutex
+	entries map[string]*C.zregex
+	order   [128]string
+	next    int
+}{entries: make(map[string]*C.zregex)}
+
+func acquireRegex(pattern string) (*C.zregex, func()) {
+	cache := &compiledRegex
+	cache.RLock()
+	if code, ok := cache.entries[pattern]; ok {
+		return code, cache.RUnlock
+	}
+	cache.RUnlock()
+	p := C.CString(pattern)
+	code := C.zregex_compile(p)
+	C.free(unsafe.Pointer(p))
+	if code == nil || len(pattern) > 16<<10 {
+		return code, func() { C.zregex_free(code) }
+	}
+	cache.Lock()
+	if _, ok := cache.entries[pattern]; !ok {
+		if len(cache.entries) == len(cache.order) {
+			old := cache.order[cache.next]
+			C.zregex_free(cache.entries[old])
+			delete(cache.entries, old)
+		}
+		cache.entries[pattern] = code
+		cache.order[cache.next] = pattern
+		cache.next = (cache.next + 1) % len(cache.order)
+		code = nil
+	}
+	cache.Unlock()
+	C.zregex_free(code)
+	cache.RLock()
+	if entry := cache.entries[pattern]; entry != nil {
+		return entry, cache.RUnlock
+	}
+	cache.RUnlock()
+	p = C.CString(pattern)
+	code = C.zregex_compile(p)
+	C.free(unsafe.Pointer(p))
+	return code, func() { C.zregex_free(code) }
+}
+
 // RegexAt matches the complete subject starting at a UTF-8 byte offset, so
 // repeated matches retain lookbehind and anchor semantics of the original input.
 func RegexAt(pattern, value string, offset int) ([]string, int, int, error) {
 	if offset < 0 || offset > len(value) {
 		return nil, 0, 0, fmt.Errorf("invalid regex offset")
 	}
-	p, v := C.CString(pattern), C.CString(value)
-	defer C.free(unsafe.Pointer(p))
+	if strings.IndexByte(pattern, 0) >= 0 {
+		return nil, 0, 0, fmt.Errorf("invalid PCRE2 expression")
+	}
+	code, release := acquireRegex(pattern)
+	defer release()
+	if code == nil {
+		return nil, 0, 0, fmt.Errorf("invalid PCRE2 expression")
+	}
+	v := C.CString(value)
 	defer C.free(unsafe.Pointer(v))
 	var count C.int
 	var begin, end C.size_t
 	var problem *C.char
-	groups := C.zregex_at(p, v, C.size_t(len(value)), C.size_t(offset), &begin, &end, &count, &problem)
+	groups := C.zregex_at(code, v, C.size_t(len(value)), C.size_t(offset), &begin, &end, &count, &problem)
 	if problem != nil {
 		defer C.free(unsafe.Pointer(problem))
 		return nil, 0, 0, fmt.Errorf("PCRE2: %s", C.GoString(problem))
@@ -249,6 +431,7 @@ func XPathResult(value, path string) (string, bool, error) {
 type JSRequest struct {
 	Code, Value, CacheKey, Generation string
 	Prune                             bool
+	Offline                           bool
 	Keys                              []string
 }
 type JSResult struct {
@@ -266,7 +449,7 @@ func JavaScript(ctx context.Context, code, value string) (string, bool, error) {
 func EvalWorker() error {
 	var engine *C.zjsengine
 	compiled := map[string]string{}
-	failures := 0
+	failures := make(map[string]int)
 	defer func() {
 		if engine != nil {
 			C.zjs_free(engine)
@@ -286,8 +469,8 @@ func EvalWorker() error {
 			return err
 		}
 		workerLogBytes = 0
-		workerCreated = 0
 		workerLogs = nil
+		workerOffline = req.Offline
 		out := JSResult{}
 		var execution C.int
 		if engine == nil {
@@ -300,6 +483,7 @@ func EvalWorker() error {
 				C.free(unsafe.Pointer(problem))
 			}
 			compiled = map[string]string{}
+			clear(failures)
 		}
 		if engine != nil {
 			if req.Prune {
@@ -310,16 +494,17 @@ func EvalWorker() error {
 				for key := range compiled {
 					if !keep[key] {
 						c := C.CString(key)
-						C.zjs_forget(engine, c)
+						C.zjs_forget(engine, c, 1)
 						C.free(unsafe.Pointer(c))
 						delete(compiled, key)
+						delete(failures, key)
 					}
 				}
 			}
 			signature := req.Generation + "\x00" + req.Code
 			if compiled[req.CacheKey] != signature {
 				key := C.CString(req.CacheKey)
-				C.zjs_forget(engine, key)
+				C.zjs_forget(engine, key, 0)
 				C.free(unsafe.Pointer(key))
 				compiled[req.CacheKey] = signature
 			}
@@ -327,6 +512,7 @@ func EvalWorker() error {
 			var problem *C.char
 			var discard C.int
 			result := C.zjs_eval(engine, key, code, value, &discard, &execution, &problem)
+			clearWorkerRequests()
 			C.free(unsafe.Pointer(code))
 			C.free(unsafe.Pointer(value))
 			C.free(unsafe.Pointer(key))
@@ -345,17 +531,18 @@ func EvalWorker() error {
 			}
 		}
 		if execution == 2 {
-			failures++
+			failures[req.CacheKey]++
 		} else if execution == 1 {
-			failures = 0
+			delete(failures, req.CacheKey)
 		}
 		// The supported native releases test error_count > 3, so the fourth
-		// consecutive call failure invalidates the VM; compilation is separate.
-		if failures > 3 {
-			C.zjs_free(engine)
-			engine = nil
-			clearWorkerRequests()
-			failures = 0
+		// consecutive call failure invalidates the item's scope. Compilation is separate.
+		if failures[req.CacheKey] > 3 {
+			key := C.CString(req.CacheKey)
+			C.zjs_forget(engine, key, 1)
+			C.free(unsafe.Pointer(key))
+			delete(compiled, req.CacheKey)
+			delete(failures, req.CacheKey)
 		}
 		encoded, err := json.Marshal(out)
 		if err != nil {
@@ -375,7 +562,5 @@ func clearWorkerRequests() {
 			C.zhttp_free(request)
 		}
 	}
-	workerRequests = nil
-	workerLogBytes = 0
-	workerLogs = nil
+	clear(workerRequests)
 }

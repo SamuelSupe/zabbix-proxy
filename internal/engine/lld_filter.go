@@ -23,7 +23,7 @@ func discoveryFilter(h *config.Host, f *config.DiscoveryFilter, row map[string]s
 	var missing []string
 	for i, c := range f.Conditions {
 		value, present := row[c.Macro]
-		pattern, e := config.ExpandFilterMacros(c.Value, h.Macros, h.Name, h.SemanticsVersion)
+		pattern, e := config.ExpandFilterMacros(c.Value, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 		if e != nil {
 			return false, e
 		}

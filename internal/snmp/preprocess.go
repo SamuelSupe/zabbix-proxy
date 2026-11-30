@@ -80,9 +80,14 @@ func ParseWalk(text string) ([]WalkValue, error) {
 		} else {
 			end := len(text)
 			for i := 0; i < len(text); i++ {
-				if text[i] == '\n' && (i+1 == len(text) || text[i+1] == '.' && i+2 < len(text) && text[i+2] >= '0' && text[i+2] <= '9') {
-					end = i
-					break
+				if text[i] == '\n' {
+					next, _, _ := strings.Cut(text[i+1:], "\n")
+					if oid, _, ok := strings.Cut(next, "="); ok {
+						if _, err := ResolveOID(strings.TrimSpace(oid)); err == nil {
+							end = i
+							break
+						}
+					}
 				}
 			}
 			value.Value = strings.TrimRight(text[:end], " \r\n")
@@ -103,7 +108,7 @@ func ParseWalk(text string) ([]WalkValue, error) {
 }
 
 func formatValue(value, kind, format string) (string, error) {
-	if kind == "Hex-STRING" && (format == "1" || format == "2") || kind == "BITS" && format == "3" {
+	if kind == "Hex-STRING" && (format == "1" || format == "2" || format == "3") || kind == "BITS" && format == "3" {
 		compact := strings.ReplaceAll(value, " ", "")
 		if format == "3" {
 			if len(compact)%2 != 0 {

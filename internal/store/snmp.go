@@ -66,7 +66,10 @@ func (s *Store) ExpireSNMPReceipts(ctx context.Context, clock int64) error {
 				t.State[key] = nil
 			}
 			if len(t.State) >= 4096 {
-				break
+				if err := s.append(ctx, t); err != nil {
+					return err
+				}
+				t.State = make(map[string]*string)
 			}
 		}
 	}

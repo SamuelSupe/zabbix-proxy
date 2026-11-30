@@ -222,6 +222,10 @@ func readAPIItemPrototypes(ctx context.Context, client *apiClient, rules []strin
 		}
 		extras = append(extras, p)
 	}
+	catalog, err := readPrototypeReferences(ctx, client, extras)
+	if err != nil {
+		return err
+	}
 	for _, p := range extras {
 		t := targets[p.parentID()]
 		master := keys[p.Master]
@@ -236,7 +240,7 @@ func readAPIItemPrototypes(ctx context.Context, client *apiClient, rules []strin
 				return fmt.Errorf("host %s: incomplete API master for item prototype %s", t.host.Name, p.Key)
 			}
 		}
-		iface, valueMap, err := apiPrototypeReferences(ctx, client, t.host, p)
+		iface, valueMap, err := catalog.lookup(t.host, p)
 		if err != nil {
 			return fmt.Errorf("host %s item prototype %s: %w", t.host.Name, p.Key, err)
 		}
@@ -264,19 +268,59 @@ func apiPrototypeMeta(version, method, fields string) *Metadata {
 	return m
 }
 
-func apiPrototypeReferences(ctx context.Context, client *apiClient, host *Host, p apiItemPrototype) (string, *ValueMap, error) {
+type prototypeAPIInterface struct {
+	ID                               string `json:"interfaceid"`
+	Type, IP, DNS, Port, UseIP, Main string
+}
+type prototypeAPIReferences struct {
+	interfaces map[string]prototypeAPIInterface
+	maps       map[string]*ValueMap
+}
+
+func readPrototypeReferences(ctx context.Context, client *apiClient, items []apiItemPrototype) (prototypeAPIReferences, error) {
+	catalog := prototypeAPIReferences{interfaces: make(map[string]prototypeAPIInterface), maps: make(map[string]*ValueMap)}
+	var interfaces, valueMaps []string
+	seenInterfaces, seenMaps := make(map[string]bool), make(map[string]bool)
+	for _, p := range items {
+		if apiNonzero(p.Interface) && !seenInterfaces[p.Interface] {
+			seenInterfaces[p.Interface] = true
+			interfaces = append(interfaces, p.Interface)
+		}
+		if apiNonzero(p.ValueMap) && !seenMaps[p.ValueMap] {
+			seenMaps[p.ValueMap] = true
+			valueMaps = append(valueMaps, p.ValueMap)
+		}
+	}
+	for ids := range slices.Chunk(interfaces, 256) {
+		var rows []prototypeAPIInterface
+		if err := client.call(ctx, "hostinterface.get", map[string]any{"interfaceids": ids, "output": strings.Fields("interfaceid type ip dns port useip main")}, &rows); err != nil {
+			return catalog, err
+		}
+		for _, row := range rows {
+			catalog.interfaces[row.ID] = row
+		}
+	}
+	for ids := range slices.Chunk(valueMaps, 256) {
+		var rows []struct {
+			ID string `json:"valuemapid"`
+			ValueMap
+		}
+		if err := client.call(ctx, "valuemap.get", map[string]any{"valuemapids": ids, "output": []string{"valuemapid", "name"}, "selectMappings": "extend"}, &rows); err != nil {
+			return catalog, err
+		}
+		for _, row := range rows {
+			catalog.maps[row.ID] = &row.ValueMap
+		}
+	}
+	return catalog, nil
+}
+func (c prototypeAPIReferences) lookup(host *Host, p apiItemPrototype) (string, *ValueMap, error) {
 	var iface string
 	if apiNonzero(p.Interface) {
-		var values []struct {
-			Type, IP, DNS, Port, UseIP, Main string
-		}
-		if err := client.call(ctx, "hostinterface.get", map[string]any{"interfaceids": []string{p.Interface}, "output": strings.Fields("type ip dns port useip main")}, &values); err != nil {
-			return "", nil, err
-		}
-		if len(values) != 1 {
+		v, exists := c.interfaces[p.Interface]
+		if !exists {
 			return "", nil, fmt.Errorf("incomplete API interface selection")
 		}
-		v := values[0]
 		// Export assigns its own interface reference. Resolve the native endpoint
 		// against the exported interface, including its primary role.
 		matches := func(ip, dns, address string, useIP, main *bool) bool {
@@ -304,14 +348,11 @@ func apiPrototypeReferences(ctx context.Context, client *apiClient, host *Host, 
 	if !apiNonzero(p.ValueMap) {
 		return iface, nil, nil
 	}
-	var maps []ValueMap
-	if err := client.call(ctx, "valuemap.get", map[string]any{"valuemapids": []string{p.ValueMap}, "output": []string{"name"}, "selectMappings": "extend"}, &maps); err != nil {
-		return "", nil, err
-	}
-	if len(maps) != 1 || maps[0].Name == "" {
+	valueMap := c.maps[p.ValueMap]
+	if valueMap == nil || valueMap.Name == "" {
 		return "", nil, fmt.Errorf("incomplete API value map selection")
 	}
-	return iface, &maps[0], nil
+	return iface, valueMap, nil
 }
 
 func readAPITriggerPrototypes(ctx context.Context, client *apiClient, hosts map[string]string, rules []string, targets map[string]apiPrototypeTarget, scope string) error {

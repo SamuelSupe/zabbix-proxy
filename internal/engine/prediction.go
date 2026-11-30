@@ -144,8 +144,23 @@ func fitPrediction(ts, ys []float64, o predictionOptions) (predictionModel, bool
 		}
 		n := float64(len(xs))
 		det := math.FMA(n, sumSquares, -sum*sum)
-		if det == 0 || math.IsNaN(det) || math.IsInf(det, 0) {
+		if !finiteFloat(det) {
 			return m, false
+		}
+		if det <= n*sumSquares*1e-14 {
+			// Center closely spaced timestamps before fitting the slope.
+			ymean := total / n
+			var variance, covariance float64
+			for i, x := range xs {
+				dx := x - m.center
+				variance = math.FMA(dx, dx, variance)
+				covariance = math.FMA(dx, values[i]-ymean, covariance)
+			}
+			if variance == 0 {
+				return m, false
+			}
+			m.coeff = []float64{ymean, covariance / variance}
+			return m, true
 		}
 		a, b, d := sumSquares/det, -sum/det, n/det
 		m.center = 0
@@ -296,7 +311,11 @@ func (m predictionModel) forecast(now, horizon float64, mode string) float64 {
 		case "linear":
 			return (m.value(now) + m.value(now+horizon)) / 2
 		case "exponential":
-			return (m.value(now+horizon) - m.value(now)) / horizon / b
+			delta := b * horizon
+			if delta == 0 {
+				return m.value(now)
+			}
+			return m.value(now) * math.Expm1(delta) / delta
 		case "logarithmic":
 			return m.value(now+horizon) + b*(math.Log1p(horizon/now)*now/horizon-1)
 		case "power":
@@ -379,7 +398,7 @@ func (m predictionModel) timeleft(now, threshold float64) float64 {
 	}
 	return remaining
 }
-func predictiveValue(fn string, args []string, samples []store.Sample, clock int64, profile string) val {
+func predictiveValue(fn string, args []string, samples []store.Sample, clock, ns int64, profile string) val {
 	limit := math.MaxFloat64
 	if profile == "6.0" {
 		limit = 1e12 - 1e-4
@@ -419,7 +438,7 @@ func predictiveValue(fn string, args []string, samples []store.Sample, clock int
 	if !ok {
 		return num(-1)
 	}
-	now := float64(clock-zero.Clock) - float64(zero.NS+1)/1e9
+	now := float64(clock-zero.Clock) + float64(ns-zero.NS+1)/1e9
 	var result float64
 	if fn == "forecast" {
 		result = model.forecast(now, o.argument, o.mode)

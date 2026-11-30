@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
+	"maps"
 	"sort"
 	"strings"
 
@@ -68,6 +68,47 @@ func SafeKey(s string) string {
 	}
 	return s
 }
+
+// A compiler diagnostic may carry a parameterized key without a structured
+// object. Keep its reason only after a complete parameter list and separator.
+func redactDiagnosticText(s string) string {
+	var out strings.Builder
+	for {
+		start := strings.IndexByte(s, '[')
+		if start < 0 {
+			out.WriteString(s)
+			return out.String()
+		}
+		out.WriteString(s[:start])
+		out.WriteString("[<redacted>]")
+		quoted, depth := false, 1
+		i := start + 1
+		for ; i < len(s) && depth > 0; i++ {
+			switch s[i] {
+			case '\\':
+				if quoted && i+1 < len(s) {
+					i++
+				}
+			case '"':
+				quoted = !quoted
+			case '[':
+				if !quoted {
+					depth++
+				}
+			case ']':
+				if !quoted {
+					depth--
+				}
+			}
+		}
+		tail, _, _ := strings.Cut(s[i:], "[")
+		if depth != 0 || !strings.HasPrefix(tail, ": ") || strings.Contains(tail, "]") {
+			return out.String()
+		}
+		s = s[i:]
+	}
+}
+
 func SafeValue(field string, v any) any {
 	switch field {
 	case "host", "previous_host", "filter", "operations", "status", "sync_correlations", "tls_connect", "tls_accept", "agent_interfaces", "agent_interface", "reload_mode", "listen", "admin", "state_dir", "max_pending", "max_frame", "workers", "mode", "value_type", "delay", "timeout", "history", "enabled", "discover", "severity", "recovery_mode":
@@ -133,7 +174,7 @@ func inventory(c *config.Config) []Object {
 		var item func(config.Item, string, bool)
 		item = func(it config.Item, key string, prototype bool) {
 			kind := "item"
-			_ = config.ExpandItem(&it, h.Macros, h.Name)
+			_ = config.ExpandItem(&it, h.Macros, h.Name, h.MacroPriority)
 			if it.Delay == "" {
 				it.Delay = "60s"
 			}
@@ -155,6 +196,9 @@ func inventory(c *config.Config) []Object {
 				typ = "float"
 			}
 			fields := map[string]any{"mode": mode, "value_type": typ, "delay": it.Delay, "history": it.History, "timeout": it.Timeout, "enabled": config.Active(it.Enabled), "preprocessing_steps": len(it.Preprocessing)}
+			if mode == "icmp" {
+				fields["icmp_interface"] = it.ICMPInterface
+			}
 			if mode == "snmp" || mode == "snmptrap" {
 				fields["snmp_interface"] = it.SNMPInterface
 				fields["snmp_oid"] = SafeKey(it.SNMPOID)
@@ -206,27 +250,40 @@ func capabilities() []Capability {
 		{"inventory", "partial", "All 70 inventory links, local/import/API fields, automatic/manual/disabled modes, display units/value maps and inventory macros in event tags. Updates commit atomically with processing and use configuration generations. Native cache timing and exhaustive configuration combinations remain unqualified.", "Official 6.0.49/7.0.32/7.4.16 inventory oracles; docs/configuration-inventory-20261108.md."},
 		{"macros", "partial", "Context/PCRE2 macros, macro functions with version gates, nearest-template inheritance and file/environment/HashiCorp/CyberArk secret references. Discovered hosts copy only direct owner macros, with prototype macros taking precedence; copied values update on rediscovery. Same-distance conflicts use the smallest numeric source template ID when API/local IDs are available; exports without IDs require an explicit override; complete built-in, escaping and vault qualification remain open.", "Native semantic vectors plus macro, redaction and mock-vault regressions; docs/template-completion-20261107.md."},
 		{"lld", "partial", "Item/trigger/host prototypes, groups, tags/trends overrides, stable identities and lost-resource disable/rediscovery/deletion. Host template/inventory/tag/status/discover overrides and 7.4 flat-export nested discovery prototypes are implemented; nested rows, inherited macros and deletion cascades commit through WAL. Template publication retains discovered graphs, unchanged IDs and problems while refreshing linked-template fields; applied row overrides and copied owner fields wait for rediscovery. Renames with stable prototype IDs retain item/history/problem identities, with separate persisted identities when old names are reused; unlink/relink clears template objects and creates new item generations. Create-status overrides affect new hosts, and rediscovery restores automatic lost disabling. Exhaustive rename/unlink/lifecycle combinations remain incomplete.", "Native 6.0.49/7.0.32/7.4.16 host graphs, macro precedence, template publication and rediscovery comparisons; docs/host-mutations-20261109.md. Stable-ID renames, collision isolation, unlink/relink, nested descendants and override transitions are qualified; exhaustive combinations remain unqualified."},
-		{"preprocessing", "partial", "Implemented operations are listed below, including Prometheus and XML conversion; JavaScript provides HttpRequest, crypto, XML, logging and sleep. JSONPath includes boolean/container filtering and name-suffix chains. Change/throttling caches follow whole-chain errors/discards, configuration generations, restart and version-specific conversion resets. An isolated reusable Duktape worker caches bytecode and preserves globals; invocation function objects are recreated and four consecutive call failures reset the VM as in the fixed native releases. Timeouts kill and replace the worker. Exhaustive helper-object and cache/concurrency combinations remain unqualified.", "Expanded official 6.0.49/7.0.32/7.4.16 differential vectors; docs/template-completion-20261107.md."},
+		{"preprocessing", "partial", "Official MATCHES_REGEX, NOT_MATCHES_REGEX and CHECK_REGEX_ERROR map to the corresponding regex operations listed below. Prometheus and XML conversion are supported; JavaScript provides HttpRequest, crypto, XML, logging and sleep. JSONPath includes boolean/container filtering and name-suffix chains. Change/throttling caches follow whole-chain errors/discards, configuration generations, restart and version-specific conversion resets. An isolated reusable Duktape worker caches bytecode and preserves globals; invocation function objects are recreated and four consecutive call failures reset the VM as in the fixed native releases. Timeouts kill and replace the worker. Exhaustive helper-object and cache/concurrency combinations remain unqualified.", "Expanded official 6.0.49/7.0.32/7.4.16 differential vectors; docs/template-completion-20261107.md."},
 		{"calculated_items", "partial", "Compiled foreach filters/vectors, histograms, hourly persisted trends, calendar/timezone scheduling and exact uint equality/bit operations. forecast/timeleft fits and version-specific numeric limits are implemented. baselinewma/baselinedev use persisted seasonal trends with calendar/ISO-week alignment and missing-period semantics. trendstl decomposition and anomaly rates support native missing-hour fill, optional windows and deviation algorithms. Full typing/parameters and long-window qualification remain incomplete.", "Expanded three-version native calculation/trend vectors; DST, restart and dynamic-selection regressions."},
 		{"triggers", "partial", "Unknown, dependencies, NONE/MULTIPLE, tag-based recovery, durable manual closure and time-driven expressions. Multi-value tags, formatted event-name expression macros, function values and log/time metadata are implemented with version/location gates. Global event correlation supports six native condition types, boolean filters and old/new closure with WAL problem state and recovery output. Complete event macro locations, batch-order equivalence and full lifecycle coverage remain incomplete.", "Three-version native tag-correlation/manual-closure comparison and restart regressions."},
 		{"durability", "partial", "Local WAL with receipt/computation/delivery boundaries. Full 24-hour and host power-loss campaigns remain incomplete.", "SIGKILL, ENOSPC and retry regression harnesses."},
 		{"dataway", "mock_verified", "Numeric metrics, all log values as logging with source/service, text/problem/recovery keyevents, and DataKit-compatible HOST objects on an independent object WAL; at-least-once delivery. Real DataWay waived by user.", "Mock decodes real Protobuf Points in all four categories."},
 		{"snmp", "partial", "SNMP v1/v2c/v3 interfaces, scalar/combined/get/walk/dynamic-index/discovery collection, three SNMP preprocessing operations and Trap/Inform routing. Interface-specific unreachable/unavailable timers, bounded recovery probes, restart persistence and credential/endpoint generations use the shared WAL; full template semantics remain qualified separately.", "Real Net-SNMP authentication/privacy matrix; see docs/snmp.md for current qualification."},
-		{"other_collectors", "out_of_scope", "Collectors other than Agent/SNMP, Server-Proxy protocol, notifications and remote command actions are excluded.", "Product scope extended to SNMP."},
+		{"icmp", "partial", "Agentless reachability, packet loss and average round-trip time on the configured interface using the default icmpping, icmppingloss and icmppingsec keys.", "Official generic network and Cisco IOS templates; scripts/template-migration-qualification.py."},
+		{"other_collectors", "out_of_scope", "Additional simple checks, Server-Proxy protocol, notifications and remote command actions are excluded.", "See the Agent, SNMP and ICMP capability entries."},
 	}
 }
 func redactReport(r *Report, c *config.Config) {
 	secrets := append([]string(nil), c.ResolvedSecrets...)
 	add := func(m map[string]string) {
-		for _, v := range m {
-			if v != "" {
+		for name, v := range m {
+			name = strings.ToUpper(name)
+			if v != "" && (strings.Contains(name, "PASSWORD") || strings.Contains(name, "PASSWD") || strings.Contains(name, "PASSPHRASE") || strings.Contains(name, "SECRET") || strings.Contains(name, "TOKEN") || strings.Contains(name, "PRIVATE_KEY") || strings.Contains(name, "COMMUNITY") || strings.Contains(name, "PSK")) {
 				secrets = append(secrets, v)
+			}
+		}
+	}
+	addFile := func(path string) {
+		if path == "" {
+			return
+		}
+		if b, err := config.ReadRegularFile(path, 65536); err == nil {
+			if value := strings.TrimSpace(string(b)); value != "" {
+				secrets = append(secrets, value)
 			}
 		}
 	}
 	add(c.Macros)
 	for _, h := range c.Hosts {
 		add(h.Macros)
+		addFile(h.PSKFile)
 		for _, s := range h.SNMPInterfaces {
 			for _, value := range []string{s.Community, s.AuthPassphrase, s.PrivPassphrase} {
 				if value != "" {
@@ -234,41 +291,48 @@ func redactReport(r *Report, c *config.Config) {
 				}
 			}
 			for _, path := range []string{s.CommunityFile, s.AuthPassphraseFile, s.PrivPassphraseFile} {
-				if b, e := os.ReadFile(path); e == nil && len(b) < 65536 {
-					if value := strings.TrimSpace(string(b)); value != "" {
-						secrets = append(secrets, value)
-					}
-				}
+				addFile(path)
 			}
 		}
 	}
 	for _, t := range c.Templates {
 		add(t.Macros)
 	}
-	for _, file := range []string{c.Dataway.TokenFile} {
-		if b, e := os.ReadFile(file); e == nil && len(b) <= 65536 {
-			if value := strings.TrimSpace(string(b)); value != "" {
-				secrets = append(secrets, value)
-			}
-		}
-	}
+	addFile(c.Dataway.TokenFile)
 	if c.API != nil {
-		if b, e := os.ReadFile(c.API.TokenFile); e == nil && len(b) <= 65536 {
-			if value := strings.TrimSpace(string(b)); value != "" {
-				secrets = append(secrets, value)
-			}
-		}
+		addFile(c.API.TokenFile)
 	}
 	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
-	scrub := func(s string) string {
-		for _, v := range secrets {
-			s = strings.ReplaceAll(s, v, "<redacted>")
+	replacements := make([]string, 0, 2*len(secrets))
+	seenSecrets := make(map[string]bool, len(secrets))
+	for _, value := range secrets {
+		if value != "" && !seenSecrets[value] {
+			replacements = append(replacements, value, "<redacted>")
+			seenSecrets[value] = true
 		}
-		return SafeKey(s)
+	}
+	scrub := strings.NewReplacer(replacements...).Replace
+	// Use the full structured key, including quoted or nested brackets. Guessed
+	// closing brackets in free-form errors can expose part of a parameter.
+	keys := make(map[string]string)
+	for _, d := range r.Diagnostics {
+		if strings.Contains(d.Object, "[") {
+			keys[d.Message] = d.Object
+		}
 	}
 	for i := range r.Diagnostics {
-		r.Diagnostics[i].Message = scrub(r.Diagnostics[i].Message)
-		r.Diagnostics[i].Object = scrub(r.Diagnostics[i].Object)
+		d := &r.Diagnostics[i]
+		parts := []string{d.Message}
+		key := keys[d.Message]
+		if key != "" {
+			parts = strings.Split(d.Message, key)
+		}
+		for j, part := range parts {
+			parts[j] = redactDiagnosticText(part)
+		}
+		message := strings.Join(parts, SafeKey(key))
+		d.Message = scrub(message)
+		d.Object = scrub(SafeKey(d.Object))
 	}
 }
 func Prepare(ctx context.Context, path string, current ...*config.Snapshot) *Candidate {
@@ -282,6 +346,10 @@ func Prepare(ctx context.Context, path string, current ...*config.Snapshot) *Can
 	return PrepareConfig(ctx, c, current...)
 }
 func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Snapshot) *Candidate {
+	local := *c
+	local.Files = maps.Clone(c.Files)
+	local.ResolvedSecrets = nil
+	c = &local
 	r := Report{SchemaVersion: 1, View: "candidate", Status: "blocked", Counts: map[string]int{}, Capabilities: capabilities(), Preprocessing: engine.PreprocessingTypes(), Functions: engine.ExpressionFunctions(), Diagnostics: []config.Diagnostic{}, Objects: []Object{}, GraphValidation: "not_run"}
 	out := &Candidate{Local: c, Report: r}
 	out.Report.Sources = c.Sources
@@ -297,7 +365,8 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 	for _, o := range out.Report.Objects {
 		out.Report.Counts[o.Kind]++
 	}
-	out.Report.Diagnostics = append(out.Report.Diagnostics, engine.CheckConfiguration(merged, current...)...)
+	diagnostics, snapshot := engine.CheckConfiguration(merged, current...)
+	out.Report.Diagnostics = append(out.Report.Diagnostics, diagnostics...)
 	for _, d := range out.Report.Diagnostics {
 		if d.Code == "discovery_collision" || d.Code == "projected_graph_invalid" {
 			out.Report.GraphValidation = "failed"
@@ -305,19 +374,8 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 	}
 
 	if len(out.Report.Diagnostics) == 0 {
-		out.Snapshot, err = merged.Compile()
-		if err == nil {
-			projected := out.Snapshot
-			if len(current) > 0 && current[0] != nil {
-				projected, _, err = config.ProjectConfiguration(current[0], out.Snapshot)
-			}
-			if err == nil {
-				err = engine.Validate(projected)
-			}
-		}
-		if err == nil {
-			err = merged.Unchanged()
-		}
+		out.Snapshot = snapshot
+		err = merged.Unchanged()
 		if err == nil {
 			out.Report.Status = "ready"
 			out.Report.GraphValidation = "passed"

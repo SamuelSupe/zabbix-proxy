@@ -57,6 +57,9 @@ type DiscoveredHostUpdate struct {
 // host moving away is available, including cycles. Conflicts retain the prior
 // name of existing instances and do not block unrelated rows.
 func ReconcileDiscoveredHosts(hosts, fresh []Host) ([]DiscoveredHostUpdate, []error) {
+	if len(fresh) == 0 {
+		return nil, nil
+	}
 	indices := make([]int, len(fresh))
 	active := make([]bool, len(fresh))
 	claimed := map[int]bool{}
@@ -129,11 +132,17 @@ func ReconcileDiscoveredHosts(hosts, fresh []Host) ([]DiscoveredHostUpdate, []er
 		}
 	}
 	var result []DiscoveredHostUpdate
+	renames := map[string]string{}
+	for i, next := range fresh {
+		if active[i] && indices[i] >= 0 && hosts[indices[i]].Name != next.Name {
+			renames[hosts[indices[i]].Name] = next.Name
+		}
+	}
 	for i := range fresh {
 		if !active[i] {
 			continue
 		}
-		merged, err := mergeDiscoveredHost(hosts, indices[i], fresh[i])
+		merged, err := mergeDiscoveredHost(hosts, indices[i], fresh[i], renames)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -155,7 +164,7 @@ func ReconcileDiscoveredHost(hosts []Host, fresh Host) (int, *Host, error) {
 	return updates[0].Index, &updates[0].Host, err
 }
 
-func mergeDiscoveredHost(hosts []Host, found int, fresh Host) (Host, error) {
+func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string]string) (Host, error) {
 	if found < 0 {
 		return fresh, nil
 	}
@@ -167,12 +176,15 @@ func mergeDiscoveredHost(hosts []Host, found int, fresh Host) (Host, error) {
 	if err != nil {
 		return Host{}, err
 	}
-	if err = json.Unmarshal(body, &old); err != nil {
+	var detached Host
+	if err = json.Unmarshal(body, &detached); err != nil {
 		return Host{}, err
 	}
-	priorName := old.Name
+	old = detached
 	old.Name = fresh.Name
-	rebindHost(&old, priorName, fresh.Name)
+	prior := []Host{old}
+	RebindHostReferences(prior, renames)
+	old = prior[0]
 	return RefreshDiscoveredHost(old, fresh)
 }
 

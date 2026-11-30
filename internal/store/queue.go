@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,7 +22,9 @@ func (s *Store) Accept(ctx context.Context, snap *config.Snapshot, host, session
 // AcceptAgent rejects checks outside active collection using the committed
 // admission index. The gateway must authenticate the host before calling it.
 func (s *Store) AcceptAgent(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, error) {
-	return s.accept(ctx, snap, host, session, values, nil, "", nil, true)
+	request := &agentAdmission{ctx: ctx, snap: snap, host: host, session: session, values: values}
+	s.enqueueAgentAdmission(request)
+	return request.accepted, request.failed, request.err
 }
 
 // AcceptCollected commits observations, interface state and an optional Inform
@@ -34,6 +39,10 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 	if e := s.ready(ctx); e != nil {
 		return 0, 0, e
 	}
+	return s.acceptLocked(ctx, snap, host, session, values, updates, receipt, observation, activeOnly, nil)
+}
+
+func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value, updates map[string]string, receipt string, observation *passiveObservation, activeOnly bool, group *agentAdmissionGroup) (int, int, error) {
 	receiptKey := "snmp:receipt:" + identityKey(host, receipt)
 	if receipt != "" {
 		until, _ := strconv.ParseInt(s.data.State[receiptKey], 10, 64)
@@ -68,18 +77,31 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 		}
 	}
 	for key, value := range updates {
+		if value == "" {
+			t.State[key] = nil
+			continue
+		}
 		v := value
 		t.State[key] = &v
 	}
 	accepted, failed := 0, 0
 	pending := len(s.data.Inbox) + len(s.data.Outbox)
+	nextInput := s.data.NextInput
+	if group != nil {
+		pending += len(group.tx.Inputs)
+		nextInput += int64(len(group.tx.Inputs))
+	}
 	var received receiptIDs
 	var seen map[uint64]bool
+	var groupSeen map[uint64]bool
 	if session != "" {
 		key := identityKey(config.HostIdentity(admitted.hosts[host].agent), session)
 		received = s.data.AgentReceipts[key]
+		if group != nil {
+			groupSeen = group.seen[key]
+		}
 		seen = make(map[uint64]bool, len(values))
-		t.Receipt = &agentReceipt{Session: key}
+		t.Receipt = &agentReceipt{Session: key, Observed: time.Now().Unix()}
 	}
 	for _, v := range values {
 		if v.Host != "" && v.Host != host {
@@ -103,7 +125,7 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 		}
 		deduplicate := t.Receipt != nil && v.ID > 0
 		if deduplicate {
-			if received.contains(v.ID) || seen[v.ID] {
+			if received.contains(v.ID) || seen[v.ID] || groupSeen[v.ID] {
 				accepted++
 				continue
 			}
@@ -115,9 +137,12 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 			t.Receipt.IDs = append(t.Receipt.IDs, v.ID)
 			seen[v.ID] = true
 		}
-		t.Inputs = append(t.Inputs, Input{ID: s.data.NextInput + int64(len(t.Inputs)) + 1, Revision: admitted.revision, Host: host, ItemID: v.ItemID, Value: v})
+		t.Inputs = append(t.Inputs, Input{ID: nextInput + int64(len(t.Inputs)) + 1, Revision: admitted.revision, Host: host, ItemID: v.ItemID, Value: v})
 		if v.LastLogSize != nil || v.Mtime != nil {
 			c, ok := t.Cursors[v.ItemID]
+			if !ok && group != nil {
+				c, ok = group.tx.Cursors[v.ItemID]
+			}
 			if !ok {
 				c = s.data.Cursors[v.ItemID]
 			}
@@ -132,18 +157,26 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 		accepted++
 		pending++
 	}
-	if accepted > 0 {
-		t.Hosts = map[string]map[string]int64{host: {"last_data": time.Now().Unix()}}
+	if receipt != "" && failed != 0 {
+		return 0, len(values), nil
 	}
-	if receipt != "" && failed == 0 {
+	if len(t.Inputs) > 0 {
+		identity := config.HostIdentity(admitted.hosts[host].agent)
+		t.Hosts = map[string]map[string]int64{identity: {"last_data": time.Now().Unix()}}
+	}
+	if receipt != "" {
 		until := strconv.FormatInt(time.Now().Unix()+300, 10)
 		t.State[receiptKey] = &until
 	}
-	if len(t.Inputs) == 0 && accepted == 0 && len(t.State) == 0 {
+	if len(t.Inputs) == 0 && len(t.State) == 0 {
 		return accepted, failed, nil
 	}
 	if t.Receipt != nil && len(t.Receipt.IDs) == 0 {
 		t.Receipt = nil
+	}
+	if group != nil {
+		group.add(t)
+		return accepted, failed, nil
 	}
 	if e = s.append(ctx, t); e != nil {
 		return 0, 0, e
@@ -270,8 +303,11 @@ func (s *Store) stageComputation(t *transaction, in *Input, r Result) error {
 				continue
 			}
 		}
-		v := v
-		t.State[k] = &v
+		if v == "" {
+			t.State[k] = nil
+		} else {
+			t.State[k] = &v
+		}
 	}
 	if s.data.State["timer:queued"] == strconv.FormatInt(in.ID, 10) {
 		t.State["timer:queued"] = nil
@@ -293,10 +329,25 @@ func (s *Store) stageComputation(t *transaction, in *Input, r Result) error {
 func (s *Store) State(ctx context.Context, key string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.ready(ctx); e != nil {
+	if e := s.readyRead(ctx); e != nil {
 		return "", e
 	}
 	return s.data.State[key], nil
+}
+
+func (s *Store) StateValues(ctx context.Context, keys, values []string) error {
+	if len(values) != len(keys) {
+		return fmt.Errorf("state value destination has incorrect length")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readyRead(ctx); err != nil {
+		return err
+	}
+	for i, key := range keys {
+		values[i] = s.data.State[key]
+	}
+	return nil
 }
 func (s *Store) History(ctx context.Context, item, since int64, limit int) ([]Sample, error) {
 	return s.history(ctx, item, since, 1<<63-1, 999999999, limit)
@@ -309,7 +360,7 @@ func (v Sample) InPeriod(since, end, ns int64) bool {
 func (s *Store) HasHistoryInPeriod(ctx context.Context, item, since, end, ns int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return false, err
 	}
 	rows := s.data.History[item]
@@ -322,41 +373,56 @@ func (s *Store) HasHistoryInPeriod(ctx context.Context, item, since, end, ns int
 func (s *Store) HistoryAt(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
 	return s.history(ctx, item, since, until, ns, limit)
 }
-func (s *Store) history(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
+func (s *Store) history(ctx context.Context, item, since, until, ns int64, limit int) (_ []Sample, err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e := s.ready(ctx); e != nil {
-		return nil, e
+	if err := s.readyRead(ctx); err != nil || limit == 0 {
+		s.mu.Unlock()
+		return nil, err
 	}
-	if limit == 0 {
-		return nil, nil
-	}
-	refs := s.data.History[item]
-	start := sort.Search(len(refs), func(i int) bool { return refs[i].Clock >= since })
-	end := sort.Search(len(refs), func(i int) bool { return refs[i].Clock > until || refs[i].Clock == until && refs[i].NS > ns })
+	indexed := s.data.History[item]
+	start := sort.Search(len(indexed), func(i int) bool { return indexed[i].Clock >= since })
+	end := sort.Search(len(indexed), func(i int) bool { return indexed[i].Clock > until || indexed[i].Clock == until && indexed[i].NS > ns })
 	if end <= start {
+		s.mu.Unlock()
 		return nil, nil
 	}
 	if limit > 0 && end-start > limit {
 		start = end - limit
 	}
-	cache := map[recordRef]transaction{}
-	var result []Sample
-	for i := end - 1; i >= start; i-- {
-		ref := refs[i]
-		t, ok := cache[ref.Ref.Record]
-		if !ok {
-			var e error
-			t, e = s.read(ref.Ref.Record)
-			if e != nil {
-				return nil, e
+	refs := slices.Clone(indexed[start:end])
+	s.readerLifetime.RLock()
+	s.mu.Unlock()
+	defer func() {
+		s.readerLifetime.RUnlock()
+		if err != nil && ctx.Err() == nil {
+			s.mu.Lock()
+			err = s.readFailure(err)
+			s.mu.Unlock()
+		}
+	}()
+	var record recordRef
+	var cached transaction
+	result := make([]Sample, 0, min(len(refs), 256))
+	for i := len(refs) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		row := refs[i]
+		if record != row.Ref.Record {
+			cached, err = s.readPinned(row.Ref.Record)
+			if err != nil {
+				return nil, err
 			}
-			cache[ref.Ref.Record] = t
+			record = row.Ref.Record
 		}
-		if ref.Ref.Index < 0 || ref.Ref.Index >= len(t.History) {
-			return nil, s.readFailure(fmt.Errorf("invalid history reference"))
+		if row.Ref.Index < 0 || row.Ref.Index >= len(cached.History) {
+			return nil, fmt.Errorf("invalid history reference")
 		}
-		result = append(result, t.History[ref.Ref.Index])
+		sample := cached.History[row.Ref.Index]
+		if sample.ItemID != item || sample.Clock != row.Clock || sample.NS != row.NS {
+			return nil, fmt.Errorf("history WAL sample does not match its index")
+		}
+		result = append(result, sample)
 	}
 	return result, nil
 }
@@ -386,69 +452,137 @@ func (h historyRef) order() (uint64, int) {
 // A larger single point is sent alone; splitting its bytes would corrupt Protobuf.
 const maxBatchBytes = 8 << 20
 
-func (s *Store) Batch(ctx context.Context, category string, limit int) (Batch, error) {
+const MaxDeliveryBackoff = 15 * time.Minute
+
+// Observe before reading the queue so a commit between the read and wait
+// cannot leave the caller asleep with available work.
+func (s *Store) InboxChanged() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var batch Batch
-	if err := s.ready(ctx); err != nil {
-		return batch, err
+	if s.inboxChanged == nil {
+		s.inboxChanged = make(chan struct{})
 	}
+	return s.inboxChanged
+}
+
+func (s *Store) DeliveryChanged(category string) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deliveryChanged == nil {
+		s.deliveryChanged = make(map[string]chan struct{})
+	}
+	if s.deliveryChanged[category] == nil {
+		s.deliveryChanged[category] = make(chan struct{})
+	}
+	return s.deliveryChanged[category]
+}
+
+func (s *Store) signalDelivery(category string) {
+	if ch := s.deliveryChanged[category]; ch != nil {
+		close(ch)
+		delete(s.deliveryChanged, category)
+	}
+}
+
+func (s *Store) Batch(ctx context.Context, category string, limit int) (batch Batch, err error) {
+	return s.BatchExcept(ctx, category, limit, nil)
+}
+
+// BatchExcept keeps reserved IDs and their streams behind the in-flight batch.
+func (s *Store) BatchExcept(ctx context.Context, category string, limit int, reserved []int64) (batch Batch, err error) {
 	if limit < 1 {
 		return batch, fmt.Errorf("batch limit must be positive")
 	}
+	s.mu.Lock()
+	if err = s.readyRead(ctx); err != nil {
+		s.mu.Unlock()
+		return batch, err
+	}
+	type selection struct {
+		id int64
+		delivery
+	}
+	selected := make([]selection, 0, min(limit, 1000))
 	blocked := map[string]bool{}
-	var cachedRef recordRef
-	var cached transaction
 	now := time.Now().Unix()
+	estimated := 0
 	for _, id := range s.outputIDs(category) {
-		if len(batch.IDs) >= limit {
+		if len(selected) >= limit {
 			break
 		}
 		v, ok := s.data.Outbox[id]
 		if !ok {
 			continue
 		}
-		if v.Stream != "" && blocked[v.Stream] {
-			continue
-		}
-		if v.Failed || v.Next > now {
+		if _, busy := slices.BinarySearch(reserved, id); busy {
 			if v.Stream != "" {
 				blocked[v.Stream] = true
 			}
 			continue
 		}
-		if len(batch.IDs) > 0 && v.PayloadBytes > maxBatchBytes-len(batch.Payload) {
+		if v.Stream != "" && blocked[v.Stream] {
+			continue
+		}
+		// Older versions could persist a Retry-After hundreds of years away.
+		if v.Failed || v.Next > now && v.Next-now <= int64(MaxDeliveryBackoff/time.Second) {
+			if !v.Failed {
+				next := time.Unix(v.Next, 0)
+				if batch.NextAttempt.IsZero() || next.Before(batch.NextAttempt) {
+					batch.NextAttempt = next
+				}
+			}
+			if v.Stream != "" {
+				blocked[v.Stream] = true
+			}
+			continue
+		}
+		if len(selected) != 0 && v.PayloadBytes > maxBatchBytes-estimated {
 			break
 		}
+		selected = append(selected, selection{id, v})
+		estimated += v.PayloadBytes
+	}
+	if len(selected) == 0 {
+		s.mu.Unlock()
+		return batch, nil
+	}
+	s.readerLifetime.RLock()
+	s.mu.Unlock()
+	defer func() {
+		s.readerLifetime.RUnlock()
+		if err != nil && ctx.Err() == nil {
+			s.mu.Lock()
+			err = s.readFailure(err)
+			s.mu.Unlock()
+		}
+	}()
+	var cachedRef recordRef
+	var cached transaction
+	for _, v := range selected {
+		if err := ctx.Err(); err != nil {
+			return batch, err
+		}
 		if v.Ref.Record != cachedRef {
-			var err error
-			cached, err = s.read(v.Ref.Record)
+			cached, err = s.readPinned(v.Ref.Record)
 			if err != nil {
 				return batch, err
 			}
 			cachedRef = v.Ref.Record
 		}
-		if v.Ref.Index < 0 || v.Ref.Index >= len(cached.Outputs) || cached.Outputs[v.Ref.Index].ID != id {
-			return batch, s.readFailure(fmt.Errorf("invalid outbox reference"))
+		if v.Ref.Index < 0 || v.Ref.Index >= len(cached.Outputs) || cached.Outputs[v.Ref.Index].ID != v.id {
+			return batch, fmt.Errorf("invalid outbox reference")
 		}
 		payload := cached.Outputs[v.Ref.Index].Payload
-		// Version-1 checkpoints written before byte accounting have no size hint.
-		// Derive it from the immutable payload without changing delivery state.
-		if v.PayloadBytes != len(payload) {
-			v.PayloadBytes = len(payload)
-			s.data.Outbox[id] = v
-		}
-		if len(batch.IDs) > 0 && len(payload) > maxBatchBytes-len(batch.Payload) {
+		if len(batch.IDs) != 0 && len(payload) > maxBatchBytes-len(batch.Payload) {
 			break
 		}
-		batch.IDs = append(batch.IDs, id)
+		batch.IDs = append(batch.IDs, v.id)
 		batch.Payload = append(batch.Payload, payload...)
-		if v.Attempts > batch.Attempts {
-			batch.Attempts = v.Attempts
-		}
+		batch.Attempts = max(batch.Attempts, v.Attempts)
 	}
 	return batch, nil
 }
+
 func (s *Store) updateBatch(ctx context.Context, ids []int64, action string, next int64, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -471,10 +605,37 @@ func (s *Store) Delivered(ctx context.Context, ids []int64) error {
 	return s.updateBatch(ctx, ids, "delivered", 0, "")
 }
 func (s *Store) Retry(ctx context.Context, ids []int64, delay time.Duration, reason string) error {
-	return s.updateBatch(ctx, ids, "retry", time.Now().Add(delay).Unix(), reason)
+	return s.updateBatch(ctx, ids, "retry", time.Now().Add(min(delay, MaxDeliveryBackoff)).Unix(), reason)
 }
 func (s *Store) Fail(ctx context.Context, ids []int64, reason string) error {
 	return s.updateBatch(ctx, ids, "failed", 0, reason)
+}
+
+func (s *Store) ResetDeliveryBackoff(ctx context.Context, category string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	const batchSize = 1024
+	var updates []deliveryUpdate
+	for _, id := range s.outputIDs(category) {
+		v, ok := s.data.Outbox[id]
+		if !ok || v.Failed || v.Next == 0 && v.Attempts == 0 {
+			continue
+		}
+		updates = append(updates, deliveryUpdate{ID: id, Action: "replay"})
+		if len(updates) == batchSize {
+			if err := s.appendDelivery(ctx, updates); err != nil {
+				return err
+			}
+			updates = updates[:0]
+		}
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	return s.appendDelivery(ctx, updates)
 }
 func (s *Store) Replay(ctx context.Context) error {
 	s.mu.Lock()
@@ -526,55 +687,36 @@ func (s *Store) Cursors(ctx context.Context, ids []int64) (map[int64]LogCursor, 
 	return result, nil
 }
 func (s *Store) Touch(ctx context.Context, host, what string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if what != "last_config" && what != "last_heartbeat" {
 		return fmt.Errorf("invalid host status field")
 	}
-	if snap, err := s.activeView(); err == nil {
-		for _, h := range snap.Hosts {
-			if h.Name == host {
-				host = config.HostIdentity(h)
-				break
-			}
-		}
-	}
-	return s.append(ctx, transaction{Hosts: map[string]map[string]int64{host: {what: time.Now().Unix()}}})
+	request := &agentAdmission{ctx: ctx, host: host, statusField: what}
+	s.enqueueAgentAdmission(request)
+	return request.err
 }
 
 func (s *Store) Heartbeat(ctx context.Context, host string, frequency int) error {
 	if frequency < 1 || frequency > 3600 {
 		return fmt.Errorf("invalid heartbeat frequency")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
-		return err
-	}
-	if snap, err := s.activeView(); err == nil {
-		for _, h := range snap.Hosts {
-			if h.Name == host {
-				host = config.HostIdentity(h)
-				break
-			}
-		}
-	}
-	return s.append(ctx, transaction{Hosts: map[string]map[string]int64{host: {"last_heartbeat": time.Now().Unix(), "heartbeat_freq": int64(frequency)}}})
+	request := &agentAdmission{ctx: ctx, host: host, statusField: "last_heartbeat", frequency: int64(frequency)}
+	s.enqueueAgentAdmission(request)
+	return request.err
 }
 func (s *Store) Status(ctx context.Context) (map[string]int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.ready(ctx); e != nil {
+	if e := s.readyRead(ctx); e != nil {
 		return nil, e
 	}
 	status := map[string]int64{
 		"inbox": int64(len(s.data.Inbox)), "outbox": int64(len(s.data.Outbox)) - s.failedCount,
 		"failed": s.failedCount, "history": s.historyCount, "revision": s.data.Revision,
-		"wal_sequence": int64(s.sequence), "wal_checkpoint_sequence": int64(s.checkpointSequence),
+		"wal_sequence": int64(s.data.Sequence), "wal_checkpoint_sequence": int64(s.checkpointSequence),
 	}
 	for _, category := range outputCategories {
 		status["outbox_"+category], status["failed_"+category] = 0, 0
-		status["wal_"+category+"_sequence"] = int64(s.channels[category].sequence)
+		status["wal_"+category+"_sequence"] = int64(s.channels[category].committed)
 	}
 	for category, q := range s.outboxOrder {
 		status["outbox_"+category], status["failed_"+category] = q.pending, q.failed
@@ -645,13 +787,30 @@ func (s *Store) Prune(ctx context.Context, snap *config.Snapshot) error {
 	if err != nil {
 		return err
 	}
-	t.Maintenance = true
-	if e := s.append(ctx, t); e != nil {
-		return e
+	changed := len(t.Prune)+len(t.State)+len(t.Retention)+len(t.DropSnapshots)+len(t.Seen)+
+		len(t.Identity)+len(t.Hosts)+len(t.DropReceipts)+len(t.DropCursors) != 0
+	if changed {
+		t.Maintenance = true
+		if e := s.append(ctx, t); e != nil {
+			return e
+		}
 	}
-	if e := s.compactHistory(); e != nil {
-		s.fault = e
-		return e
+	moved, err := s.compactHistory(ctx)
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, os.ErrClosed) || errors.Is(err, ErrReplicaUnavailable) {
+			return err
+		}
+		return s.readFailure(err)
+	}
+	if !changed {
+		if !moved {
+			return nil
+		}
+		if s.replica != nil {
+			if e := s.append(ctx, transaction{Maintenance: true}); e != nil {
+				return e
+			}
+		}
 	}
 	return s.checkpointLocked(ctx)
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gosnmp/gosnmp"
 	"zabbix-proxy/internal/config"
@@ -103,10 +104,25 @@ func TestRealNetSNMPTrapSecurityMatrixAndRouting(t *testing.T) {
 	}
 	var hosts []config.Host
 	for _, c := range cases {
+		if c.host.Name == "user_SHA256" {
+			c.host.StateIdentity = "host/stable-trap-source"
+		}
 		hosts = append(hosts, c.host)
 	}
 	g, stop := snmpReceiver(t, hosts, 10000)
 	defer stop()
+	ctx := t.Context()
+	security := &gosnmp.UsmSecurityParameters{UserName: "user_SHA256", AuthoritativeEngineID: "\x80\x00\x00\x00\x01\x02\x03\x04\x05\x06"}
+	legacyClock := trapClockKey("user_SHA256", security)
+	stableClock := trapClockKey("host/stable-trap-source", security)
+	snapshot, err := g.Store.Snapshot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"Boots":5,"Clock":100,"Observed":%d}`, time.Now().Unix())
+	if _, _, err := g.Store.AcceptCollected(ctx, snapshot, "user_SHA256", nil, map[string]string{legacyClock: raw}, ""); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	for _, tc := range cases {
 		t.Run(tc.host.Name, func(t *testing.T) {
@@ -124,6 +140,16 @@ func TestRealNetSNMPTrapSecurityMatrixAndRouting(t *testing.T) {
 				t.Fatalf("net-snmp sender: %v %s", e, out)
 			}
 			waitConfiguration(t, func() bool { status, _ := g.Store.Status(context.Background()); return status["inbox"] == 1 })
+			if tc.host.Name == "user_SHA256" {
+				stable, err := g.Store.State(ctx, stableClock)
+				if err != nil || !strings.Contains(stable, "host/stable-trap-source") {
+					t.Fatal("trap clock was not transferred to the stable identity", stable, err)
+				}
+				legacy, err := g.Store.State(ctx, legacyClock)
+				if err != nil || legacy != "" {
+					t.Fatal("legacy trap clock survived its transfer", legacy, err)
+				}
+			}
 			in, e := g.Store.Next(context.Background())
 			if e != nil || in.Host != tc.host.Name || in.Value.Value == nil || !strings.Contains(*in.Value.Value, "security-matrix") {
 				t.Fatal(in, e)

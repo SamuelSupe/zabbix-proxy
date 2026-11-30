@@ -5,7 +5,6 @@ import (
 	"context"
 	"github.com/GuanceCloud/cliutils/point"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -91,7 +90,8 @@ func TestRetryAfterDatesAndOverflowThroughResponseBoundary(t *testing.T) {
 	}{
 		{"2", 2 * time.Second, 2 * time.Second},
 		{time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat), 90 * time.Second, 2 * time.Minute},
-		{"999999999999999999999999999999", time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)},
+		{"999999999999999999999999999999", store.MaxDeliveryBackoff, store.MaxDeliveryBackoff},
+		{time.Now().Add(24 * time.Hour).UTC().Format(http.TimeFormat), store.MaxDeliveryBackoff, store.MaxDeliveryBackoff},
 		{"invalid", 0, 0},
 	} {
 		t.Run(tc.header, func(t *testing.T) {
@@ -162,7 +162,7 @@ func TestProbeWritesRealPointsWithoutChangingDestination(t *testing.T) {
 }
 
 func TestDestinationFailurePausesBacklogWithoutDeletingIt(t *testing.T) {
-	for _, code := range []int{401, 503} {
+	for _, code := range []int{401, 404, 405, 503} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			ctx := context.Background()
 			var calls atomic.Int64
@@ -206,6 +206,80 @@ func TestDestinationFailurePausesBacklogWithoutDeletingIt(t *testing.T) {
 				t.Fatal(status, e)
 			}
 		})
+	}
+}
+
+func TestIndependentMetricBatchesCanBeInFlightTogether(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	both := make(chan struct{})
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	token := filepath.Join(dir, "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(filepath.Join(dir, "state"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snap := &config.Snapshot{Hash: "pipeline", Hosts: []config.Host{{Name: "h", Items: []config.Item{{Key: "k"}}}}}
+	if err = s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	raw := "1"
+	if _, _, err := s.Accept(ctx, snap, "h", "", []wire.Value{{Key: "k", Value: &raw}}); err != nil {
+		t.Fatal(err)
+	}
+	input, err := s.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outputs []store.Output
+	for i := range 4 {
+		outputs = append(outputs, store.Output{Category: "metric", Payload: []byte{byte('a' + i)}})
+	}
+	if err = s.Commit(ctx, input, store.Result{Outputs: outputs}); err != nil {
+		t.Fatal(err)
+	}
+	sender := New(s, config.Dataway{URL: upstream.URL, TokenFile: token, Batch: 2})
+	result := make(chan error, 1)
+	go func() { result <- sender.Run(ctx, "metric") }()
+	defer func() {
+		cancel()
+		if err := <-result; err != nil {
+			t.Error(err)
+		}
+	}()
+	for {
+		changed := s.DeliveryChanged("metric")
+		status, err := s.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status["outbox_metric"] == 0 {
+			break
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatal("two independent batches did not complete", ctx.Err())
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("expected two independent requests", calls.Load())
 	}
 }
 

@@ -19,6 +19,12 @@ type admissionVersion struct {
 	availability     config.AgentAvailability
 	revision         int64
 	hosts            map[string]admissionHost
+	pollKeys         map[string]pollAvailabilityKey
+}
+
+type pollAvailabilityKey struct {
+	current, legacy, raw string
+	state                PassiveAvailability
 }
 
 func (s *Store) admission(revision int64) (*admissionVersion, error) {
@@ -46,7 +52,7 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := admissionVersion{snmpAvailability: snap.SNMPAvailability, availability: snap.AgentAvailability, revision: revision, hosts: map[string]admissionHost{}}
+	v := admissionVersion{snmpAvailability: snap.SNMPAvailability, availability: snap.AgentAvailability, revision: revision, hosts: map[string]admissionHost{}, pollKeys: map[string]pollAvailabilityKey{}}
 	for _, h := range snap.Hosts {
 		if !config.Active(h.Enabled) {
 			continue
@@ -64,6 +70,10 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 				}
 				host.passive[it.ID] = a
 				host.agentEpoch[a.ID] = passiveEpoch(snap, h, a)
+				slot := "agent\x00" + h.Name + "\x00" + a.ID
+				if _, exists := v.pollKeys[slot]; !exists {
+					v.pollKeys[slot] = pollAvailabilityKey{current: passiveKey(h, a, host.agentEpoch[a.ID]), state: PassiveAvailability{Available: 2}}
+				}
 			}
 			if it.Mode == "snmp" {
 				a, err := config.SNMPForItem(h, it)
@@ -72,6 +82,14 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 				}
 				host.snmp[it.ID] = a
 				host.snmpEpoch[a.ID] = snmpEpoch(snap, h, a)
+				slot := "snmp\x00" + h.Name + "\x00" + a.ID
+				if _, exists := v.pollKeys[slot]; !exists {
+					key := pollAvailabilityKey{current: snmpStateKey(h, a, host.snmpEpoch[a.ID]), state: PassiveAvailability{Available: 2}}
+					if host.snmpEpoch[a.ID] == 0 {
+						key.legacy = SNMPAvailabilityKey(config.HostIdentity(h), a.ID)
+					}
+					v.pollKeys[slot] = key
+				}
 			}
 
 			host.keys[it.Key] = it.ID
@@ -103,6 +121,7 @@ func (s *Store) rebuildIndexes() {
 	s.outboxOrder = map[string]*outputIndex{}
 	s.failedCount = 0
 	s.historyCount = 0
+	s.historySegments = make(map[uint64]historySegmentUsage)
 	for id, v := range s.data.Outbox {
 		q := s.outboxOrder[v.Category]
 		if q == nil {
@@ -122,6 +141,9 @@ func (s *Store) rebuildIndexes() {
 	}
 	for _, rows := range s.data.History {
 		s.historyCount += int64(len(rows))
+		for _, row := range rows {
+			s.trackHistorySegment(row, 1)
+		}
 		less := func(i, j int) bool { return historyNewer(rows[j], rows[i]) }
 		if !sort.SliceIsSorted(rows, less) {
 			sort.Slice(rows, less)
@@ -130,6 +152,7 @@ func (s *Store) rebuildIndexes() {
 }
 
 func (s *Store) addHistory(item int64, ref historyRef) {
+	s.trackHistorySegment(ref, 1)
 	rows := s.data.History[item]
 	if len(rows) == 0 || !historyNewer(rows[len(rows)-1], ref) {
 		s.data.History[item] = append(rows, ref)

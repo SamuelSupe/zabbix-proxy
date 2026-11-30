@@ -19,7 +19,7 @@ grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
 ```sh
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl libssl3 libcurl4 libpcre2-8-0 \
-  libxml2 libduktape207 libsnmp40
+  libxml2 libduktape207 libsnmp40 iputils-ping
 getent passwd zabbix-proxy >/dev/null || sudo useradd --system --user-group \
   --home-dir /var/lib/zabbix-proxy --shell /usr/sbin/nologin zabbix-proxy
 
@@ -27,6 +27,8 @@ sudo install -m 0755 bin/zabbix-proxy /usr/local/bin/zabbix-proxy
 sudo install -m 0644 deploy/zabbix-proxy.service /etc/systemd/system/
 /usr/local/bin/zabbix-proxy version
 ```
+
+使用网络模板时，服务进程需要有权发送 ICMP Echo。随包 systemd 单元使用非特权账户并启用 `NoNewPrivileges`。用 `id -g zabbix-proxy` 和 `sysctl net.ipv4.ping_group_range` 核对服务组在允许范围内，再以该账户执行 `ping -n -c 1 127.0.0.1`。项目镜像使用无文件特权的 `ping`。容器可清空全部 capabilities，并将上述允许范围限于实际运行服务的组。
 
 在首次安装时初始化配置。升级时继续使用已有配置和凭据。
 
@@ -61,7 +63,7 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 
 1. 校验新包，记录当前 `zabbix-proxy version`，停止服务 `sudo systemctl stop zabbix-proxy`。
 2. 备份完整的 `state_dir`、`/etc/zabbix-proxy` 和旧二进制。若启用了控制台，同时保存配置引用的导入、私有凭据和发布文件。
-3. 安装新二进制。单元有变化时更新单元并执行 `sudo systemctl daemon-reload`。用服务账号运行 `check-config`，启动服务并检查 `/readyz`、`status` 和 DataWay 数据。
+3. 安装新二进制。使用环境变量、文件或 Vault 外部宏时，先按 [状态加密与离线迁移](storage.md#状态加密与离线迁移) 配置状态密钥并迁移已有状态。同步主备在同一窗口升级并使用同一把状态密钥。单元有变化时更新单元并执行 `sudo systemctl daemon-reload`。用服务账号运行 `check-config`，启动服务并检查 `/readyz`、`status` 和 DataWay 数据。
 4. 若需回退，先停服务并保全新版本状态，再按 [WAL 升级说明](storage.md#文件及恢复) 恢复旧二进制及匹配的状态备份。备份之后确认的样本可能只存在于新版本 WAL 中，应先确认这些数据的投递或恢复方式。
 
 ## 从源码构建发布包

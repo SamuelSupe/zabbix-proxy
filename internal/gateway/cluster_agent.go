@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"zabbix-proxy/internal/config"
@@ -22,8 +23,10 @@ import (
 )
 
 type agentRoute struct {
-	Host, Domain         string
-	PSKIdentity, PSKFile string
+	Host, Domain string
+	PSKIdentity  string `json:",omitempty"`
+	PSKHex       string `json:",omitempty"`
+	PSKFile      string `json:"-"`
 }
 
 type agentDirectory struct {
@@ -42,9 +45,10 @@ type agentRelay struct {
 }
 
 type agentIngress struct {
-	reading  chan struct{}
-	shared   chan struct{}
-	reserved map[string]chan struct{}
+	reading    chan struct{}
+	shared     chan struct{}
+	reserved   map[string]chan struct{}
+	frameBytes atomic.Int64
 }
 
 func (a *agentIngress) dispatch(domain string) chan struct{} {
@@ -68,7 +72,7 @@ func pskDigest(key string) string {
 }
 
 func (c *clusterNode) acceptAgents(ctx context.Context, ln net.Listener) error {
-	admission := agentIngress{reading: make(chan struct{}, c.config.Workers), reserved: map[string]chan struct{}{}}
+	admission := agentIngress{reading: make(chan struct{}, max(32, 4*c.config.Workers)), reserved: map[string]chan struct{}{}}
 	// A routed request can wait on a remote primary. Keep that wait out of
 	// the reader pool and leave one dispatch slot for each other domain.
 	if len(c.config.Domains) <= c.config.Workers {
@@ -144,19 +148,22 @@ func agentTLSConfig(t config.TLS, routes map[string]agentRoute) (native.TLSConfi
 	files := map[string]string{}
 	conflicts := map[string]bool{}
 	for _, r := range routes {
-		if r.PSKIdentity == "" || strings.IndexByte(r.PSKIdentity, 0) >= 0 || r.PSKFile == "" {
+		if r.PSKIdentity == "" || strings.IndexByte(r.PSKIdentity, 0) >= 0 {
 			continue
 		}
-		key, exists := files[r.PSKFile]
-		if !exists {
-			data, err := config.ReadRegularFile(r.PSKFile, maxPSKFileBytes)
-			if err == nil {
-				hexKey := strings.TrimSpace(string(data))
-				if raw, err := hex.DecodeString(hexKey); err == nil && len(raw) >= 16 && len(raw) <= 256 {
-					key = strings.ToLower(hexKey)
+		key := r.PSKHex
+		if key == "" && r.PSKFile != "" {
+			var exists bool
+			if key, exists = files[r.PSKFile]; !exists {
+				data, err := config.ReadRegularFile(r.PSKFile, maxPSKFileBytes)
+				if err == nil {
+					hexKey := strings.TrimSpace(string(data))
+					if raw, err := hex.DecodeString(hexKey); err == nil && len(raw) >= 16 && len(raw) <= 256 {
+						key = strings.ToLower(hexKey)
+					}
 				}
+				files[r.PSKFile] = key
 			}
-			files[r.PSKFile] = key
 		}
 		if key == "" {
 			continue
@@ -187,7 +194,7 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 		}
 	}()
 	deadline := time.Now().Add(10 * time.Second)
-	tcp.SetDeadline(deadline)
+	tcp.SetDeadline(time.Now().Add(time.Second))
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { tcp.Close() })
@@ -206,6 +213,7 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 	if err != nil {
 		return
 	}
+	tcp.SetDeadline(deadline)
 	if encrypted {
 		tc := directory.tls
 		tc.Context, tc.Deadline = ctx, deadline
@@ -221,7 +229,8 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 			proof.PSKDigest = directory.pskDigests[tlsConn.Identity]
 		}
 	}
-	raw, err := wire.Read(conn, c.config.MaxFrame)
+	raw, releaseFrame, err := readAgentFrame(conn, c.config.MaxFrame, &admission.frameBytes)
+	defer releaseFrame()
 	if err != nil {
 		return
 	}

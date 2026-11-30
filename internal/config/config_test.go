@@ -432,3 +432,30 @@ func TestCorrelationLocalOverlayAndFormulaValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestImportedICMPUsesBoundInterface(t *testing.T) {
+	h := Host{AgentInterfaces: []AgentInterface{{ID: "a", Address: "agent:10050"}}, SNMPInterfaces: []SNMPInterface{{ID: "s", Address: "switch:161"}}}
+	for _, tc := range []struct{ ref, want string }{{"s", "switch:161"}, {"a", "agent:10050"}, {"", "agent:10050"}, {"missing", ""}} {
+		it, err := convertItem(exportItem{Type: "3", Key: "icmppingloss", InterfaceRef: tc.ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ICMPEndpoint(h, it)
+		if it.Mode != "icmp" || (err == nil) != (tc.want != "") || got.Address != tc.want {
+			t.Errorf("interface %q = %+v, %v", tc.ref, got, err)
+		}
+	}
+}
+
+func TestQuotedTriggerMacroKeepsDependencyAndEscapedResult(t *testing.T) {
+	expr := `count(//fan,#1,"eq","{$STATUS:\"critical\"}")=1`
+	tr := Trigger{Name: "Fan", Expression: expr, Recovery: expr, Dependencies: []string{triggerReference("Fan", expr, expr)}}
+	h := Host{Name: "host", Macros: map[string]string{`{$STATUS:"critical"}`: `fan "1"\off`}}
+	if err := ExpandTrigger(&tr, h); err != nil {
+		t.Fatal(err)
+	}
+	want := `count(//fan,#1,"eq","fan \"1\"\\off")=1`
+	if tr.Expression != want || tr.Recovery != want || !TriggerDependencyMatches(tr.Dependencies[0], tr) {
+		t.Fatal(tr)
+	}
+}

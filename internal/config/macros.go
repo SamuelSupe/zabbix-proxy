@@ -3,17 +3,20 @@ package config
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"zabbix-proxy/internal/native"
 )
+
+const globalMacroPriority = 1 << 30
 
 // Scan balanced macro tokens so quoted contexts and embedded LLD names are kept
 // intact. Replacement values are never recursively expanded in map iteration order.
 func Expand(value string, macros map[string]string, host string) (string, error) {
 	return ExpandProfile(value, macros, host, "")
 }
-func ExpandProfile(value string, macros map[string]string, host, profile string) (string, error) {
+func ExpandProfile(value string, macros map[string]string, host, profile string, priorities ...map[string]int) (string, error) {
 	return expandMacroText(value, func(token string) (string, bool, error) {
 		if token == "{HOST.HOST}" {
 			return host, true, nil
@@ -21,23 +24,23 @@ func ExpandProfile(value string, macros map[string]string, host, profile string)
 		if !strings.HasPrefix(token, "{$") {
 			return "", false, nil
 		}
-		return resolveUserMacro(token, macros)
+		return resolveUserMacroContext(token, macros, true, priorities...)
 	}, false, nil, profile)
 }
 
 // ExpandUserProfile leaves event-time built-ins for the event's item/host context.
-func ExpandUserProfile(value string, macros map[string]string, profile string) (string, error) {
+func ExpandUserProfile(value string, macros map[string]string, profile string, priorities ...map[string]int) (string, error) {
 	return expandMacroText(value, func(token string) (string, bool, error) {
 		if !strings.HasPrefix(token, "{$") {
 			return "", false, nil
 		}
-		return resolveUserMacro(token, macros)
+		return resolveUserMacroContext(token, macros, true, priorities...)
 	}, false, nil, profile)
 }
 
 // ExpandFilterMacros resolves user macro contexts literally: unlike item and
 // trigger prototypes, discovery filters do not expand LLD macros in contexts.
-func ExpandFilterMacros(value string, macros map[string]string, host, profile string) (string, error) {
+func ExpandFilterMacros(value string, macros map[string]string, host, profile string, priorities ...map[string]int) (string, error) {
 	return expandMacroText(value, func(token string) (string, bool, error) {
 		if token == "{HOST.HOST}" {
 			return host, true, nil
@@ -45,13 +48,10 @@ func ExpandFilterMacros(value string, macros map[string]string, host, profile st
 		if !strings.HasPrefix(token, "{$") {
 			return "", false, nil
 		}
-		return resolveUserMacroContext(token, macros, false)
+		return resolveUserMacroContext(token, macros, false, priorities...)
 	}, false, nil, profile)
 }
-func resolveUserMacro(token string, macros map[string]string) (string, bool, error) {
-	return resolveUserMacroContext(token, macros, true)
-}
-func resolveUserMacroContext(token string, macros map[string]string, deferLLD bool) (string, bool, error) {
+func resolveUserMacroContext(token string, macros map[string]string, deferLLD bool, priorities ...map[string]int) (string, bool, error) {
 	name, ctx, hasContext, err := macroParts(token)
 	if err != nil {
 		return "", false, err
@@ -59,62 +59,152 @@ func resolveUserMacroContext(token string, macros map[string]string, deferLLD bo
 	if deferLLD && strings.Contains(ctx, "{#") {
 		return token, false, nil
 	}
-	replacement, ok := macros[token]
-	if isRegexDefinition(token) {
-		ok = false
-	}
-	if !ok && hasContext {
+	if hasContext {
 		var keys []string
 		for key := range macros {
-			keys = append(keys, key)
+			if strings.HasPrefix(key, "{$"+name+":") {
+				keys = append(keys, key)
+			}
 		}
-		sort.Strings(keys)
-		// Exact contexts, including equivalently quoted ones, precede regex contexts.
+		var levels map[string]int
+		if len(priorities) != 0 {
+			levels = priorities[0]
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			a, b := keys[i], keys[j]
+			if levels[a] != levels[b] {
+				return levels[a] < levels[b]
+			}
+			if isRegexDefinition(a) != isRegexDefinition(b) {
+				return !isRegexDefinition(a)
+			}
+			return a < b
+		})
+		var match string
+		rank, matched := 0, false
 		for _, key := range keys {
-			n, c, h, e := macroParts(key)
-			if e != nil {
-				return "", false, e
+			if matched && rank != levels[key] {
+				return match, true, nil
 			}
-			if n == name && h && c == ctx && !isRegexDefinition(key) {
-				replacement = macros[key]
-				ok = true
-				break
+			_, candidate, _, err := macroParts(key)
+			if err != nil {
+				return "", false, err
 			}
-		}
-		if !ok {
-			for _, key := range keys {
-				n, c, h, e := macroParts(key)
-				if e != nil {
-					return "", false, e
+			if isRegexDefinition(key) {
+				pattern, err := unquoteContext(strings.TrimPrefix(candidate, "regex:"))
+				if err != nil {
+					return "", false, err
 				}
-				if n != name || !h || !strings.HasPrefix(c, "regex:") {
-					continue
+				groups, err := native.Regex(pattern, ctx)
+				if err != nil {
+					return "", false, fmt.Errorf("macro %s: invalid context regex: %w", name, err)
 				}
-				pattern, e := unquoteContext(strings.TrimPrefix(c, "regex:"))
-				if e != nil {
-					return "", false, e
-				}
-				groups, e := native.Regex(pattern, ctx)
-				if e != nil {
-					return "", false, fmt.Errorf("macro %s: invalid context regex: %w", name, e)
-				}
-				if len(groups) > 0 {
-					if ok && replacement != macros[key] {
+				if len(groups) != 0 {
+					if matched && match != macros[key] {
 						return "", false, fmt.Errorf("macro %s: ambiguous matching contexts", name)
 					}
-					replacement = macros[key]
-					ok = true
+					match, rank, matched = macros[key], levels[key], true
 				}
+			} else if candidate == ctx {
+				return macros[key], true, nil
 			}
 		}
+		if matched {
+			return match, true, nil
+		}
 	}
-	if !ok {
-		replacement, ok = macros["{$"+name+"}"]
+	if replacement, ok := macros["{$"+name+"}"]; ok {
+		return replacement, true, nil
 	}
-	if !ok {
-		return "", false, fmt.Errorf("unresolved macro %s", token)
+	return "", false, fmt.Errorf("unresolved macro %s", token)
+}
+
+func canonicalMacroKey(key string) (string, error) {
+	name, context, hasContext, err := macroParts(key)
+	if err != nil || !hasContext {
+		return key, err
 	}
-	return replacement, true, nil
+	operator := ""
+	if isRegexDefinition(key) {
+		operator = "regex:"
+		context, err = unquoteContext(strings.TrimPrefix(context, operator))
+		if err != nil {
+			return "", err
+		}
+	}
+	// A plain context with a trailing backslash cannot use the quoted spelling.
+	if strings.HasSuffix(context, "\\") {
+		return "{$" + name + ":" + operator + context + "}", nil
+	}
+	return "{$" + name + ":" + operator + `"` + strings.ReplaceAll(context, `"`, `\"`) + `"}`, nil
+}
+
+func normalizeMacros(input map[string]string) (map[string]string, error) {
+	result := make(map[string]string, len(input))
+	for key, value := range input {
+		canonical, err := canonicalMacroKey(key)
+		if err != nil {
+			return nil, err
+		}
+		if prior, exists := result[canonical]; exists && prior != value {
+			return nil, fmt.Errorf("conflicting values for equivalent macro %s", canonical)
+		}
+		result[canonical] = value
+	}
+	return result, nil
+}
+
+// A quoted expression argument has an extra escaping layer around macro
+// contexts, e.g. count(...,"eq","{$STATUS:\"critical\"}").
+func expandExpressionMacros(expr string, expand func(string) (string, error)) (string, error) {
+	if !strings.Contains(expr, `:\"`) {
+		return expand(expr)
+	}
+	var out strings.Builder
+	start := 0
+	for i := 0; i < len(expr); {
+		if expr[i] == '{' && strings.HasPrefix(expr[i:], "{$") {
+			if end := macroEnd(expr, i); end > i {
+				i = end
+				continue
+			}
+		}
+		if expr[i] != '"' {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(expr) && expr[end] != '"' {
+			if expr[end] == '\\' && end+1 < len(expr) {
+				end++
+			}
+			end++
+		}
+		if end == len(expr) {
+			return "", fmt.Errorf("unterminated quoted expression argument")
+		}
+		literal := expr[i : end+1]
+		if strings.Contains(literal, "{$") && strings.Contains(literal, `:\"`) {
+			prefix, err := expand(expr[start:i])
+			if err != nil {
+				return "", err
+			}
+			decoded, err := strconv.Unquote(literal)
+			if err != nil {
+				return "", fmt.Errorf("invalid escape in quoted macro context")
+			}
+			value, err := expand(decoded)
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(prefix)
+			out.WriteString(strconv.Quote(value))
+			start = i + len(literal)
+		}
+		i += len(literal)
+	}
+	tail, err := expand(expr[start:])
+	return out.String() + tail, err
 }
 
 func macroEnd(s string, start int) int {
@@ -175,6 +265,7 @@ func macroParts(s string) (string, string, bool, error) {
 	if name == "" {
 		return "", "", false, fmt.Errorf("empty macro name")
 	}
+	ctx = strings.TrimLeft(ctx, " \t\r\n")
 	if strings.HasPrefix(ctx, "regex:") {
 		return name, ctx, has, nil
 	}
@@ -182,55 +273,54 @@ func macroParts(s string) (string, string, bool, error) {
 	return name, ctx, has, e
 }
 
-func ExpandItem(it *Item, macros map[string]string, host string) error {
+func ExpandItem(it *Item, macros map[string]string, host string, priorities ...map[string]int) error {
 	if d := it.Discovery; d != nil {
 		for _, p := range []*string{&d.Lifetime, &d.EnabledLifetime} {
-			v, err := ExpandProfile(*p, macros, host, it.SemanticsVersion)
+			v, err := ExpandProfile(*p, macros, host, it.SemanticsVersion, priorities...)
 			if err != nil {
 				return err
 			}
 			*p = v
 		}
 	}
-	for _, p := range []*string{&it.Key, &it.Name, &it.Master, &it.Delay, &it.Timeout, &it.History, &it.Trends, &it.Measurement, &it.Field, &it.Source, &it.Service, &it.LogTimeFormat, &it.SNMPOID, &it.SNMPInterface, &it.AgentInterface, &it.Units} {
-		v, e := ExpandProfile(*p, macros, host, it.SemanticsVersion)
+	for _, p := range []*string{&it.Key, &it.Name, &it.Master, &it.Delay, &it.Timeout, &it.History, &it.Trends, &it.Measurement, &it.Field, &it.Source, &it.Service, &it.LogTimeFormat, &it.SNMPOID, &it.SNMPInterface, &it.AgentInterface, &it.ICMPInterface, &it.Units} {
+		v, e := ExpandProfile(*p, macros, host, it.SemanticsVersion, priorities...)
 		if e != nil {
 			return e
 		}
 		*p = v
 	}
 	// Calculated formulas may expand parameters/constants, never item references.
-	formula, e := expandFormula(it.Formula, macros, host, it.SemanticsVersion)
+	formula, e := expandFormula(it.Formula, macros, host, it.SemanticsVersion, priorities...)
 	if e != nil {
 		return e
 	}
 	it.Formula = formula
 	for i := range it.Preprocessing {
+		it.Preprocessing[i].Type = canonicalStep(it.Preprocessing[i].Type)
 		for j, p := range it.Preprocessing[i].Params {
-			v, e := ExpandProfile(p, macros, host, it.SemanticsVersion)
+			v, e := ExpandProfile(p, macros, host, it.SemanticsVersion, priorities...)
 			if e != nil {
 				return e
 			}
 			it.Preprocessing[i].Params[j] = v
 		}
-		v, e := ExpandProfile(it.Preprocessing[i].ErrorValue, macros, host, it.SemanticsVersion)
+		v, e := ExpandProfile(it.Preprocessing[i].ErrorValue, macros, host, it.SemanticsVersion, priorities...)
 		if e != nil {
 			return e
 		}
 		it.Preprocessing[i].ErrorValue = v
 	}
 	var err error
-	it.Tags, err = it.Tags.Expand(func(value string) (string, error) { return ExpandProfile(value, macros, host, it.SemanticsVersion) })
+	it.Tags, err = it.Tags.Expand(func(value string) (string, error) {
+		return ExpandProfile(value, macros, host, it.SemanticsVersion, priorities...)
+	})
 	if err != nil {
 		return err
 	}
 	return nil
 }
-func expandFormula(s string, m map[string]string, host string, profiles ...string) (string, error) {
-	profile := ""
-	if len(profiles) > 0 {
-		profile = profiles[0]
-	}
+func expandFormula(s string, m map[string]string, host, profile string, priorities ...map[string]int) (string, error) {
 	var out strings.Builder
 	start := 0
 	for i := 0; i < len(s); i++ {
@@ -244,7 +334,7 @@ func expandFormula(s string, m map[string]string, host string, profiles ...strin
 		if j >= len(s) || s[j] != '/' {
 			continue
 		}
-		v, e := ExpandProfile(s[start:j], m, host, profile)
+		v, e := ExpandProfile(s[start:j], m, host, profile, priorities...)
 		if e != nil {
 			return "", e
 		}
@@ -278,7 +368,7 @@ func expandFormula(s string, m map[string]string, host string, profiles ...strin
 		start = k
 		i = k - 1
 	}
-	v, e := ExpandProfile(s[start:], m, host, profile)
+	v, e := ExpandProfile(s[start:], m, host, profile, priorities...)
 	if e != nil {
 		return "", e
 	}
@@ -287,11 +377,11 @@ func expandFormula(s string, m map[string]string, host string, profiles ...strin
 }
 
 func isRegexDefinition(s string) bool {
-	if !strings.HasPrefix(s, "{$") {
+	if !strings.HasPrefix(s, "{$") || !strings.HasSuffix(s, "}") {
 		return false
 	}
 	_, context, ok := strings.Cut(s[2:len(s)-1], ":")
-	return ok && strings.HasPrefix(context, "regex:")
+	return ok && strings.HasPrefix(strings.TrimLeft(context, " \t\r\n"), "regex:")
 }
 
 // ExpandEventMacros resolves event-time values after history has been updated.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -93,15 +94,23 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				}
 				if err == nil {
 					if multiplier, e := strconv.ParseUint(p(0), 10, 64); e == nil {
-						value = strconv.FormatUint(integer*multiplier, 10)
+						high, product := bits.Mul64(integer, multiplier)
+						if high != 0 {
+							err = fmt.Errorf("unsigned multiplier overflow")
+						} else {
+							value = strconv.FormatUint(product, 10)
+						}
 					} else {
 						var multiplier float64
 						multiplier, err = strconv.ParseFloat(p(0), 64)
-						if err == nil && (math.IsNaN(multiplier) || math.IsInf(multiplier, 0)) {
-							err = fmt.Errorf("multiplier must be finite")
+						if err == nil && (math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier < 0) {
+							err = fmt.Errorf("unsigned multiplier must be finite and nonnegative")
 						}
 						if err == nil {
-							value = strconv.FormatUint(uint64(float64(integer)*multiplier), 10)
+							product := new(big.Float).SetPrec(128).Mul(new(big.Float).SetUint64(integer), big.NewFloat(multiplier))
+							var scaled uint64
+							scaled, err = boundedUint(product)
+							value = strconv.FormatUint(scaled, 10)
 						}
 					}
 				}
@@ -131,6 +140,9 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 			default:
 				var f float64
 				f, err = strconv.ParseFloat(value, 64)
+				if err == nil && !finiteFloat(f) {
+					err = fmt.Errorf("boolean conversion requires a finite number")
+				}
 				if f != 0 {
 					value = "1"
 				} else {
@@ -166,12 +178,18 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 							err = fmt.Errorf("regular expression did not match")
 						}
 					} else {
-						out := p(1)
-						for i := len(groups) - 1; i >= 0; i-- {
-							out = strings.ReplaceAll(out, "\\"+strconv.Itoa(i), groups[i])
+						out := value
+						if len(s.Params) < 2 {
+							err = fmt.Errorf("regular expression output parameter required")
+							break
+						}
+						if p(1) != "" {
+							out = config.RegexOutput(p(1), groups)
 						}
 						if s.Type == "ERROR_FIELD_REGEX" {
-							err = fmt.Errorf("%s", out)
+							if reason := strings.Trim(out, " \t\r\n"); reason != "" {
+								err = fmt.Errorf("%s", reason)
+							}
 						} else {
 							value = out
 						}
@@ -183,6 +201,9 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 			out, err = jsonPath(value, p(0))
 			if s.Type == "ERROR_FIELD_JSON" {
 				if err == nil {
+					if out == "" {
+						out = "error field is empty"
+					}
 					err = fmt.Errorf("%s", out)
 				} else {
 					err = nil
@@ -203,10 +224,16 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 		case "VALIDATE_RANGE":
 			var f float64
 			f, err = strconv.ParseFloat(value, 64)
+			if err == nil && !finiteFloat(f) {
+				err = fmt.Errorf("range validation requires a finite number")
+			}
 			if err == nil {
 				if p(0) != "" {
 					var min float64
 					min, err = strconv.ParseFloat(p(0), 64)
+					if err == nil && !finiteFloat(min) {
+						err = fmt.Errorf("minimum must be finite")
+					}
 					if err == nil && f < min {
 						err = fmt.Errorf("value below minimum")
 					}
@@ -214,6 +241,9 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				if err == nil && p(1) != "" {
 					var max float64
 					max, err = strconv.ParseFloat(p(1), 64)
+					if err == nil && !finiteFloat(max) {
+						err = fmt.Errorf("maximum must be finite")
+					}
 					if err == nil && f > max {
 						err = fmt.Errorf("value above maximum")
 					}
@@ -234,6 +264,10 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				}
 				switch s.Type {
 				case "SIMPLE_CHANGE", "CHANGE_PER_SECOND":
+					if raw != "" && (elapsed < 0 || s.Type == "CHANGE_PER_SECOND" && elapsed == 0) {
+						discard = true
+						break
+					}
 					if it.ValueType == "uint" {
 						var current, before uint64
 						current, err = unsignedValue(value)
@@ -241,12 +275,13 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 							discard = true
 						} else if err == nil {
 							before, err = unsignedValue(prev.Value)
-							if current < before || s.Type == "CHANGE_PER_SECOND" && elapsed <= 0 {
+							if current < before {
 								discard = true
 							} else if err == nil {
 								difference := current - before
 								if s.Type == "CHANGE_PER_SECOND" {
-									difference = uint64(float64(difference) / elapsed)
+									rate := new(big.Float).SetPrec(128).Quo(new(big.Float).SetUint64(difference), big.NewFloat(elapsed))
+									difference, err = boundedUint(rate)
 								}
 								value = strconv.FormatUint(difference, 10)
 							}
@@ -259,7 +294,7 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 						discard = true
 					} else if err == nil {
 						b, err = strconv.ParseFloat(prev.Value, 64)
-						if a < b || s.Type == "CHANGE_PER_SECOND" && elapsed <= 0 {
+						if a < b && s.Type == "CHANGE_PER_SECOND" {
 							discard = true
 						} else {
 							n := a - b
@@ -280,7 +315,9 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 					}
 					discard = raw != "" && value == prev.Value && elapsed < d
 				}
-				if err == nil && (!discard || s.Type == "SIMPLE_CHANGE" || s.Type == "CHANGE_PER_SECOND") {
+				change := s.Type == "SIMPLE_CHANGE" || s.Type == "CHANGE_PER_SECOND"
+				advance := raw == "" || elapsed > 0 || elapsed == 0 && s.Type == "SIMPLE_CHANGE"
+				if err == nil && (!discard || change && advance) {
 					b, _ := json.Marshal(previous{Value: cur, Time: clock, Clock: seconds, NS: ns})
 					pending[key] = string(b)
 				} else if err == nil {
@@ -306,7 +343,9 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 			case "value":
 				value, discard, err = s.ErrorValue, false, nil
 			case "error":
-				err = fmt.Errorf("%s", s.ErrorValue)
+				if s.ErrorValue != "" {
+					err = fmt.Errorf("%s", s.ErrorValue)
+				}
 			}
 		}
 		if trace != nil {
@@ -345,6 +384,18 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 		value = strconv.FormatUint(n, 10)
 	}
 	return value, false, nil
+}
+
+func finiteFloat(n float64) bool {
+	return !math.IsNaN(n) && !math.IsInf(n, 0)
+}
+
+func boundedUint(n *big.Float) (uint64, error) {
+	if n.Sign() < 0 || n.MantExp(nil) > 64 {
+		return 0, fmt.Errorf("unsigned integer overflow")
+	}
+	value, _ := n.Uint64()
+	return value, nil
 }
 
 func unsignedValue(value string) (uint64, error) {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gosnmp/gosnmp"
@@ -36,6 +37,14 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 		return err
 	}
 	started := time.Now()
+	resolverContext, stopResolver := context.WithCancel(ctx)
+	peers := &sync.Map{}
+	resolved := make(chan struct{})
+	go func() {
+		defer close(resolved)
+		g.resolveTrapPeers(resolverContext, peers)
+	}()
+	defer func() { stopResolver(); <-resolved }()
 	var codec *gosnmp.GoSNMP
 	var revision int64
 	var refreshed time.Time
@@ -149,12 +158,18 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 			var values []wire.Value
 			updates := map[string]string{}
 			for _, iface := range host.SNMPInterfaces {
-				if !trapPeer(ctx, iface, peer.IP) || !trapCredentials(iface, packet) {
+				if !trapPeer(ctx, iface, peer.IP, peers) || !trapCredentials(iface, packet) {
 					continue
 				}
 				if sec, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok && packet.PDUType != gosnmp.InformRequest && packet.MsgFlags&gosnmp.AuthPriv >= gosnmp.AuthNoPriv {
-					key := fmt.Sprintf("snmp:usm-clock:%x", sha256.Sum256([]byte(host.Name+"\x00"+sec.UserName+"\x00"+sec.AuthoritativeEngineID)))
+					identity := config.HostIdentity(host)
+					key := trapClockKey(identity, sec)
 					raw, e := g.Store.State(ctx, key)
+					legacy := ""
+					if e == nil && raw == "" && identity != host.Name {
+						legacy = trapClockKey(host.Name, sec)
+						raw, e = g.Store.State(ctx, legacy)
+					}
 					if e != nil {
 						committed = false
 						break
@@ -162,27 +177,40 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 					var prev struct {
 						Boots, Clock uint32
 						Observed     int64
+						Host         string
 					}
+					engineClock := sec.AuthoritativeEngineTime
 					if raw != "" {
 						if json.Unmarshal([]byte(raw), &prev) != nil {
 							committed = false
 							break
 						}
-						expected := int64(prev.Clock) + now.Unix() - prev.Observed
+						if legacy != "" && prev.Host != "" && prev.Host != identity {
+							prev.Boots, prev.Clock, prev.Observed = 0, 0, 0
+							legacy = ""
+							raw = ""
+						}
+					}
+					if raw != "" {
+						expected := min(int64(prev.Clock)+max(0, now.Unix()-prev.Observed), int64(^uint32(0)))
 						if sec.AuthoritativeEngineBoots < prev.Boots || sec.AuthoritativeEngineBoots == prev.Boots && abs64(int64(sec.AuthoritativeEngineTime)-expected) > 150 {
 							continue
 						}
 						// An accepted older packet must not move the USM clock window
 						// backwards and keep replayed notifications valid indefinitely.
 						if sec.AuthoritativeEngineBoots == prev.Boots && int64(sec.AuthoritativeEngineTime) < expected {
-							sec.AuthoritativeEngineTime = uint32(expected)
+							engineClock = uint32(expected)
 						}
 					}
 					prev.Boots = sec.AuthoritativeEngineBoots
-					prev.Clock = sec.AuthoritativeEngineTime
-					prev.Observed = now.Unix()
+					prev.Host = identity
+					prev.Clock = engineClock
+					prev.Observed = max(prev.Observed, now.Unix())
 					b, _ := json.Marshal(prev)
 					updates[key] = string(b)
+					if legacy != "" && raw != "" {
+						updates[legacy] = ""
+					}
 				}
 				valid = true
 				matched := matchingTrapItems(host, iface.ID, message)
@@ -240,6 +268,10 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 	return nil
 }
 
+func trapClockKey(identity string, security *gosnmp.UsmSecurityParameters) string {
+	return fmt.Sprintf("snmp:usm-clock:%x", sha256.Sum256([]byte(identity+"\x00"+security.UserName+"\x00"+security.AuthoritativeEngineID)))
+}
+
 func abs64(n int64) int64 {
 	if n < 0 {
 		return -n
@@ -247,16 +279,74 @@ func abs64(n int64) int64 {
 	return n
 }
 
-func trapPeer(ctx context.Context, s config.SNMPInterface, ip net.IP) bool {
-	sources := s.TrapSources
-	if len(sources) == 0 {
+func trapSources(s config.SNMPInterface) []string {
+	if len(s.TrapSources) == 0 {
 		host, _, e := net.SplitHostPort(s.Address)
 		if e != nil {
-			return false
+			return nil
 		}
-		sources = []string{host}
+		return []string{host}
 	}
-	for _, source := range sources {
+	return s.TrapSources
+}
+
+func (g *Gateway) resolveTrapPeers(ctx context.Context, addresses *sync.Map) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var revision int64 = -1
+	var refreshed time.Time
+	for ctx.Err() == nil {
+		snapshot, err := g.Store.ActiveSnapshotView(ctx)
+		if err == nil && (snapshot.Revision != revision || time.Since(refreshed) >= 30*time.Second) {
+			wanted := make(map[string]bool)
+			for _, host := range snapshot.Hosts {
+				if !config.Active(host.Enabled) {
+					continue
+				}
+				for _, iface := range host.SNMPInterfaces {
+					for _, source := range trapSources(iface) {
+						if _, err := netip.ParseAddr(source); err != nil {
+							if _, err := netip.ParsePrefix(source); err != nil {
+								wanted[source] = true
+							}
+						}
+					}
+				}
+			}
+			addresses.Range(func(key, _ any) bool {
+				if !wanted[key.(string)] {
+					addresses.Delete(key)
+				}
+				return true
+			})
+			var work sync.WaitGroup
+			slots := make(chan struct{}, 8)
+			for source := range wanted {
+				if ctx.Err() != nil {
+					break
+				}
+				slots <- struct{}{}
+				work.Go(func() {
+					defer func() { <-slots }()
+					lookup, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					ips, _ := net.DefaultResolver.LookupIP(lookup, "ip", source)
+					addresses.Store(source, ips)
+				})
+			}
+			work.Wait()
+			revision, refreshed = snapshot.Revision, time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func trapPeer(ctx context.Context, s config.SNMPInterface, ip net.IP, resolved ...*sync.Map) bool {
+	for _, source := range trapSources(s) {
 		if prefix, err := netip.ParsePrefix(source); err == nil {
 			addr, ok := netip.AddrFromSlice(ip)
 			if ok && prefix.Contains(addr.Unmap()) {
@@ -270,9 +360,16 @@ func trapPeer(ctx context.Context, s config.SNMPInterface, ip net.IP) bool {
 			}
 			continue
 		}
-		lookup, cancel := context.WithTimeout(ctx, time.Second)
-		addresses, _ := net.DefaultResolver.LookupIP(lookup, "ip", source)
-		cancel()
+		var addresses []net.IP
+		if len(resolved) != 0 {
+			if value, ok := resolved[0].Load(source); ok {
+				addresses = value.([]net.IP)
+			}
+		} else {
+			lookup, cancel := context.WithTimeout(ctx, time.Second)
+			addresses, _ = net.DefaultResolver.LookupIP(lookup, "ip", source)
+			cancel()
+		}
 		for _, addr := range addresses {
 			if addr.Equal(ip) {
 				return true

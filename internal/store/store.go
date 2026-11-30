@@ -1,6 +1,7 @@
 package store
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,15 +14,17 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/wire"
 )
 
 var (
-	ErrFull   = errors.New("durable queue capacity reached")
-	ErrEmpty  = errors.New("durable queue is empty")
-	ErrLocked = errors.New("state directory is already in use")
+	ErrFull           = errors.New("durable queue capacity reached")
+	ErrEmpty          = errors.New("durable queue is empty")
+	ErrLocked         = errors.New("state directory is already in use")
+	ErrRecordTooLarge = errors.New("transaction exceeds WAL record limit")
 )
 
 type Input struct {
@@ -80,22 +83,37 @@ type Result struct {
 	State         map[string]string
 }
 type Batch struct {
-	IDs      []int64
-	Payload  []byte
-	Attempts int
+	NextAttempt time.Time
+	IDs         []int64
+	Payload     []byte
+	Attempts    int
 }
 
 type Store struct {
+	agentMu                            sync.Mutex
+	agentQueue                         []*agentAdmission
+	agentWriting                       bool
+	inboxChanged                       chan struct{}
+	deliveryChanged                    map[string]chan struct{}
 	online                             bool
 	checkpointDone                     chan struct{}
 	checkpointHistory                  map[int64][]historyRef
+	compacting                         bool
+	compactionChecked                  map[uint64]int
+	historySegments                    map[uint64]historySegmentUsage
 	calculatedCursor, hostObjectCursor int
 	journalWriter
 	replica                   *ReplicaOptions
 	pendingReplica            *replicaRecord
+	replicaSending            chan struct{}
+	replicaMaintenance        chan struct{}
 	channels                  map[string]*journalWriter
 	MaxPending                int
 	mu                        sync.Mutex
+	readerLifetime            sync.RWMutex
+	readerMu                  sync.Mutex
+	readerOrder               list.List
+	readerFiles               map[string]*list.Element
 	lock                      *os.File
 	checkpointMissing         bool
 	fault                     error
@@ -145,6 +163,7 @@ type delivery struct {
 type historyRef struct {
 	Ref       valueRef
 	Clock, NS int64
+	Bytes     uint32 `json:",omitempty"`
 	OrderSeq  uint64 `json:",omitempty"`
 	OrderIdx  int    `json:",omitempty"`
 }
@@ -185,26 +204,30 @@ type deliveryUpdate struct {
 
 // Each transaction is one checksummed WAL record and exactly one durability boundary.
 type transaction struct {
-	Maintenance   bool                        `json:",omitempty"`
-	Replica       *replicaHead                `json:",omitempty"`
-	HistoryCopy   bool                        `json:",omitempty"`
-	Relocations   map[int64]valueRef          `json:",omitempty"`
-	DropSnapshots []int64                     `json:",omitempty"`
-	Retention     map[int64]*itemRetention    `json:",omitempty"`
-	Snapshot      *config.Snapshot            `json:",omitempty"`
-	Identity      map[string]int64            `json:",omitempty"`
-	Inputs        []Input                     `json:",omitempty"`
-	Dedup         []string                    `json:",omitempty"` // v24 and earlier
-	Receipt       *agentReceipt               `json:",omitempty"`
-	Cursors       map[int64]LogCursor         `json:",omitempty"`
-	Consume       inputIDs                    `json:",omitempty"`
-	History       []Sample                    `json:",omitempty"`
-	Outputs       []queuedOutput              `json:",omitempty"`
-	State         map[string]*string          `json:",omitempty"`
-	Seen          map[int64]int64             `json:",omitempty"`
-	Hosts         map[string]map[string]int64 `json:",omitempty"`
-	Updates       []deliveryUpdate            `json:",omitempty"`
-	Prune         map[int64]int64             `json:",omitempty"`
+	EncryptionCopy bool                        `json:",omitempty"`
+	Maintenance    bool                        `json:",omitempty"`
+	Replica        *replicaHead                `json:",omitempty"`
+	HistoryCopy    bool                        `json:",omitempty"`
+	Relocations    map[int64]valueRef          `json:",omitempty"`
+	DropSnapshots  []int64                     `json:",omitempty"`
+	Retention      map[int64]*itemRetention    `json:",omitempty"`
+	Snapshot       *config.Snapshot            `json:",omitempty"`
+	Identity       map[string]int64            `json:",omitempty"`
+	Inputs         []Input                     `json:",omitempty"`
+	Dedup          []string                    `json:",omitempty"` // v24 and earlier
+	Receipt        *agentReceipt               `json:",omitempty"`
+	Receipts       []agentReceipt              `json:",omitempty"`
+	DropReceipts   []string                    `json:",omitempty"`
+	Cursors        map[int64]LogCursor         `json:",omitempty"`
+	DropCursors    []int64                     `json:",omitempty"`
+	Consume        inputIDs                    `json:",omitempty"`
+	History        []Sample                    `json:",omitempty"`
+	Outputs        []queuedOutput              `json:",omitempty"`
+	State          map[string]*string          `json:",omitempty"`
+	Seen           map[int64]int64             `json:",omitempty"`
+	Hosts          map[string]map[string]int64 `json:",omitempty"`
+	Updates        []deliveryUpdate            `json:",omitempty"`
+	Prune          map[int64]int64             `json:",omitempty"`
 }
 
 func emptyState() diskState {
@@ -215,9 +238,19 @@ func Open(path string, max int) (*Store, error) {
 	return open(path, max, nil)
 }
 
+func (s *Store) Encrypted() bool { return s.cipher != nil }
+
 func open(path string, max int, replica *ReplicaOptions) (*Store, error) {
+	return openState(path, max, replica, false)
+}
+
+func openState(path string, max int, replica *ReplicaOptions, migration bool) (*Store, error) {
 	if max <= 0 {
 		return nil, fmt.Errorf("max pending must be positive")
+	}
+	encoding, err := configuredStateCipher(migration)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return nil, err
@@ -233,7 +266,7 @@ func open(path string, max int, replica *ReplicaOptions) (*Store, error) {
 		f.Close()
 		return nil, ErrLocked
 	}
-	s := &Store{MaxPending: max, journalWriter: journalWriter{dir: path}, lock: f, data: emptyState(), replica: replica, outboxOrder: map[string]*outputIndex{},
+	s := &Store{MaxPending: max, journalWriter: journalWriter{dir: path, cipher: encoding}, lock: f, data: emptyState(), replica: replica, outboxOrder: map[string]*outputIndex{},
 		inboxRevisions: map[int64]int64{}, snapshotPins: map[int64]int{}}
 	if err = s.checkReplicaManifest(); err != nil {
 		s.Close()
@@ -258,7 +291,7 @@ func open(path string, max int, replica *ReplicaOptions) (*Store, error) {
 	s.rebuildIndexes()
 	// Publish the reader barrier before accepting data under new durable semantics.
 	// Older binaries must not ignore channel references or versioned computation state.
-	if s.data.Version < checkpointVersion || s.checkpointMissing {
+	if !migration && (s.data.Version < checkpointVersion || s.checkpointMissing) {
 		s.data.Version = checkpointVersion
 		if err = s.checkpoint(); err != nil {
 			s.Close()
@@ -281,8 +314,14 @@ func open(path string, max int, replica *ReplicaOptions) (*Store, error) {
 func (s *Store) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.checkpointDone != nil {
-		done := s.checkpointDone
+	for s.checkpointDone != nil || s.replicaSending != nil || s.replicaMaintenance != nil {
+		done := s.replicaSending
+		if done == nil {
+			done = s.replicaMaintenance
+		}
+		if done == nil {
+			done = s.checkpointDone
+		}
 		s.mu.Unlock()
 		<-done
 		s.mu.Lock()
@@ -291,6 +330,13 @@ func (s *Store) Close() {
 		return
 	}
 	s.closed = true
+	s.readerLifetime.Lock()
+	for entry := s.readerOrder.Front(); entry != nil; entry = entry.Next() {
+		entry.Value.(*os.File).Close()
+	}
+	s.readerOrder.Init()
+	s.readerFiles = nil
+	s.readerLifetime.Unlock()
 	for _, channel := range s.channels {
 		if channel.journal != nil {
 			channel.journal.Close()
@@ -305,6 +351,22 @@ func (s *Store) Close() {
 	}
 }
 func (s *Store) ready(ctx context.Context) error {
+	for s.replicaSending != nil {
+		done := s.replicaSending
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return s.readyRead(ctx)
+}
+
+func (s *Store) readyRead(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -314,7 +376,7 @@ func (s *Store) ready(ctx context.Context) error {
 	if s.fault != nil {
 		return s.fault
 	}
-	if s.pendingReplica != nil {
+	if s.pendingReplica != nil && s.replicaSending == nil {
 		return ErrReplicaUnavailable
 	}
 	return nil
@@ -336,7 +398,7 @@ func (s *Store) snapshot(rev int64) (*config.Snapshot, error) {
 func (s *Store) Snapshot(ctx context.Context, rev int64) (*config.Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return nil, err
 	}
 	return s.snapshot(rev)
@@ -358,7 +420,7 @@ func (s *Store) activeView() (*config.Snapshot, error) {
 func (s *Store) ActiveSnapshotView(ctx context.Context) (*config.Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return nil, err
 	}
 	return s.activeView()
@@ -369,7 +431,7 @@ func (s *Store) ActiveSnapshotView(ctx context.Context) (*config.Snapshot, error
 func (s *Store) AcquireSnapshot(ctx context.Context) (*config.Snapshot, func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return nil, nil, err
 	}
 	snap, err := s.activeView()
@@ -408,6 +470,16 @@ func (s *Store) pinRevision(rev int64) func() {
 func identityKey(host, key string) string {
 	b, _ := json.Marshal([2]string{host, key})
 	return string(b)
+}
+
+func itemIdentityKey(item config.Item) string {
+	if item.HostObjectItem {
+		return "\x00host-object:" + item.Key
+	}
+	if item.OriginalKey != "" {
+		return item.OriginalKey
+	}
+	return item.Key
 }
 func (s *Store) itemID(t *transaction, host, key string) int64 {
 	k := identityKey(host, key)
@@ -484,10 +556,7 @@ func (s *Store) applyConfiguration(ctx context.Context, snap *config.Snapshot, e
 		h := &next.Hosts[hi]
 		for ii := range h.Items {
 			it := &h.Items[ii]
-			key := it.OriginalKey
-			if key == "" {
-				key = it.Key
-			}
+			key := itemIdentityKey(*it)
 			_, preserved := priorItems[config.HostIdentity(*h)][it.ID]
 			preserved = preserved && it.ID != 0
 			if preserved {
@@ -539,13 +608,21 @@ func (s *Store) applyConfiguration(ctx context.Context, snap *config.Snapshot, e
 
 func (s *Store) apply(t transaction, ref recordRef) {
 	d := &s.data
+	if t.EncryptionCopy {
+		if ref.Channel == "" {
+			d.Sequence = ref.Sequence
+		}
+		return
+	}
 	if t.Snapshot != nil || len(t.DropSnapshots)+len(t.History)+len(t.Prune)+len(t.Consume)+len(t.Outputs) != 0 {
 		s.computationGeneration++
 	} else {
 		// Poller reachability is read when scheduling an internal item. Its
 		// value is captured in the input before the computation worker sees it.
 		for key := range t.State {
-			if !strings.HasPrefix(key, "agent:availability:") && !strings.HasPrefix(key, "snmp:reachability:") {
+			if !strings.HasPrefix(key, "agent:availability:") && !strings.HasPrefix(key, "snmp:reachability:") &&
+				!strings.HasPrefix(key, "calculated:queued:") && !strings.HasPrefix(key, "calculated:schedule:") &&
+				!strings.HasPrefix(key, "hostobject:queued:") && !strings.HasPrefix(key, "hostobject:schedule:") {
 				s.computationGeneration++
 				break
 			}
@@ -573,6 +650,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 	}
 	for k, id := range t.Identity {
+		if id == 0 {
+			delete(d.Identity, k)
+			continue
+		}
 		d.Identity[k] = id
 		if id > d.NextItem {
 			d.NextItem = id
@@ -586,6 +667,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			d.NextInput = v.ID
 		}
 	}
+	if len(t.Inputs) != 0 && s.inboxChanged != nil {
+		close(s.inboxChanged)
+		s.inboxChanged = nil
+	}
 	if len(t.Dedup) > 0 {
 		if d.Dedup == nil {
 			d.Dedup = map[string]bool{}
@@ -594,12 +679,28 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			d.Dedup[key] = true
 		}
 	}
-	if t.Receipt != nil {
-		ids := d.AgentReceipts[t.Receipt.Session]
-		for _, id := range t.Receipt.IDs {
+	applyReceipt := func(receipt agentReceipt) {
+		ids := d.AgentReceipts[receipt.Session]
+		for _, id := range receipt.IDs {
 			ids = ids.add(id)
 		}
-		d.AgentReceipts[t.Receipt.Session] = ids
+		d.AgentReceipts[receipt.Session] = ids
+		if receipt.Observed != 0 {
+			d.State[agentReceiptLastSeen+receipt.Session] = strconv.FormatInt(receipt.Observed, 10)
+		}
+	}
+	if t.Receipt != nil {
+		applyReceipt(*t.Receipt)
+	}
+	for _, receipt := range t.Receipts {
+		applyReceipt(receipt)
+	}
+	for _, session := range t.DropReceipts {
+		delete(d.AgentReceipts, session)
+		delete(d.State, agentReceiptLastSeen+session)
+	}
+	for _, id := range t.DropCursors {
+		delete(d.Cursors, id)
 	}
 	for id, v := range t.Cursors {
 		d.Cursors[id] = v
@@ -617,10 +718,11 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	if !t.HistoryCopy {
 		s.historyCount += int64(len(t.History))
 		for i, v := range t.History {
-			s.addHistory(v.ItemID, historyRef{Ref: valueRef{ref, i}, Clock: v.Clock, NS: v.NS})
+			s.addHistory(v.ItemID, historyRef{Ref: valueRef{ref, i}, Clock: v.Clock, NS: v.NS, Bytes: historySampleSize(v)})
 		}
 	}
 	for i, v := range t.Outputs {
+		s.signalDelivery(v.Category)
 		d.Outbox[v.ID] = delivery{Ref: valueRef{ref, i}, Category: v.Category, Stream: v.Stream, PayloadBytes: len(v.Payload)}
 		if v.Ref != nil {
 			queued := d.Outbox[v.ID]
@@ -658,6 +760,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 	}
 	for host, status := range t.Hosts {
+		if status == nil {
+			delete(d.Hosts, host)
+			continue
+		}
 		if d.Hosts[host] == nil {
 			d.Hosts[host] = map[string]int64{}
 		}
@@ -671,6 +777,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			continue
 		}
 		q := s.outboxOrder[v.Category]
+		s.signalDelivery(v.Category)
 		switch u.Action {
 		case "delivered":
 			if v.Failed {
@@ -711,6 +818,9 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		rows := d.History[id]
 		first := sort.Search(len(rows), func(i int) bool { return rows[i].Clock >= cutoff })
 		s.historyCount -= int64(first)
+		for _, row := range rows[:first] {
+			s.trackHistorySegment(row, -1)
+		}
 		if first == len(rows) {
 			delete(d.History, id)
 		} else if first > len(rows)/2 {

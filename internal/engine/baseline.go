@@ -117,7 +117,7 @@ func baselineRanges(args []string, clock int64, zone string, options baselineOpt
 					return nil, err
 				}
 			}
-			start, end, err = trendWindow(args[1], shifted.Unix(), zone)
+			start, end, err = trendWindowIn(args[1], shifted.Unix(), loc)
 			if err != nil {
 				return nil, err
 			}

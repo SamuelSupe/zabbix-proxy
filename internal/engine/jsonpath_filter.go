@@ -113,6 +113,15 @@ func (p *jsonFilterParser) parse(min int) (*jsonFilter, error) {
 			return nil, fmt.Errorf("invalid JSONPath number")
 		}
 		x = &jsonFilter{literal: num(n)}
+	case strings.HasPrefix(p.s[p.i:], "true"):
+		p.i += len("true")
+		x = &jsonFilter{literal: jsonScalar(true)}
+	case strings.HasPrefix(p.s[p.i:], "false"):
+		p.i += len("false")
+		x = &jsonFilter{literal: jsonScalar(false)}
+	case strings.HasPrefix(p.s[p.i:], "null"):
+		p.i += len("null")
+		x = &jsonFilter{literal: val{known: true, jsonNull: true}}
 	default:
 		return nil, fmt.Errorf("invalid JSONPath operand at %q", p.s[p.i:])
 	}
@@ -145,10 +154,13 @@ func (x *jsonFilter) matches(root, current any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if x.path != "" {
+		return v.known, nil
+	}
 	return jsonTruth(v), nil
 }
 func jsonNumeric(v val) (float64, bool) {
-	if !v.known {
+	if !v.known || v.jsonNull || v.jsonBool {
 		return 0, false
 	}
 	if !v.str {
@@ -163,9 +175,11 @@ func jsonScalar(v any) val {
 		s, _ := v.(string)
 		return val{s: s, str: true, known: true}
 	case bool:
-		return val{s: strconv.FormatBool(v.(bool)), str: true, known: true}
+		result := boolean(v.(bool))
+		result.jsonBool = true
+		return result
 	case nil:
-		return val{}
+		return val{known: true, jsonNull: true}
 	case map[string]any, []any:
 		s, err := jsonText(v)
 		return val{s: s, str: true, known: err == nil}
@@ -218,19 +232,21 @@ func (x *jsonFilter) eval(root, current any) (val, error) {
 	}
 
 	if x.op == "=~" {
-		as, bs := a.s, b.s
-		if !a.str {
-			as = strconv.FormatFloat(a.n, 'g', -1, 64)
+		if !a.known || !b.known || a.jsonNull || b.jsonNull || math.IsNaN(a.n) || math.IsNaN(b.n) {
+			return boolean(false), nil
 		}
-		if !b.str {
-			bs = strconv.FormatFloat(b.n, 'g', -1, 64)
-		}
-		groups, err := native.Regex(bs, as)
+		groups, err := native.Regex(jsonFilterText(b), jsonFilterText(a))
 		return boolean(groups != nil), err
 	}
 
 	switch x.op {
 	case "==", "!=", "<", "<=", ">", ">=":
+		if a.jsonNull || b.jsonNull {
+			return boolean(x.op == "==" && a.jsonNull == b.jsonNull || x.op == "!=" && a.jsonNull != b.jsonNull), nil
+		}
+		if math.IsNaN(a.n) || math.IsNaN(b.n) {
+			return boolean(x.op == "!="), nil
+		}
 		compare := 0
 		if aok && bok {
 			if an == bn || math.Abs(an-bn) <= 0.000001 {
@@ -284,14 +300,20 @@ func jsonFilterText(v val) string {
 	if v.str {
 		return v.s
 	}
+	if v.jsonBool {
+		return strconv.FormatBool(v.n != 0)
+	}
 	return strconv.FormatFloat(v.n, 'g', -1, 64)
 }
 func jsonTruth(v val) bool {
 	if !v.known {
 		return false
 	}
+	if v.jsonBool {
+		return v.n != 0
+	}
 	if n, ok := jsonNumeric(v); ok {
-		return n != 0
+		return n != 0 && !math.IsNaN(n)
 	}
 	return v.str && v.s != ""
 }

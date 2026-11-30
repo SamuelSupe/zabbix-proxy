@@ -103,9 +103,48 @@ func (g *Gateway) saveConsoleDraft(draft consoleDraft) error {
 // Drafts use the source directory so existing relative imports and credential
 // paths retain their meaning. The staging file never becomes a watched source.
 func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessment.Candidate, func(), error) {
+	source, err := config.ReadSourceFile(g.Config.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var trusted map[string]any
+	if err := yaml.Unmarshal(source, &trusted); err != nil {
+		return nil, nil, err
+	}
+	for _, field := range []string{"vault", "secret_macros"} {
+		if assessment.Hash(d.Document[field]) != assessment.Hash(trusted[field]) {
+			return nil, nil, fmt.Errorf("%s 必须通过服务端配置文件管理", field)
+		}
+	}
 	b, err := yaml.Marshal(d.Document)
 	if err != nil {
 		return nil, nil, err
+	}
+	var destinations struct {
+		Dataway config.Dataway `yaml:"dataway"`
+		Zabbix  *config.API    `yaml:"zabbix_api"`
+	}
+	if err := yaml.Unmarshal(b, &destinations); err != nil {
+		return nil, nil, err
+	}
+	if destinations.Dataway.TokenFile != "" {
+		active := g.sender.Configuration()
+		if _, err := g.consoleTokenPath("dataway", strings.TrimRight(destinations.Dataway.URL, "/"), destinations.Dataway.TokenFile, active.URL, active.TokenFile); err != nil {
+			return nil, nil, err
+		}
+	}
+	if destinations.Zabbix != nil {
+		settings, _, err := g.consoleZabbix(*destinations.Zabbix, "", true)
+		if err != nil {
+			return nil, nil, err
+		}
+		activeURL := ""
+		if source := g.source.Load(); source != nil && source.API != nil {
+			activeURL = source.API.URL
+		}
+		if err := g.allowConsoleProbe(settings.URL, activeURL); err != nil {
+			return nil, nil, err
+		}
 	}
 	f, err := os.CreateTemp(filepath.Dir(g.Config.Path), ".console-preview-*.yaml")
 	if err != nil {

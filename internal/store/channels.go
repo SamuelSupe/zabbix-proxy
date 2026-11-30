@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,11 +15,14 @@ import (
 // all positions together so an input's history, state and outputs stay atomic.
 type journalWriter struct {
 	dir                          string
+	cipher                       *stateCipher
+	channel                      string
 	journal                      *os.File
 	segment                      uint64
 	offset                       int64
 	sequence, checkpointSequence uint64
 	bytesSinceCheckpoint         int64
+	committed                    uint64
 }
 
 var outputCategories = [...]string{"metric", "logging", "keyevent", "object"}
@@ -33,7 +37,7 @@ func (s *Store) recoverChannels() error {
 		if err := syncDir(filepath.Dir(dir)); err != nil {
 			return err
 		}
-		w := &journalWriter{dir: dir, sequence: s.data.ChannelSequences[category], checkpointSequence: s.data.ChannelSequences[category]}
+		w := &journalWriter{dir: dir, cipher: s.cipher, channel: category, sequence: s.data.ChannelSequences[category], checkpointSequence: s.data.ChannelSequences[category]}
 		s.channels[category] = w
 		if s.checkpointMissing {
 			ids, err := w.segments()
@@ -55,6 +59,7 @@ func (s *Store) recoverChannels() error {
 		}); err != nil {
 			return fmt.Errorf("%s WAL: %w", category, err)
 		}
+		w.committed = w.sequence
 		if err := syncDir(dir); err != nil {
 			return err
 		}
@@ -98,10 +103,39 @@ func (s *Store) maybeCheckpoint() error {
 	}
 	return nil
 }
+
+// The write gate keeps sequence reservations and fsync single-writer while
+// readers continue to use the last committed indexes during disk I/O.
+func (s *Store) outsideWriteLock(write func() error) error {
+	if !s.online {
+		return write()
+	}
+	var done chan struct{}
+	if s.replicaSending == nil {
+		done = make(chan struct{})
+		s.replicaSending = done
+	}
+	s.mu.Unlock()
+	err := write()
+	s.mu.Lock()
+	if done != nil {
+		s.replicaSending = nil
+		close(done)
+	}
+	return err
+}
+
 func (s *Store) commitCore(t transaction) error {
-	ref, err := s.journalWriter.appendRecord(t)
+	var ref recordRef
+	err := s.outsideWriteLock(func() error {
+		var err error
+		ref, err = s.journalWriter.appendRecord(t)
+		return err
+	})
 	if err != nil {
-		s.fault = err
+		if !errors.Is(err, ErrRecordTooLarge) {
+			s.fault = err
+		}
 		return err
 	}
 	s.apply(t, ref)
@@ -115,13 +149,16 @@ func (s *Store) append(ctx context.Context, t transaction) error {
 		return err
 	}
 	if t.Snapshot != nil {
+		if t.Snapshot.Sensitive && s.cipher == nil {
+			return fmt.Errorf("external macro secrets require state encryption via %s", StateKeyEnvironment)
+		}
 		config.PrepareHostObjects(t.Snapshot)
 		for hi := range t.Snapshot.Hosts {
 			h := &t.Snapshot.Hosts[hi]
 			for ii := range h.Items {
 				it := &h.Items[ii]
 				if it.HostObjectItem && it.ID == 0 {
-					it.ID = s.itemID(&t, config.HostIdentity(*h), it.Key)
+					it.ID = s.itemID(&t, config.HostIdentity(*h), itemIdentityKey(*it))
 				}
 			}
 		}
@@ -145,13 +182,28 @@ func (s *Store) appendLocal(t transaction) error {
 		if len(p) > maxRecord {
 			return fmt.Errorf("transaction exceeds WAL record limit")
 		}
-		prepared, err := s.prepareOutputs(t.Outputs)
+		var prepared []queuedOutput
+		err = s.outsideWriteLock(func() error {
+			var err error
+			prepared, err = s.prepareOutputs(t.Outputs)
+			return err
+		})
 		if err != nil {
+			if !errors.Is(err, ErrRecordTooLarge) {
+				s.fault = err
+			}
 			return err
 		}
 		t.Outputs = prepared
 	}
-	return s.commitCore(t)
+	if err := s.commitCore(t); err != nil {
+		return err
+	}
+	for _, prepared := range t.Outputs {
+		w := s.channels[prepared.Category]
+		w.committed = prepared.Ref.Record.Sequence
+	}
+	return nil
 }
 func (s *Store) prepareOutputs(outputs []queuedOutput) ([]queuedOutput, error) {
 	groups := map[string][]queuedOutput{}
@@ -169,7 +221,6 @@ func (s *Store) prepareOutputs(outputs []queuedOutput) ([]queuedOutput, error) {
 		}
 		ref, err := s.channels[category].appendRecord(transaction{Outputs: group})
 		if err != nil {
-			s.fault = err
 			return nil, err
 		}
 		ref.Channel = category
@@ -215,11 +266,20 @@ func (s *Store) appendDelivery(ctx context.Context, updates []deliveryUpdate) er
 			continue
 		}
 		t := transaction{Updates: groups[category]}
-		ref, err := s.channels[category].appendRecord(t)
+		var ref recordRef
+		w := s.channels[category]
+		err := s.outsideWriteLock(func() error {
+			var err error
+			ref, err = w.appendRecord(t)
+			return err
+		})
 		if err != nil {
-			s.fault = err
+			if !errors.Is(err, ErrRecordTooLarge) {
+				s.fault = err
+			}
 			return err
 		}
+		w.committed = ref.Sequence
 		ref.Channel = category
 		s.apply(t, ref)
 	}

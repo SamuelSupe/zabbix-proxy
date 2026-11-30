@@ -74,7 +74,7 @@ func FreezeDiscoveryContext(d *Discovery, macros map[string]string, profile stri
 // ExpandItemLLD expands executable fields after name-based override matching.
 // The same substitutions freeze known ancestor macros into nested prototypes.
 func ExpandItemLLD(it *Item, macros map[string]string, profile string) error {
-	for _, field := range []*string{&it.PreviousKey, &it.Key, &it.Master, &it.Delay, &it.Timeout, &it.History, &it.Trends, &it.Formula, &it.SNMPOID, &it.LogTimeFormat, &it.Source, &it.Service, &it.SNMPInterface, &it.AgentInterface, &it.Units, &it.Measurement, &it.Field} {
+	for _, field := range []*string{&it.PreviousKey, &it.Key, &it.Master, &it.Delay, &it.Timeout, &it.History, &it.Trends, &it.Formula, &it.SNMPOID, &it.LogTimeFormat, &it.Source, &it.Service, &it.SNMPInterface, &it.AgentInterface, &it.ICMPInterface, &it.Units, &it.Measurement, &it.Field} {
 		v, err := ExpandLLD(*field, macros, false, profile)
 		if err != nil {
 			return err
@@ -123,19 +123,16 @@ func freezeNestedPrototypes(d *Discovery, macros map[string]string, profile stri
 	}
 	for i := range d.Triggers {
 		tr := &d.Triggers[i]
-		for _, field := range []*string{&tr.Name, &tr.EventName, &tr.Expression, &tr.Recovery} {
-			v, err := ExpandLLD(*field, macros, false, profile)
+		expand := func(v string) (string, error) { return ExpandLLD(v, macros, false, profile) }
+		for _, field := range []*string{&tr.Name, &tr.EventName} {
+			v, err := expand(*field)
 			if err != nil {
 				return err
 			}
 			*field = v
 		}
-		for j, dep := range tr.Dependencies {
-			v, err := ExpandLLD(dep, macros, false, profile)
-			if err != nil {
-				return err
-			}
-			tr.Dependencies[j] = v
+		if err := ExpandTriggerExpressions(tr, expand); err != nil {
+			return err
 		}
 		tags, err := tr.Tags.Expand(func(v string) (string, error) { return ExpandLLD(v, macros, false, profile) })
 		if err != nil {

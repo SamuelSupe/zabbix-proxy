@@ -6,8 +6,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"zabbix-proxy/internal/assessment"
@@ -152,7 +152,14 @@ func (g *Gateway) reloadLocked(ctx context.Context, path, expected string) (asse
 	g.statusMu.Unlock()
 	return preview, err
 }
-func (g *Gateway) fingerprint() string {
+
+type watchedFile struct {
+	info    os.FileInfo
+	digest  string
+	checked time.Time
+}
+
+func (g *Gateway) fingerprint(cache map[string]watchedFile, now time.Time) string {
 	c := g.watched.Load()
 	if c == nil || c.Path == "" {
 		return ""
@@ -163,15 +170,27 @@ func (g *Gateway) fingerprint() string {
 			paths = append(paths, p)
 		}
 	}
-	sort.Strings(paths)
 	files := map[string]string{}
 	for _, p := range paths {
+		info, statErr := os.Stat(p)
+		old := cache[p]
+		if statErr == nil && old.info != nil && os.SameFile(old.info, info) && old.info.Size() == info.Size() &&
+			old.info.Mode() == info.Mode() && old.info.ModTime() == info.ModTime() && now.Sub(old.checked) < time.Minute {
+			files[p] = old.digest
+			continue
+		}
 		b, e := config.ReadSourceFile(p)
 		if e != nil {
 			files[p] = "unreadable"
 		} else {
 			h := sha256.Sum256(b)
 			files[p] = hex.EncodeToString(h[:])
+		}
+		cache[p] = watchedFile{info, files[p], now}
+	}
+	for p := range cache {
+		if _, current := files[p]; !current {
+			delete(cache, p)
 		}
 	}
 	return assessment.Hash(files)
@@ -180,6 +199,7 @@ func (g *Gateway) refresh(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	observed := assessment.Hash(g.source.Load().Files)
+	files := make(map[string]watchedFile)
 	interval := func() time.Duration {
 		c := g.source.Load()
 		if c == nil || c.API == nil {
@@ -202,7 +222,7 @@ func (g *Gateway) refresh(ctx context.Context) {
 			if g.replicaSourceMismatch.Load() {
 				continue
 			}
-			fingerprint := g.fingerprint()
+			fingerprint := g.fingerprint(files, now)
 			localChanged := fingerprint != "" && fingerprint != observed
 			retryFailed := g.syncError.Load() && !now.Before(nextRetry)
 			if !localChanged && !retryFailed && (period == 0 || now.Before(nextAPI)) {

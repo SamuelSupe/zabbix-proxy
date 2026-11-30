@@ -255,7 +255,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			if errors.As(err, &conflict) {
 				d.Code = "discovery_collision"
 				d.Host = conflict.Host
-				d.Object = SafeKey(conflict.Key)
+				d.Object = conflict.Key
 			}
 			p.Report.Status = "blocked"
 			p.Report.GraphValidation = "failed"

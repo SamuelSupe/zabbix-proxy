@@ -8,9 +8,12 @@ import (
 )
 
 type agentReceipt struct {
-	Session string
-	IDs     []uint64
+	Session  string
+	IDs      []uint64
+	Observed int64 `json:",omitempty"`
 }
+
+const agentReceiptLastSeen = "agent:receipt-last:"
 
 // Each range is inclusive. Preserve holes so a delayed value can still arrive.
 type receiptIDs [][2]uint64

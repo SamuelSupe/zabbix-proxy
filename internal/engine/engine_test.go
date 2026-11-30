@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/native"
 	"zabbix-proxy/internal/store"
@@ -21,6 +24,76 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func TestIndependentMetricCommitsWhileScriptWaits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+			fmt.Fprint(w, "12")
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	c := &config.Config{Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Items: []config.Item{
+		{Key: "slow", ValueType: "uint", Preprocessing: []config.Step{{Type: "JAVASCRIPT", Params: []string{fmt.Sprintf(`return new HttpRequest().get(%q);`, upstream.URL)}}}},
+		{Key: "fast", ValueType: "uint"},
+	}}}}
+	snap, err := c.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(t.TempDir(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	raw := "3"
+	now := time.Now().Unix()
+	if got, _, err := s.AcceptAgent(ctx, snap, "h", "s", []wire.Value{{Key: "slow", Clock: now, Value: &raw}, {Key: "fast", Clock: now, Value: &raw}}); err != nil || got != 2 {
+		t.Fatal(got, err)
+	}
+	e := &Engine{Store: s}
+	finished := make(chan struct{})
+	var runErr error
+	go func() { defer close(finished); defer e.Close(); runErr = e.processBatch(ctx) }()
+	defer func() { cancel(); <-finished }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("script did not reach fixture", ctx.Err())
+	}
+	for {
+		ready := s.DeliveryChanged("metric")
+		status, err := s.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status["inbox"] == 1 && status["outbox_metric"] == 1 {
+			break
+		}
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal("second item waited for unrelated script", ctx.Err())
+		}
+	}
+	close(release)
+	select {
+	case <-finished:
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("script did not finish", ctx.Err())
+	}
 }
 
 func BenchmarkProcessConfiguration(b *testing.B) {

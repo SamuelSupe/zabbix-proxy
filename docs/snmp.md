@@ -41,6 +41,8 @@ hosts:
 
 设备地址为 `IP:port`、`DNS:port` 或 `[IPv6]:port`；默认 UDP，可配置 `transport: tcp`。主接口用于未显式设置 `snmp_interface` 的检查项；多个接口必须具有不同 ID，最多一个主接口。显式引用不存在的接口会阻止发布，不会回退到另一设备。纯 SNMP 设备无需 Agent 的 `allowed_ips`。
 
+通用网络设备与 Cisco IOS 模板中的三个默认 ICMP 简单检查由网关执行。导入时保留接口引用；本地检查使用 `mode: icmp`，可通过 `icmp_interface` 指定接口。没有指定时优先使用主 Agent 接口，再使用主 SNMP 接口。每轮发送三个 ICMP Echo。至少一个应答时 `icmpping` 为 1，`icmppingloss` 给出丢包百分比，`icmppingsec` 给出应答的平均往返秒数。全部丢包时三项分别为 0、100、0。命令缺失、权限不足、DNS 解析失败会产生采集错误。当前支持裸键和空参数列表，带目标或包数等自定义参数的简单检查会在导入时提示原因。Linux 依赖见 [部署说明](linux-deployment.md)。
+
 支持 SNMPv1、v2c、v3。v3 配置示例：
 
 ```yaml
@@ -93,6 +95,8 @@ snmp_objects:
 ## MIB 与类型
 
 使用 Net-SNMP 解析 OID 和格式化值，使用 GoSNMP 处理网络与 USM。构建需要 `libsnmp-dev`，运行需要 `libsnmp40`，Dockerfile 已包含依赖。运行镜像不需要 snmp/snmpd 命令。
+
+SNMPv3 轮询复用有界的独占会话，保留设备 EngineID 和已本地化的 USM 密钥。端点和凭据变化后按新配置建连，闲置超过一分钟的旧会话不会复用。UDP Trap 的主机名来源由后台解析，字面 IP 和 CIDR 的匹配无需等待 DNS。认证 Trap 的 USM 时钟按稳定主机身份保存，主机改名后继续使用原时钟。按主机名保存的旧时钟在符合原时间窗口的通知到来时迁移。
 
 推荐数字 OID。常用 SNMPv2-MIB/IF-MIB 名称具有内置数字别名；其他符号依赖实际安装的 MIB。默认不自动加载系统全部 MIB，避免 Debian 缺失可选 IETF 文本文件时打印大量错误。需要厂商 MIB 时，在进程启动前配置 Net-SNMP 的 `MIBS` 和 `MIBDIRS` 并挂载模块及其依赖；MIB 集合变化需要重启进程。
 

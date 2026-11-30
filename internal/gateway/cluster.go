@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -49,7 +50,7 @@ type domainPlacement struct {
 
 type clusterDomain struct {
 	config *config.Config
-	store  *store.Store
+	store  atomic.Pointer[store.Store]
 	active atomic.Pointer[Gateway]
 }
 
@@ -166,37 +167,9 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	for id, d := range cfg.Domains {
-		if cfg.Node != d.Primary && cfg.Node != d.Standby {
-			continue
+		if cfg.Node == d.Primary || cfg.Node == d.Standby {
+			c.local[id] = &clusterDomain{}
 		}
-		dc, err := config.Read(d.Config)
-		if err != nil {
-			return fmt.Errorf("load domain %s: %w", id, err)
-		}
-		options := store.ReplicaOptions{ReplicaAssignment: store.ReplicaAssignment{
-			Domain: id, Epoch: d.Epoch, Primary: d.Primary, Standby: d.Standby,
-		}, Node: cfg.Node}
-		if cfg.Node == d.Primary {
-			options.Send = func(ctx context.Context, body []byte) error {
-				ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				defer cancel()
-				resp, err := c.call(ctx, d.Standby, http.MethodPost, "/domains/"+id+"/wal", body)
-				if err != nil {
-					return err
-				}
-				resp.Body.Close()
-				if resp.StatusCode != http.StatusNoContent {
-					return fmt.Errorf("standby %s rejected WAL (%d)", d.Standby, resp.StatusCode)
-				}
-				return nil
-			}
-		}
-		s, err := store.OpenReplicated(dc.StateDir, dc.MaxPending, options)
-		if err != nil {
-			return fmt.Errorf("open domain %s: %w", id, err)
-		}
-		defer s.Close()
-		c.local[id] = &clusterDomain{config: dc, store: s}
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -220,16 +193,18 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: roots,
 			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}}
-	errs := make(chan error, 2)
+	errs := make(chan error, len(c.local)+2)
 	var wg sync.WaitGroup
-	for id, local := range c.local {
-		if cfg.Domains[id].Primary == cfg.Node {
-			wg.Go(func() { c.runPrimary(ctx, id, local) })
-		}
-	}
-	wg.Go(func() { c.refreshAgentRoutes(ctx) })
 	wg.Go(func() { errs <- server.ServeTLS(internal, "", "") })
 	wg.Go(func() { errs <- c.acceptAgents(ctx, ingress) })
+	wg.Go(func() { c.refreshAgentRoutes(ctx) })
+	for id, local := range c.local {
+		wg.Go(func() {
+			if err := c.runDomain(ctx, id, local); err != nil {
+				errs <- err
+			}
+		})
+	}
 	var result error
 	select {
 	case <-ctx.Done():
@@ -246,17 +221,57 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 	return result
 }
 
-func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterDomain) {
+func (c *clusterNode) runDomain(ctx context.Context, id string, local *clusterDomain) error {
+	d := c.config.Domains[id]
+	dc, err := config.Read(d.Config)
+	if err != nil {
+		return fmt.Errorf("load domain %s: %w", id, err)
+	}
+	options := store.ReplicaOptions{ReplicaAssignment: store.ReplicaAssignment{
+		Domain: id, Epoch: d.Epoch, Primary: d.Primary, Standby: d.Standby,
+	}, Node: c.config.Node}
+	if c.config.Node == d.Primary {
+		options.Send = func(ctx context.Context, body []byte) error {
+			ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			resp, err := c.call(ctx, d.Standby, http.MethodPost, "/domains/"+id+"/wal", body)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				return fmt.Errorf("standby %s rejected WAL (%d)", d.Standby, resp.StatusCode)
+			}
+			return nil
+		}
+	}
+	st, err := store.OpenReplicated(dc.StateDir, dc.MaxPending, options)
+	if err != nil {
+		return fmt.Errorf("open domain %s: %w", id, err)
+	}
+	defer st.Close()
+	local.config = dc
+	local.store.Store(st)
+	defer local.store.Store(nil)
+	if c.config.Node == d.Primary {
+		c.runPrimary(ctx, id, local, st)
+	} else {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterDomain, st *store.Store) {
 	// A replication interruption restarts the workers, but Zabbix resets the
 	// preprocessing baseline only when the primary process starts.
 	initialized := false
 	for ctx.Err() == nil {
-		err := local.store.ResumeReplication(ctx)
+		err := st.ResumeReplication(ctx)
 		if err == nil {
 			var g *Gateway
-			g, err = newGateway(ctx, local.config, local.store, true)
+			g, err = newGateway(ctx, local.config, st, true)
 			if err == nil && !initialized {
-				err = local.store.ResetRuntimeCaches(ctx)
+				err = st.ResetRuntimeCaches(ctx)
 				initialized = err == nil
 			}
 			if err == nil {
@@ -267,6 +282,7 @@ func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterD
 					err = g.run(ctx, false)
 					local.active.Store(nil)
 					stop()
+					local.config = g.source.Load()
 				}
 			}
 		}
@@ -280,10 +296,13 @@ func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterD
 	}
 }
 
-func (c *clusterNode) call(ctx context.Context, node, method, path string, data []byte) (*http.Response, error) {
+func (c *clusterNode) call(ctx context.Context, node, method, path string, data []byte, etags ...string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.config.Nodes[node]+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
+	}
+	if len(etags) != 0 && etags[0] != "" {
+		req.Header.Set("If-None-Match", etags[0])
 	}
 	return c.clients[node].Do(req)
 }
@@ -306,12 +325,17 @@ func (c *clusterNode) receiveWAL(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "replica source is not authorized", http.StatusForbidden)
 		return
 	}
+	st := local.store.Load()
+	if st == nil {
+		http.Error(w, "domain standby opening", http.StatusServiceUnavailable)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, store.MaxReplicaRecord))
 	if err != nil {
 		http.Error(w, "invalid replica record", http.StatusBadRequest)
 		return
 	}
-	if err := local.store.ApplyReplica(r.Context(), d.Primary, body); err != nil {
+	if err := st.ApplyReplica(r.Context(), d.Primary, body); err != nil {
 		slog.Warn("WAL replica rejected transaction", "domain", id, "error", err)
 		http.Error(w, "replica cannot apply transaction", http.StatusConflict)
 		return
@@ -342,8 +366,20 @@ func (c *clusterNode) listAgents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "domain snapshot unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	body, err := json.Marshal(routes)
+	if err != nil || len(body) > 16<<20 {
+		http.Error(w, "domain directory exceeds limit", http.StatusServiceUnavailable)
+		return
+	}
+	digest := fmt.Sprintf("\"%x\"", sha256.Sum256(body))
+	w.Header().Set("ETag", digest)
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Header.Get("If-None-Match") == digest {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(routes)
+	_, _ = w.Write(body)
 }
 
 func (c *clusterNode) domainAgents(ctx context.Context, g *Gateway, id string) ([]agentRoute, error) {
@@ -352,13 +388,14 @@ func (c *clusterNode) domainAgents(ctx context.Context, g *Gateway, id string) (
 		return nil, err
 	}
 	routes := make([]agentRoute, 0, len(snap.Hosts))
+	tls, _ := g.tlsConfig(snap)
 	for _, h := range snap.Hosts {
 		if !config.Active(h.Enabled) || len(h.Allowed) == 0 && !config.AgentAccepts(h, "psk") && !config.AgentAccepts(h, "cert") {
 			continue
 		}
 		route := agentRoute{Host: h.Name, Domain: id}
 		if config.AgentAccepts(h, "psk") {
-			route.PSKIdentity, route.PSKFile = h.PSKIdentity, h.PSKFile
+			route.PSKIdentity, route.PSKHex = h.PSKIdentity, tls.ServerKeys[h.PSKIdentity]
 		}
 		routes = append(routes, route)
 	}
@@ -376,10 +413,11 @@ func (c *clusterNode) refreshAgentRoutes(ctx context.Context) {
 	for id, placement := range c.config.Domains {
 		workers.Go(func() {
 			var previous []agentRoute
+			var etag string
 			first := true
 			for ctx.Err() == nil {
-				routes, err := c.fetchAgentRoutes(ctx, id, placement)
-				if first || err == nil && !slices.Equal(previous, routes) {
+				routes, unchanged, err := c.fetchAgentRoutes(ctx, id, placement, &etag)
+				if err == nil && !unchanged && (first || !slices.Equal(previous, routes)) {
 					select {
 					case updates <- update{id, routes}:
 					case <-ctx.Done():
@@ -397,8 +435,6 @@ func (c *clusterNode) refreshAgentRoutes(ctx context.Context) {
 	}
 	known := map[string][]agentRoute{}
 	var routes map[string]agentRoute
-	keys := time.NewTicker(time.Second)
-	defer keys.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -410,7 +446,6 @@ func (c *clusterNode) refreshAgentRoutes(ctx context.Context) {
 				continue
 			}
 			routes = mergeAgentRoutes(known)
-		case <-keys.C:
 		}
 		if routes != nil {
 			tlsConfig, digests := agentTLSConfig(c.config.AgentTLS, routes)
@@ -434,37 +469,42 @@ func mergeAgentRoutes(known map[string][]agentRoute) map[string]agentRoute {
 	return routes
 }
 
-func (c *clusterNode) fetchAgentRoutes(ctx context.Context, id string, placement domainPlacement) ([]agentRoute, error) {
+func (c *clusterNode) fetchAgentRoutes(ctx context.Context, id string, placement domainPlacement, etag *string) ([]agentRoute, bool, error) {
 	if c.config.Node != placement.Primary {
-		return c.remoteAgents(ctx, id, placement)
+		return c.remoteAgents(ctx, id, placement, etag)
 	}
 	if g := c.primary(id); g != nil {
-		return c.domainAgents(ctx, g, id)
+		routes, err := c.domainAgents(ctx, g, id)
+		return routes, false, err
 	}
-	return nil, fmt.Errorf("local domain not ready")
+	return nil, false, fmt.Errorf("local domain not ready")
 }
 
-func (c *clusterNode) remoteAgents(ctx context.Context, id string, d domainPlacement) ([]agentRoute, error) {
+func (c *clusterNode) remoteAgents(ctx context.Context, id string, d domainPlacement, etag *string) ([]agentRoute, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	resp, err := c.call(ctx, d.Primary, http.MethodGet, "/domains/"+id+"/agents", nil)
+	resp, err := c.call(ctx, d.Primary, http.MethodGet, "/domains/"+id+"/agents", nil, *etag)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && *etag != "" {
+		return nil, true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("domain directory unavailable")
+		return nil, false, fmt.Errorf("domain directory unavailable")
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if err != nil || len(raw) > 16<<20 {
-		return nil, fmt.Errorf("domain directory unavailable or exceeds limit")
+		return nil, false, fmt.Errorf("domain directory unavailable or exceeds limit")
 	}
 	var routes []agentRoute
 	if err := json.Unmarshal(raw, &routes); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for i := range routes {
 		routes[i].Domain = id
 	}
-	return routes, nil
+	*etag = resp.Header.Get("ETag")
+	return routes, false, nil
 }

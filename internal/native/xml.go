@@ -110,7 +110,27 @@ func XMLToJSON(value string) (string, error) {
 	encoded, err := json.Marshal(map[string]any{root.Name: convert(root)})
 	return string(encoded), err
 }
+
+func validXMLName(name string) bool {
+	for i, r := range name {
+		if r == ':' || r == '_' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' ||
+			r >= 0xc0 && r <= 0xd6 || r >= 0xd8 && r <= 0xf6 || r >= 0xf8 && r <= 0x2ff ||
+			r >= 0x370 && r <= 0x37d || r >= 0x37f && r <= 0x1fff || r >= 0x200c && r <= 0x200d ||
+			r >= 0x2070 && r <= 0x218f || r >= 0x2c00 && r <= 0x2fef || r >= 0x3001 && r <= 0xd7ff ||
+			r >= 0xf900 && r <= 0xfdcf || r >= 0xfdf0 && r <= 0xfffd || r >= 0x10000 && r <= 0xeffff {
+			continue
+		}
+		if i == 0 || !(r == '-' || r == '.' || r >= '0' && r <= '9' || r == 0xb7 || r >= 0x300 && r <= 0x36f || r >= 0x203f && r <= 0x2040) {
+			return false
+		}
+	}
+	return name != ""
+}
+
 func JSONToXML(value string) (string, error) {
+	if len(value) > 32<<20 {
+		return "", fmt.Errorf("JSON exceeds 32 MiB")
+	}
 	decoder := json.NewDecoder(strings.NewReader(value))
 	decoder.UseNumber()
 	var document map[string]any
@@ -129,7 +149,7 @@ func JSONToXML(value string) (string, error) {
 		if depth > 128 || nodes > 100000 {
 			return fmt.Errorf("XML complexity limit exceeded")
 		}
-		if strings.ContainsAny(name, " <>\"'&=\t\r\n/") || name == "" {
+		if !validXMLName(name) {
 			return fmt.Errorf("invalid XML name")
 		}
 		if array, ok := value.([]any); ok {
@@ -149,8 +169,15 @@ func JSONToXML(value string) (string, error) {
 			}
 			sort.Strings(keys)
 			for _, key := range keys {
-				if strings.HasPrefix(key, "@") {
-					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: strings.TrimPrefix(key, "@")}, Value: fmt.Sprint(object[key])})
+				if name, ok := strings.CutPrefix(key, "@"); ok {
+					if !validXMLName(name) {
+						return fmt.Errorf("invalid XML attribute name")
+					}
+					value := ""
+					if object[key] != nil {
+						value = fmt.Sprint(object[key])
+					}
+					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: name}, Value: value})
 				}
 			}
 		}
@@ -163,6 +190,9 @@ func JSONToXML(value string) (string, error) {
 					continue
 				}
 				if key == "#text" {
+					if object[key] == nil {
+						continue
+					}
 					if err := encoder.EncodeToken(xml.CharData(fmt.Sprint(object[key]))); err != nil {
 						return err
 					}

@@ -58,30 +58,109 @@ func RediscoveredEnabled(previous *bool, disabledByDiscovery bool) *bool {
 	return previous
 }
 
-// DiscoveredItemIndex matches the original key pattern against the current row,
-// so editing a UUID-backed prototype key keeps the instance's history identity.
-func DiscoveredItemIndex(items []Item, fresh Item) (int, error) {
+type discoveredItemFamily struct {
+	parent  int64
+	source  string
+	pattern string
+}
+
+type discoveredItemPattern struct {
+	key, version string
+	first        int
+	byKey        map[string]int
+}
+
+// DiscoveredItems indexes the prior graph. A renamed prototype can have
+// several definitions, but each definition only needs one expansion per row.
+type DiscoveredItems struct {
+	byID     map[[2]int64]int
+	byKey    map[string]int
+	patterns map[discoveredItemFamily][]discoveredItemPattern
+	legacy   map[discoveredItemFamily]map[string]int
+}
+
+func IndexDiscoveredItems(items []Item) *DiscoveredItems {
+	d := &DiscoveredItems{
+		byID: make(map[[2]int64]int, len(items)), byKey: make(map[string]int, len(items)),
+		patterns: make(map[discoveredItemFamily][]discoveredItemPattern),
+		legacy:   make(map[discoveredItemFamily]map[string]int),
+	}
+	type definition struct{ key, version string }
+	positions := make(map[discoveredItemFamily]map[definition]int)
 	for i, old := range items {
-		if old.DiscoveryParent != fresh.DiscoveryParent {
+		d.byKey[old.Key] = i
+		if old.DiscoveryParent == 0 {
 			continue
 		}
-		if fresh.ID != 0 && fresh.ID == old.ID {
-			return i, nil
+		if old.ID != 0 {
+			d.byID[[2]int64{old.DiscoveryParent, old.ID}] = i
 		}
-		if old.SourceID != fresh.SourceID || old.SourceID == "" && old.DiscoveryKey != "" && old.DiscoveryKey != fresh.DiscoveryKey {
+		family := discoveredItemFamily{parent: old.DiscoveryParent, source: old.SourceID}
+		if old.DiscoveryKey == "" {
+			if d.legacy[family] == nil {
+				d.legacy[family] = make(map[string]int)
+			}
+			d.legacy[family][old.Key] = i
 			continue
 		}
-		if old.DiscoveryKey != "" {
-			key, err := ExpandLLD(old.DiscoveryKey, fresh.DiscoveryMacros, false, old.SemanticsVersion)
-			if err != nil {
-				return -1, err
-			}
-			if key == old.Key {
-				return i, nil
-			}
-		} else if old.Key == fresh.Key {
-			return i, nil
+		if old.SourceID == "" {
+			family.pattern = old.DiscoveryKey
+		}
+		if positions[family] == nil {
+			positions[family] = make(map[definition]int)
+		}
+		key := definition{old.DiscoveryKey, old.SemanticsVersion}
+		position, exists := positions[family][key]
+		if !exists {
+			position = len(d.patterns[family])
+			positions[family][key] = position
+			d.patterns[family] = append(d.patterns[family], discoveredItemPattern{key.key, key.version, i, make(map[string]int)})
+		}
+		index := d.patterns[family][position].byKey
+		keyValue := originalKey(old)
+		if _, exists := index[keyValue]; !exists {
+			index[keyValue] = i
 		}
 	}
-	return -1, nil
+	return d
+}
+
+// Match finds the previous instance before applying changes to the graph.
+func (d *DiscoveredItems) Match(fresh Item) (int, error) {
+	if i, ok := d.byID[[2]int64{fresh.DiscoveryParent, fresh.ID}]; ok {
+		return i, nil
+	}
+	family := discoveredItemFamily{parent: fresh.DiscoveryParent, source: fresh.SourceID}
+	match, ok := d.legacy[family][fresh.Key]
+	if !ok {
+		match = -1
+	}
+	if fresh.SourceID == "" {
+		family.pattern = fresh.DiscoveryKey
+	}
+	for _, pattern := range d.patterns[family] {
+		if match >= 0 && pattern.first >= match {
+			break
+		}
+		key, err := ExpandLLD(pattern.key, fresh.DiscoveryMacros, false, pattern.version)
+		if err != nil {
+			return -1, err
+		}
+		if i, ok := pattern.byKey[key]; ok && (match < 0 || i < match) {
+			match = i
+		}
+	}
+	return match, nil
+}
+
+func (d *DiscoveredItems) Collides(key string, index int) bool {
+	i, ok := d.byKey[key]
+	return ok && i != index
+}
+
+func (d *DiscoveredItems) ReplaceKey(before, after string, index int) {
+	if before != after {
+		delete(d.byKey, before)
+	}
+	d.byKey[after] = index
 }

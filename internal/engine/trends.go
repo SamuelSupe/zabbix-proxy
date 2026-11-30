@@ -112,6 +112,18 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 	return nil
 }
 func trendWindow(argument string, clock int64, zone string) (int64, int64, error) {
+	loc := time.UTC
+	if zone != "" {
+		var err error
+		loc, err = time.LoadLocation(zone)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return trendWindowIn(argument, clock, loc)
+}
+
+func trendWindowIn(argument string, clock int64, loc *time.Location) (int64, int64, error) {
 	period, shift, ok := strings.Cut(argument, ":")
 	if !ok || len(period) < 2 {
 		return 0, 0, fmt.Errorf("trend period requires time shift")
@@ -129,13 +141,6 @@ func trendWindow(argument string, clock int64, zone string) (int64, int64, error
 	}
 	if !strings.Contains(shift, "/") {
 		return 0, 0, fmt.Errorf("trend shift requires a calendar boundary")
-	}
-	loc := time.UTC
-	if zone != "" {
-		loc, err = time.LoadLocation(zone)
-		if err != nil {
-			return 0, 0, err
-		}
 	}
 	end, err := shiftHistoryTime(time.Unix(clock, 0).In(loc), shift)
 	if err != nil {
@@ -171,18 +176,24 @@ func (e *Engine) trend(ctx context.Context, h *config.Host, item *config.Item, i
 // An empty range is Unknown without an error. Seasonal functions may skip it;
 // corrupt or unrepresentable data must not be treated as a missing season.
 func (e *Engine) trendRange(ctx context.Context, item *config.Item, r *store.Result, fn string, start, end int64) (val, error) {
-	var err error
 	count := uint64(0)
 	sum := new(big.Float).SetPrec(128)
 	minimum, maximum := math.Inf(1), math.Inf(-1)
+	keys := make([]string, 0, max(0, (end-start)/3600))
 	for hour := start; hour < end; hour += 3600 {
-		key := trendKey(item.ID, hour, item.ValueType)
-		raw, ok := r.State[key]
-		if !ok {
-			raw, err = e.readState(ctx, key)
-			if err != nil {
-				return val{}, fmt.Errorf("invalid or unrepresentable trend data")
-			}
+		keys = append(keys, trendKey(item.ID, hour, item.ValueType))
+	}
+	values := make([]string, len(keys))
+	read := e.Store.StateValues
+	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
+		read = batch.StateValues
+	}
+	if err := read(ctx, keys, values); err != nil {
+		return val{}, err
+	}
+	for i, raw := range values {
+		if value, ok := r.State[keys[i]]; ok {
+			raw = value
 		}
 		if raw == "" {
 			continue

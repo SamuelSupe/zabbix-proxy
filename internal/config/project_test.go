@@ -212,3 +212,17 @@ func BenchmarkProjectDiscoveredHosts(b *testing.B) {
 		}
 	}
 }
+
+func TestRediscoveredDatabaseKeepsIdentityAcrossUserMacroExpansion(t *testing.T) {
+	old := Item{ID: 42, SourceID: "prototype", DiscoveryParent: 3, DiscoveryKey: `db.size["{$SESSION}","{#DB}"]`,
+		OriginalKey: `db.size["{$SESSION}","orders"]`, Key: `db.size["production","orders"]`}
+	fresh := Item{SourceID: old.SourceID, DiscoveryParent: 3, DiscoveryKey: old.DiscoveryKey, DiscoveryMacros: map[string]string{"{#DB}": "orders"}}
+	items := IndexDiscoveredItems([]Item{old})
+	if index, err := items.Match(fresh); err != nil || index != 0 {
+		t.Fatal(index, err)
+	}
+	fresh.DiscoveryMacros["{#DB}"] = "users"
+	if index, err := items.Match(fresh); err != nil || index != -1 {
+		t.Fatal(index, err)
+	}
+}

@@ -79,6 +79,10 @@ type Result struct {
 }
 
 func Collect(ctx context.Context, h config.Host, items []config.Item, maxBytes int) []Result {
+	return (*Collector)(nil).Collect(ctx, h, items, maxBytes)
+}
+
+func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.Item, maxBytes int) []Result {
 	out := make([]Result, len(items))
 	if len(items) == 0 {
 		return out
@@ -98,13 +102,30 @@ func Collect(ctx context.Context, h config.Host, items []config.Item, maxBytes i
 		fail(err)
 		return out
 	}
-	if err = x.Connect(); err != nil {
-		fail(fmt.Errorf("SNMP connection failed"))
-		return out
+	var identity [32]byte
+	if c != nil && x.Version == gosnmp.Version3 {
+		identity = sessionIdentity(x)
+		x = c.borrow(x, identity)
 	}
-	defer x.Conn.Close()
-	stop := context.AfterFunc(ctx, func() { x.Conn.Close() })
-	defer stop()
+	if x.Conn == nil {
+		if err := x.Connect(); err != nil {
+			fail(fmt.Errorf("SNMP connection failed"))
+			return out
+		}
+	}
+	canceled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { x.Conn.Close(); close(canceled) })
+	defer func() {
+		if !stop() {
+			<-canceled
+			return
+		}
+		if c != nil && x.Version == gosnmp.Version3 && ctx.Err() == nil && out[0].Reachable {
+			c.release(x, identity)
+		} else {
+			x.Conn.Close()
+		}
+	}()
 	specs := make([]Spec, len(items))
 	var oids []string
 	for i, it := range items {
@@ -151,67 +172,108 @@ func Collect(ctx context.Context, h config.Host, items []config.Item, maxBytes i
 			return out
 		}
 		getMany(x, []string{found}, out, 0)
-	case "walk", "discovery":
+	case "walk":
 		var text strings.Builder
-		objects := map[string]map[string]string{}
-		for i, oid := range spec.OIDs {
-			rows, e := walk(x, oid, maxBytes-text.Len(), spec.Kind == "walk" || config.Active(s.Combined))
-			if e != nil {
-				out[0].Err = e
-				return out
-			}
-			out[0].Reachable = true
-			for _, row := range rows {
-				if spec.Kind == "walk" {
-					line, e := FormatPDU(row, true)
-					if e != nil {
-						out[0].Err = e
-						return out
+		for _, oid := range spec.OIDs {
+			var err error
+			if strings.HasSuffix(oid, ".0") {
+				var scalar *gosnmp.SnmpPDU
+				scalar, err = readWalkScalar(x, oid)
+				if err == nil && scalar != nil {
+					var line string
+					line, err = FormatPDU(*scalar, true)
+					if err == nil && text.Len()+len(line)+1 > maxBytes {
+						err = fmt.Errorf("SNMP walk exceeds configured frame limit")
 					}
-					if text.Len()+len(line)+1 > maxBytes {
-						out[0].Err = fmt.Errorf("SNMP walk exceeds configured frame limit")
-						return out
+					if err == nil {
+						text.WriteString(line)
+						text.WriteByte('\n')
+						out[0].Reachable = true
+						continue
+					}
+				}
+			}
+			if err == nil {
+				_, _, err = walkPDUs(x, oid, oid, "", maxBytes-text.Len(), true, func(row gosnmp.SnmpPDU) (int, error) {
+					line, err := FormatPDU(row, true)
+					if err != nil {
+						return 0, err
+					}
+					if len(line)+1 > maxBytes-text.Len() {
+						return 0, fmt.Errorf("SNMP walk exceeds configured frame limit")
 					}
 					text.WriteString(line)
 					text.WriteByte('\n')
-				} else {
-					index := strings.TrimPrefix(strings.TrimPrefix(row.Name, oid), ".")
-					if index == "" {
-						continue
-					}
-					v, e := PlainValue(row)
-					if e != nil {
-						out[0].Err = e
-						return out
-					}
-					if objects[index] == nil {
-						objects[index] = map[string]string{"{#SNMPINDEX}": index}
-					}
-					objects[index][spec.Fields[i]] = v
-				}
+					return len(line) + 1, nil
+				})
 			}
+			if err != nil {
+				out[0].Err = err
+				return out
+			}
+			out[0].Reachable = true
 		}
-		if spec.Kind == "walk" {
-			out[0].Value = strings.TrimSuffix(text.String(), "\n")
+		out[0].Value = strings.TrimSuffix(text.String(), "\n")
+	case "discovery":
+		objects := map[string]map[string]string{}
+		remaining := maxBytes
+		for i, oid := range spec.OIDs {
+			_, size, err := walkPDUs(x, oid, oid, "", remaining, config.Active(s.Combined), func(row gosnmp.SnmpPDU) (int, error) {
+				index := strings.TrimPrefix(strings.TrimPrefix(row.Name, oid), ".")
+				v, err := PlainValue(row)
+				if err != nil {
+					return 0, err
+				}
+				if objects[index] == nil {
+					objects[index] = map[string]string{"{#SNMPINDEX}": index}
+				}
+				objects[index][spec.Fields[i]] = v
+				return len(index) + len(v) + len(spec.Fields[i]) + 1, nil
+			})
+			if err != nil {
+				out[0].Err = err
+				return out
+			}
+			remaining -= size
+			out[0].Reachable = true
+		}
+		keys := make([]string, 0, len(objects))
+		for index := range objects {
+			keys = append(keys, index)
+		}
+		sort.Strings(keys)
+		rows := make([]map[string]string, 0, len(keys))
+		for _, key := range keys {
+			rows = append(rows, objects[key])
+		}
+		body, _ := json.Marshal(rows)
+		if len(body) > maxBytes {
+			out[0].Err = fmt.Errorf("SNMP discovery exceeds configured frame limit")
 		} else {
-			var keys []string
-			for index := range objects {
-				keys = append(keys, index)
-			}
-			sort.Strings(keys)
-			rows := make([]map[string]string, 0, len(keys))
-			for _, key := range keys {
-				rows = append(rows, objects[key])
-			}
-			b, _ := json.Marshal(rows)
-			if len(b) > maxBytes {
-				out[0].Err = fmt.Errorf("SNMP discovery exceeds configured frame limit")
-			} else {
-				out[0].Value = string(b)
-			}
+			out[0].Value = string(body)
 		}
 	}
 	return out
+}
+
+func readWalkScalar(x *gosnmp.GoSNMP, oid string) (*gosnmp.SnmpPDU, error) {
+	response, err := x.Get([]string{oid})
+	if err != nil {
+		return nil, fmt.Errorf("SNMP walk transport/authentication failed")
+	}
+	if response.Error == gosnmp.NoSuchName {
+		return nil, nil
+	}
+	if response.Error != gosnmp.NoError {
+		return nil, fmt.Errorf("SNMP walk protocol error: %s", response.Error)
+	}
+	for _, value := range response.Variables {
+		value.Name = "." + strings.TrimPrefix(value.Name, ".")
+		if value.Name == oid && value.Type != gosnmp.NoSuchObject && value.Type != gosnmp.NoSuchInstance && value.Type != gosnmp.EndOfMibView {
+			return &value, nil
+		}
+	}
+	return nil, nil
 }
 
 func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) {

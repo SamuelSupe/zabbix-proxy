@@ -176,11 +176,11 @@ func TestInlineLegacyOutputsMigrateWithoutChangingDeliveryIdentity(t *testing.T)
 		outputs = append(outputs, queuedOutput{ID: int64(i + 1), Output: Output{Category: category, Stream: "original", Payload: []byte(category + "-unchanged")}})
 	}
 	// Write the original inline transaction format, including retry and failed state.
-	if err = s.commitCore(transaction{Consume: inputIDs{in.ID}, Outputs: outputs}); err != nil {
+	if err = commitCoreFixture(s, transaction{Consume: inputIDs{in.ID}, Outputs: outputs}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(time.Hour).Unix()
-	if err = s.commitCore(transaction{Updates: []deliveryUpdate{{ID: 1, Action: "retry", Next: deadline, Error: "offline"}, {ID: 3, Action: "failed", Error: "invalid"}}}); err != nil {
+	if err = commitCoreFixture(s, transaction{Updates: []deliveryUpdate{{ID: 1, Action: "retry", Next: deadline, Error: "offline"}, {ID: 3, Action: "failed", Error: "invalid"}}}); err != nil {
 		t.Fatal(err)
 	}
 	s.data.Version = 12

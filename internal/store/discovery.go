@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"zabbix-proxy/internal/config"
@@ -39,9 +40,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	if rule == nil {
 		return nil
 	}
-	a, _ := json.Marshal(rule.Discovery)
-	b, _ := json.Marshal(d.Rule.Discovery)
-	if string(a) != string(b) {
+	if !sameDiscoveryDefinition(rule.Discovery, d.Rule.Discovery) {
 		return nil
 	}
 	parent := rule.ID
@@ -55,37 +54,40 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	}
 	changed := false
 	present := make(map[int64]bool, len(d.Items))
+	var items *config.DiscoveredItems
+	if len(d.Items) != 0 {
+		items = config.IndexDiscoveredItems(host.Items)
+	}
 	for _, it := range d.Items {
-		found, err := config.DiscoveredItemIndex(host.Items, it)
+		found, err := items.Match(it)
 		if err != nil {
 			return err
 		}
-		for i, existing := range host.Items {
-			if existing.Key == it.Key && i != found {
-				return fmt.Errorf("LLD item key collides with item %s", it.Key)
-			}
-		}
-		if found >= 0 {
-			it.ID = host.Items[found].ID
+		if items.Collides(it.Key, found) {
+			return fmt.Errorf("LLD item key collides with item %s", it.Key)
 		}
 
 		if found >= 0 {
 			previous := host.Items[found]
+			it.ID = previous.ID
+			if present[it.ID] {
+				return fmt.Errorf("multiple LLD rows claim item %d", it.ID)
+			}
 			it.Enabled = config.RediscoveredEnabled(previous.Enabled, previous.DiscoveryDisabled)
 			it.ManualEnabled = previous.ManualEnabled
 			it.DiscoveryDisabled = false
 			it.DiscoverySeen = previous.DiscoverySeen
-			a, _ := json.Marshal(previous)
-			b, _ := json.Marshal(it)
-			if string(a) != string(b) {
+			if !sameDiscoveryDefinition(previous, it) {
 				changed = true
 			}
+			items.ReplaceKey(previous.Key, it.Key, found)
 			host.Items[found] = it
 		} else {
 			if t.Identity == nil {
 				t.Identity = map[string]int64{}
 			}
 			it.ID = s.data.NextItem + int64(len(t.Identity)) + 1
+			items.ReplaceKey("", it.Key, len(host.Items))
 			host.Items = append(host.Items, it)
 			changed = true
 		}
@@ -130,28 +132,26 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		}
 	}
 	triggerIDs := map[string]bool{}
+	triggerIndex := make(map[string]int, len(host.Triggers))
+	for i, tr := range host.Triggers {
+		triggerIndex[tr.ID] = i
+	}
 	for _, tr := range d.Triggers {
 		triggerIDs[tr.ID] = true
-		found := false
-		for i, old := range host.Triggers {
-			if old.ID == tr.ID {
-				tr.Enabled = config.RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
-				tr.ManualEnabled = old.ManualEnabled
-				tr.DiscoveryDisabled = false
-				if old.DiscoveryParent != parent {
-					return fmt.Errorf("LLD trigger identity collision")
-				}
-				a, _ := json.Marshal(old)
-				b, _ := json.Marshal(tr)
-				if string(a) != string(b) {
-					changed = true
-				}
-				host.Triggers[i] = tr
-				found = true
-				break
+		if i, found := triggerIndex[tr.ID]; found {
+			old := host.Triggers[i]
+			tr.Enabled = config.RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
+			tr.ManualEnabled = old.ManualEnabled
+			tr.DiscoveryDisabled = false
+			if old.DiscoveryParent != parent {
+				return fmt.Errorf("LLD trigger identity collision")
 			}
-		}
-		if !found {
+			if !sameDiscoveryDefinition(old, tr) {
+				changed = true
+			}
+			host.Triggers[i] = tr
+		} else {
+			triggerIndex[tr.ID] = len(host.Triggers)
 			host.Triggers = append(host.Triggers, tr)
 			changed = true
 		}
@@ -165,7 +165,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	presentHosts := map[string]bool{}
 	updates, _ := config.ReconcileDiscoveredHosts(snap.Hosts, d.Hosts)
 	renames := map[string]string{}
-	created := map[string]bool{}
+	updated := map[string]bool{}
 	refreshedRules := map[string]map[int64]bool{}
 	for _, update := range updates {
 		found, child := update.Index, update.Host
@@ -180,20 +180,16 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		var rules map[int64]bool
 		for j := range child.Items {
 			it := &child.Items[j]
-			if old, ok := prior[it.Key]; ok {
+			if old, ok := prior[it.Key]; ok && old.HostObjectItem == it.HostObjectItem {
 				it.ID = old.ID
 			} else {
 				// Unlinking clears template objects. Relinking creates a new identity and
 				// must not revive the old object's history, log cursor or preprocessing.
-				key := it.OriginalKey
-				if key == "" {
-					key = it.Key
-				}
 				if t.Identity == nil {
 					t.Identity = map[string]int64{}
 				}
 				it.ID = s.data.NextItem + int64(len(t.Identity)) + 1
-				t.Identity[identityKey(config.HostIdentity(child), key)] = it.ID
+				t.Identity[identityKey(config.HostIdentity(child), itemIdentityKey(*it))] = it.ID
 			}
 			if it.Discovery != nil {
 				if rules == nil {
@@ -204,8 +200,8 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		}
 		refreshedRules[child.Name] = rules
 		presentHosts[config.HostIdentity(child)] = true
+		updated[config.HostIdentity(child)] = true
 		if found < 0 {
-			created[config.HostIdentity(child)] = true
 			snap.Hosts = append(snap.Hosts, child)
 			changed = true
 			continue
@@ -216,7 +212,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		config.PrepareHostObjects(&prepared)
 		child = prepared.Hosts[0]
 		for i := range child.Items {
-			if item := &child.Items[i]; item.HostObjectItem {
+			if item := &child.Items[i]; item.HostObjectItem && prior[item.Key].HostObjectItem {
 				item.ID = prior[item.Key].ID
 			}
 		}
@@ -233,9 +229,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 			}
 		}
 		oldName := before.Name
-		a, _ := json.Marshal(before)
-		b, _ := json.Marshal(child)
-		if string(a) != string(b) {
+		if !sameDiscoveryDefinition(before, child) {
 			snap.Hosts[found] = child
 			changed = true
 		}
@@ -245,7 +239,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	}
 	if len(renames) != 0 {
 		for i := range snap.Hosts {
-			if !created[config.HostIdentity(snap.Hosts[i])] {
+			if !updated[config.HostIdentity(snap.Hosts[i])] {
 				config.RebindHostReferences(snap.Hosts[i:i+1], renames)
 			}
 		}
@@ -275,24 +269,35 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		snap.Revision = s.data.Revision + 1
 		t.Snapshot = snap
 	}
+	if len(d.Nested) == 0 {
+		return nil
+	}
+	hostIndex := make(map[string]int, len(snap.Hosts))
+	for i, h := range snap.Hosts {
+		hostIndex[h.Name] = i
+	}
+	nestedItems := make(map[string]map[string]*config.Item)
+	// Work spawned by a committed input must be allowed to drain when external
+	// admission is paused, just like the outputs produced by that input.
 	for _, nested := range d.Nested {
-		if len(s.data.Inbox)+len(s.data.Outbox)+len(t.Inputs)+len(t.Outputs) >= s.MaxPending {
-			return ErrFull
+		i, ok := hostIndex[nested.Host]
+		if !ok || !config.Active(snap.Hosts[i].Enabled) {
+			continue
 		}
-		var item config.Item
-		enabled := false
-		for _, h := range snap.Hosts {
-			if h.Name == nested.Host {
-				enabled = config.Active(h.Enabled)
-				for _, it := range h.Items {
-					if it.Key == nested.Key {
-						item = it
-						break
-					}
-				}
+		items := nestedItems[nested.Host]
+		if items == nil {
+			host := &snap.Hosts[i]
+			items = make(map[string]*config.Item, len(host.Items))
+			for i := range host.Items {
+				items[host.Items[i].Key] = &host.Items[i]
 			}
+			nestedItems[nested.Host] = items
 		}
-		if !enabled || !config.Active(item.Enabled) {
+		item, exists := items[nested.Key]
+		if !exists {
+			return fmt.Errorf("nested input references missing discovery %s", nested.Key)
+		}
+		if !config.Active(item.Enabled) {
 			continue
 		}
 		if item.ID == 0 || item.Mode != "nested" || item.Discovery == nil {
@@ -303,6 +308,16 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	}
 
 	return nil
+}
+
+func sameDiscoveryDefinition[T any](a, b T) bool {
+	if reflect.DeepEqual(a, b) {
+		return true
+	}
+	// Equivalent persisted definitions may differ only in omitted empty fields.
+	before, _ := json.Marshal(a)
+	after, _ := json.Marshal(b)
+	return string(before) == string(after)
 }
 
 const discoveryLastCheckPrefix = "lld:lastcheck:"

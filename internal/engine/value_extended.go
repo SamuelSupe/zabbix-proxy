@@ -140,7 +140,15 @@ func extendedValueFunction(name string, v []val) (val, bool) {
 		}
 		return textValue(text), true
 	case "replace":
-		return textValue(strings.ReplaceAll(valueString(a), valueString(v[1]), valueString(v[2]))), true
+		text, old, replacement := valueString(a), valueString(v[1]), valueString(v[2])
+		const maxResult = 1 << 20
+		count := strings.Count(text, old)
+		growth := len(replacement) - len(old)
+		if growth > 0 && (len(text) > maxResult || count > (maxResult-len(text))/growth) ||
+			growth <= 0 && len(text)+count*growth > maxResult {
+			return val{}, true
+		}
+		return textValue(strings.ReplaceAll(text, old, replacement)), true
 	case "repeat":
 		n, ok := asUint(v[1])
 		s := valueString(a)

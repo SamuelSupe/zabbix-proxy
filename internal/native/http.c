@@ -1,29 +1,74 @@
 #include "native.h"
 #include <curl/curl.h>
+#include <arpa/inet.h>
 #include <stdlib.h>
 #include <string.h>
 struct zhttp { CURL *handle; };
-struct response_buffer { char *data; size_t size,limit; };
+struct response_buffer { char *data; size_t size,capacity,limit; };
+static int restricted_ipv4(uint32_t ip) {
+ return (ip>>24)==0||(ip>>24)==127||(ip>>16)==0xa9fe||ip==0x646464c8;
+}
+static curl_socket_t restricted_socket(void *user,curlsocktype purpose,struct curl_sockaddr *address) {
+ if(address->family==AF_INET&&address->addrlen>=sizeof(struct sockaddr_in)){
+  struct sockaddr_in addr;memcpy(&addr,&address->addr,sizeof(addr));
+  if(restricted_ipv4(ntohl(addr.sin_addr.s_addr)))return CURL_SOCKET_BAD;
+ }else if(address->family==AF_INET6&&address->addrlen>=sizeof(struct sockaddr_in6)){
+  struct sockaddr_in6 addr;memcpy(&addr,&address->addr,sizeof(addr));
+  const struct in6_addr *ip=&addr.sin6_addr;
+  if(IN6_IS_ADDR_UNSPECIFIED(ip)||IN6_IS_ADDR_LOOPBACK(ip)||IN6_IS_ADDR_LINKLOCAL(ip))return CURL_SOCKET_BAD;
+  if(IN6_IS_ADDR_V4MAPPED(ip)){
+   uint32_t mapped;memcpy(&mapped,&ip->s6_addr[12],sizeof(mapped));
+   if(restricted_ipv4(ntohl(mapped)))return CURL_SOCKET_BAD;
+  }
+  struct in6_addr metadata;
+  if(inet_pton(AF_INET6,"fd00:ec2::254",&metadata)==1&&!memcmp(ip,&metadata,sizeof(metadata)))return CURL_SOCKET_BAD;
+ }else return CURL_SOCKET_BAD;
+ return socket(address->family,address->socktype,address->protocol);
+}
 static size_t receive_data(char *data,size_t size,size_t count,void *user) {
- struct response_buffer *buffer=user;size_t n=size*count;
+ struct response_buffer *buffer=user;
+ if(size&&count>SIZE_MAX/size)return 0;
+ size_t n=size*count;
  if(n>buffer->limit-buffer->size)return 0;
- char *grown=realloc(buffer->data,buffer->size+n+1);if(!grown)return 0;
- buffer->data=grown;memcpy(buffer->data+buffer->size,data,n);buffer->size+=n;buffer->data[buffer->size]=0;return n;
+ size_t need=buffer->size+n+1;
+ if(need>buffer->capacity){
+  size_t capacity=buffer->capacity?buffer->capacity*2:4096;
+  if(capacity<need)capacity=need;
+  if(capacity>buffer->limit+1)capacity=buffer->limit+1;
+  char *grown=realloc(buffer->data,capacity);if(!grown)return 0;
+  buffer->data=grown;buffer->capacity=capacity;
+ }
+ memcpy(buffer->data+buffer->size,data,n);buffer->size+=n;buffer->data[buffer->size]=0;return n;
 }
 zhttp *zhttp_new(void) { zhttp *request=calloc(1,sizeof(*request));if(!request)return NULL;request->handle=curl_easy_init();if(!request->handle){free(request);return NULL;}return request; }
 void zhttp_free(zhttp *request) { if(!request)return;curl_easy_cleanup(request->handle);free(request); }
-char *zhttp_request(zhttp *request,const char *url,const char *method,const char *data,size_t size,int has_data,const char *headers,const char *proxy,int set_proxy,long auth,const char *username,const char *password,size_t *response_size,long *status,char **response_headers,char **error) {
- struct response_buffer body={NULL,0,32*1024*1024},head={NULL,0,128*1024};struct curl_slist *fields=NULL;char *copy=strdup(headers),*save=NULL;
- for(char *line=strtok_r(copy,"\n",&save);line;line=strtok_r(NULL,"\n",&save))fields=curl_slist_append(fields,line);
+char *zhttp_request(zhttp *request,const char *url,const char *method,const char *data,size_t size,int has_data,const char *headers,const char *proxy,int set_proxy,int restricted,long auth,const char *username,const char *password,size_t *response_size,long *status,char **response_headers,char **error) {
+ struct response_buffer body={.limit=32*1024*1024},head={.limit=128*1024};struct curl_slist *fields=NULL;char *copy=strdup(headers),*save=NULL;
+ if(!copy){*error=strdup("cannot allocate HTTP headers");return NULL;}
+ for(char *line=strtok_r(copy,"\n",&save);line;line=strtok_r(NULL,"\n",&save)){
+  struct curl_slist *next=curl_slist_append(fields,line);
+  if(!next){curl_slist_free_all(fields);free(copy);*error=strdup("cannot allocate HTTP headers");return NULL;}
+  fields=next;
+ }
  CURL *curl=request->handle;
- curl_easy_setopt(curl,CURLOPT_URL,url);curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,method);
- curl_easy_setopt(curl,CURLOPT_POSTFIELDS,has_data?data:NULL);curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE,(long)size);
- curl_easy_setopt(curl,CURLOPT_NOBODY,strcmp(method,"HEAD")==0?1L:0L);
- curl_easy_setopt(curl,CURLOPT_HTTPHEADER,fields);curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,1L);curl_easy_setopt(curl,CURLOPT_MAXREDIRS,10L);
+ curl_easy_reset(curl);
+ curl_easy_setopt(curl,CURLOPT_URL,url);
+ if(strcmp(method,"HEAD")==0)curl_easy_setopt(curl,CURLOPT_NOBODY,1L);
+ else if(strcmp(method,"GET")!=0||has_data){
+  if(has_data||strcmp(method,"POST")==0){
+   curl_easy_setopt(curl,CURLOPT_POSTFIELDS,has_data?data:"");
+   curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE,(long)size);
+  }
+  if(strcmp(method,"POST")!=0)curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,method);
+ }
+ curl_easy_setopt(curl,CURLOPT_HTTPHEADER,fields);curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,restricted?0L:1L);curl_easy_setopt(curl,CURLOPT_MAXREDIRS,10L);
  curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"http,https");curl_easy_setopt(curl,CURLOPT_REDIR_PROTOCOLS_STR,"http,https");
  curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,5000L);curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,10000L);curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
  curl_easy_setopt(curl,CURLOPT_ACCEPT_ENCODING,"");curl_easy_setopt(curl,CURLOPT_HTTPAUTH,auth);curl_easy_setopt(curl,CURLOPT_USERNAME,username);curl_easy_setopt(curl,CURLOPT_PASSWORD,password);
- if(set_proxy)curl_easy_setopt(curl,CURLOPT_PROXY,proxy);
+ if(restricted){
+  curl_easy_setopt(curl,CURLOPT_PROXY,"");
+  curl_easy_setopt(curl,CURLOPT_OPENSOCKETFUNCTION,restricted_socket);
+ }else if(set_proxy)curl_easy_setopt(curl,CURLOPT_PROXY,proxy);
  curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,receive_data);curl_easy_setopt(curl,CURLOPT_WRITEDATA,&body);curl_easy_setopt(curl,CURLOPT_HEADERFUNCTION,receive_data);curl_easy_setopt(curl,CURLOPT_HEADERDATA,&head);
  CURLcode result=curl_easy_perform(curl);curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,status);
  curl_easy_setopt(curl,CURLOPT_HTTPHEADER,NULL);curl_easy_setopt(curl,CURLOPT_POSTFIELDS,NULL);curl_slist_free_all(fields);free(copy);

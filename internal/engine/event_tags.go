@@ -15,11 +15,16 @@ import (
 func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result, id string) (map[string]string, error) {
 	values := map[string]string{"{HOST.HOST}": h.Name, "{TRIGGER.ID}": tp.trigger.ID}
 	needsInventory := false
+	needsFunctions := false
 	for name, entries := range tp.tags {
 		needsInventory = needsInventory || strings.Contains(name, "{INVENTORY.")
 		for _, text := range entries {
 			needsInventory = needsInventory || strings.Contains(text, "{INVENTORY.")
+			needsFunctions = needsFunctions || strings.Contains(text, "{FUNCTION.")
 		}
+	}
+	for _, part := range tp.eventName {
+		needsFunctions = needsFunctions || strings.Contains(part.text, "{FUNCTION.")
 	}
 	inventories := map[string]map[string]string{}
 
@@ -154,6 +159,9 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 			}
 		}
 	}
+	if !needsFunctions {
+		return values, nil
+	}
 	for _, set := range []struct {
 		prefix string
 		tree   *expr
@@ -258,6 +266,9 @@ type eventInterface struct{ Connection, Port, IP, DNS string }
 
 func eventEndpoint(h config.Host, item config.Item) eventInterface {
 	a, _ := config.AgentForItem(h, item)
+	if item.Mode == "icmp" {
+		a, _ = config.ICMPEndpoint(h, item)
+	}
 	address, ip, dns := a.Address, a.IP, a.DNS
 	if item.Mode == "snmp" || item.Mode == "snmptrap" || address == "" {
 		if a, err := config.SNMPForItem(h, item); err == nil {

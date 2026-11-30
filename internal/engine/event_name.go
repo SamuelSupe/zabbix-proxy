@@ -45,7 +45,7 @@ func expressionReferences(tree *expr) []string {
 	return refs
 }
 
-func compileEventName(text string, h *config.Host, s *config.Snapshot, tp *triggerPlan) ([]eventNamePart, error) {
+func compileEventName(text string, h *config.Host, s *config.Snapshot, tp *triggerPlan, lookup planReferences) ([]eventNamePart, error) {
 	var parts []eventNamePart
 	for {
 		start := strings.Index(text, "{?")
@@ -110,7 +110,7 @@ func compileEventName(text string, h *config.Host, s *config.Snapshot, tp *trigg
 		if err != nil {
 			return nil, fmt.Errorf("event name: %w", err)
 		}
-		if _, _, err = expressionRefs(tree, h.Name, s, false, true); err != nil {
+		if _, _, err = lookup.expressionRefs(tree, h.Name, s, false, true); err != nil {
 			return nil, fmt.Errorf("event name: %w", err)
 		}
 		format := ""

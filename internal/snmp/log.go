@@ -30,5 +30,5 @@ func LogTimestamp(message, format string) int64 {
 	if timestamp <= 0 {
 		return 0
 	}
-	return int64(int32(timestamp))
+	return timestamp
 }

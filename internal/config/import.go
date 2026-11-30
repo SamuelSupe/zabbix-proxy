@@ -446,6 +446,13 @@ func convertItem(v exportItem) (Item, error) {
 		it.Mode = "nested"
 	case "DEPENDENT", "18":
 		it.Mode = "dependent"
+	case "SIMPLE", "3":
+		if !isICMPKey(v.Key) {
+			return it, fmt.Errorf("key %s: unsupported simple check", v.Key)
+		}
+		it.Mode = "icmp"
+		it.ICMPInterface = v.InterfaceRef
+		it.Meta = mappedMeta(it.Meta, map[string]string{"snmp_interface": "icmp_interface"})
 	case "SNMP_AGENT", "20":
 		it.Mode = "snmp"
 	case "SNMP_TRAP", "17":
@@ -484,7 +491,7 @@ func convertItem(v exportItem) (Item, error) {
 		it.Enabled = &f
 	}
 	for _, p := range v.Steps {
-		step := Step{Type: p.Type, Params: p.Params}
+		step := Step{Type: canonicalStep(p.Type), Params: p.Params}
 		switch p.Handler {
 		case "", "ORIGINAL_ERROR", "0":
 		case "DISCARD_VALUE", "1":

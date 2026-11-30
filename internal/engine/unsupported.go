@@ -49,6 +49,9 @@ func unsupportedValue(it config.Item, problem string) (value string, discard boo
 		case "discard":
 			return "", true, "", nil
 		case "error":
+			if replacement == "" {
+				replacement = problem
+			}
 			return "", false, replacement, nil
 		default:
 			return "", false, problem, nil

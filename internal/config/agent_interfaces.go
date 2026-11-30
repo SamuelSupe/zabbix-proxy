@@ -95,11 +95,11 @@ func expandAgentAddress(address string, h Host) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("Agent address requires host:port")
 	}
-	name, err = ExpandProfile(name, h.Macros, h.Name, h.SemanticsVersion)
+	name, err = ExpandProfile(name, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 	if err != nil {
 		return "", err
 	}
-	port, err = ExpandProfile(port, h.Macros, h.Name, h.SemanticsVersion)
+	port, err = ExpandProfile(port, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 	if err != nil {
 		return "", err
 	}
@@ -129,7 +129,7 @@ func HasPassiveInterfaceItems(h Host, id string) bool {
 // for event macros and must never be resolved through a DNS lookup.
 func interfaceMetadata(h *Host, address string, ip, dns *string, useIP **bool) error {
 	for _, field := range []*string{ip, dns} {
-		v, err := ExpandProfile(*field, h.Macros, h.Name, h.SemanticsVersion)
+		v, err := ExpandProfile(*field, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 		if err != nil {
 			return fmt.Errorf("unresolved interface IP/DNS macro")
 		}

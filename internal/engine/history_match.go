@@ -102,10 +102,11 @@ func countMatching(samples []store.Sample, args []string, groups map[string][]co
 	return count, nil
 }
 func argumentString(s string) string {
-	if strings.HasPrefix(s, "\"") {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		if v, e := strconv.Unquote(s); e == nil {
 			return v
 		}
+		return strings.NewReplacer("\\\\", "\\", "\\\"", "\"").Replace(s[1 : len(s)-1])
 	}
 	return s
 }

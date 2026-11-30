@@ -55,9 +55,10 @@ type Config struct {
 	Base               string                         `yaml:"-" json:"-"`
 }
 type Console struct {
-	Origin    string `yaml:"origin" json:"origin,omitempty"`
-	Enabled   bool   `yaml:"enabled" json:"enabled"`
-	TokenFile string `yaml:"token_file" json:"token_file"`
+	Origin    string   `yaml:"origin" json:"origin,omitempty"`
+	Enabled   bool     `yaml:"enabled" json:"enabled"`
+	TokenFile string   `yaml:"token_file" json:"token_file"`
+	ProbeURLs []string `yaml:"probe_urls" json:"probe_urls,omitempty"`
 }
 type TLS struct {
 	CRL  string `yaml:"crl" json:"crl,omitempty"`
@@ -107,6 +108,7 @@ type Host struct {
 	DiscoveryIdentity   string                      `yaml:"-" json:"discovery_identity,omitempty"`
 	DiscoveryDefinition *Host                       `yaml:"-" json:"discovery_definition,omitempty"`
 	DeclaredMacroKeys   []string                    `yaml:"-" json:"declared_macro_keys,omitempty"`
+	MacroPriority       map[string]int              `yaml:"-" json:"macro_priority,omitempty"`
 	DiscoveryMacros     map[string]string           `yaml:"-" json:"discovery_macros,omitempty"`
 	DiscoveryOwner      string                      `yaml:"-" json:"discovery_owner,omitempty"`
 	DiscoveryParent     int64                       `yaml:"-" json:"discovery_parent,omitempty"`
@@ -164,6 +166,7 @@ type Item struct {
 	PreprocessingEpoch int64             `yaml:"-" json:"-"`
 	LogTimeFormat      string            `yaml:"log_time_format" json:"log_time_format,omitempty"`
 	SNMPOID            string            `yaml:"snmp_oid" json:"snmp_oid,omitempty"`
+	ICMPInterface      string            `yaml:"icmp_interface" json:"icmp_interface,omitempty"`
 	AgentInterface     string            `yaml:"agent_interface" json:"agent_interface,omitempty"`
 	SNMPInterface      string            `yaml:"snmp_interface" json:"snmp_interface,omitempty"`
 	SemanticsVersion   string            `yaml:"-" json:"semantics_version,omitempty"`
@@ -253,6 +256,7 @@ type Trigger struct {
 	Severity           int       `yaml:"severity" json:"severity"`
 }
 type Snapshot struct {
+	Sensitive               bool                        `json:"external_secrets,omitempty"`
 	Correlations            []Correlation               `json:"correlations,omitempty"`
 	SNMPInterfaceEpochs     map[string]map[string]int64 `json:"snmp_interface_epochs,omitempty"`
 	SNMPAvailability        AgentAvailability           `json:"snmp_availability"`
@@ -542,7 +546,7 @@ func (c *Config) Compile() (*Snapshot, error) {
 			bindLocalItemMigrations(&it)
 			assignItemProfile(&it, h.SemanticsVersion)
 			it.OriginalKey = it.Key
-			if err := ExpandItem(&it, h.Macros, h.Name); err != nil {
+			if err := ExpandItem(&it, h.Macros, h.Name, h.MacroPriority); err != nil {
 				return nil, fmt.Errorf("host %s key %s: %w", h.Name, it.OriginalKey, err)
 			}
 			if it.Key == "" || strings.Contains(it.Key, "{$") {
@@ -581,7 +585,7 @@ func (c *Config) Compile() (*Snapshot, error) {
 			if it.ValueType != "float" && it.ValueType != "uint" {
 				it.Trends = "0"
 			}
-			if it.Mode != "active" && it.Mode != "passive" && it.Mode != "dependent" && it.Mode != "calculated" && it.Mode != "internal" && it.Mode != "nested" && it.Mode != "snmp" && it.Mode != "snmptrap" {
+			if it.Mode != "active" && it.Mode != "passive" && it.Mode != "dependent" && it.Mode != "calculated" && it.Mode != "internal" && it.Mode != "nested" && it.Mode != "snmp" && it.Mode != "snmptrap" && it.Mode != "icmp" {
 				return nil, fmt.Errorf("host %s key %s: unsupported mode %s", h.Name, it.Key, it.Mode)
 			}
 			switch it.ValueType {
@@ -602,6 +606,11 @@ func (c *Config) Compile() (*Snapshot, error) {
 				d, e := Duration(v)
 				if e != nil || d <= 0 {
 					return nil, fmt.Errorf("host %s key %s: invalid duration %q", h.Name, it.Key, v)
+				}
+			}
+			if it.Mode == "icmp" {
+				if _, err := ICMPEndpoint(h, it); err != nil {
+					return nil, err
 				}
 			}
 			if it.Mode == "passive" {
@@ -662,16 +671,26 @@ func (c *Config) Compile() (*Snapshot, error) {
 	}
 	sum := sha256.Sum256(b)
 	s.Hash = hex.EncodeToString(sum[:])
+	s.Sensitive = len(secretCache) > 0
 	return s, nil
 }
 func (c *Config) expandHost(h Host) (Host, error) {
+	var err error
+	h.Macros, err = normalizeMacros(h.Macros)
+	if err != nil {
+		return h, err
+	}
 	h.DeclaredMacroKeys = nil
 	for key := range h.Macros {
 		h.DeclaredMacroKeys = append(h.DeclaredMacroKeys, key)
 	}
 	sort.Strings(h.DeclaredMacroKeys)
 	h.RegularExpressions = c.RegularExpressions
-	macros := map[string]string{}
+	macros, err := normalizeMacros(c.Macros)
+	if err != nil {
+		return h, err
+	}
+	priorities := make(map[string]int)
 	macroMeta := &Metadata{Fields: map[string][]Location{}}
 	if c.Meta != nil {
 		for k, v := range c.Meta.Fields {
@@ -680,8 +699,8 @@ func (c *Config) expandHost(h Host) (Host, error) {
 			}
 		}
 	}
-	for k, v := range c.Macros {
-		macros[k] = v
+	for k := range macros {
+		priorities[k] = globalMacroPriority
 	}
 	var items []Item
 	var triggers []Trigger
@@ -712,21 +731,21 @@ func (c *Config) expandHost(h Host) (Host, error) {
 				return e
 			}
 		}
-		for k, v := range t.Macros {
-			macros[k] = v
+		for k := range t.Macros {
 			if t.Meta != nil {
 				macroMeta.Fields["macros."+k] = append(macroMeta.Fields["macros."+k], t.Meta.Fields["macros."+k]...)
 			}
 		}
 		inheritedTags = MergeTags(inheritedTags, t.Tags)
 		items = mergeItems(items, t.Items)
+		names := map[string]string{t.Name: h.Name}
 		for _, tr := range t.Triggers {
-			tr.Expression = strings.ReplaceAll(tr.Expression, "/"+t.Name+"/", "/"+h.Name+"/")
-			tr.EventName = strings.ReplaceAll(tr.EventName, "/"+t.Name+"/", "/"+h.Name+"/")
-			tr.Recovery = strings.ReplaceAll(tr.Recovery, "/"+t.Name+"/", "/"+h.Name+"/")
+			tr.Expression = rebindReferences(tr.Expression, names)
+			tr.EventName = rebindReferences(tr.EventName, names)
+			tr.Recovery = rebindReferences(tr.Recovery, names)
 			tr.Dependencies = append([]string(nil), tr.Dependencies...)
 			for i := range tr.Dependencies {
-				tr.Dependencies[i] = strings.ReplaceAll(tr.Dependencies[i], "/"+t.Name+"/", "/"+h.Name+"/")
+				tr.Dependencies[i] = rebindDependency(tr.Dependencies[i], names)
 			}
 			triggers = append(triggers, tr)
 		}
@@ -739,7 +758,7 @@ func (c *Config) expandHost(h Host) (Host, error) {
 			return h, e
 		}
 	}
-	inherited, err := c.inheritedMacros(h)
+	inherited, err := c.inheritedMacros(h, priorities)
 	if err != nil {
 		return h, err
 	}
@@ -748,11 +767,13 @@ func (c *Config) expandHost(h Host) (Host, error) {
 	}
 	for k, v := range h.Macros {
 		macros[k] = v
+		delete(priorities, k)
 	}
 	inheritedTags = MergeTags(inheritedTags, h.Tags)
 	h.Tags = inheritedTags
 	h.Meta = mergeMeta(macroMeta, h.Meta)
 	h.Macros = macros
+	h.MacroPriority = priorities
 	h.applyInheritedPolicies(items, triggers)
 	h.Items = mergeItems(items, h.Items)
 	// Template item/prototype objects are shared across hosts until detached here.
@@ -841,27 +862,21 @@ func ExpandTrigger(t *Trigger, h Host) error {
 	}
 	var err error
 	for _, field := range []*string{&t.Name, &t.EventName} {
-		*field, err = ExpandUserProfile(*field, h.Macros, h.SemanticsVersion)
+		*field, err = ExpandUserProfile(*field, h.Macros, h.SemanticsVersion, h.MacroPriority)
 		if err != nil {
 			return err
 		}
 	}
-	t.Expression, err = ExpandProfile(t.Expression, h.Macros, h.Name, h.SemanticsVersion)
+	expand := func(v string) (string, error) {
+		return ExpandProfile(v, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+	}
+	err = ExpandTriggerExpressions(t, expand)
 	if err != nil {
 		return fmt.Errorf("host %s trigger %s: %w", h.Name, t.Name, err)
 	}
-	t.Tags, err = t.Tags.Expand(func(value string) (string, error) { return ExpandProfile(value, h.Macros, h.Name, h.SemanticsVersion) })
-	if err != nil {
-		return err
-	}
-	for i, d := range t.Dependencies {
-		v, e := ExpandProfile(d, h.Macros, h.Name, h.SemanticsVersion)
-		if e != nil {
-			return e
-		}
-		t.Dependencies[i] = v
-	}
-	t.Recovery, err = ExpandProfile(t.Recovery, h.Macros, h.Name, h.SemanticsVersion)
+	t.Tags, err = t.Tags.Expand(func(value string) (string, error) {
+		return ExpandProfile(value, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+	})
 	if err != nil {
 		return err
 	}

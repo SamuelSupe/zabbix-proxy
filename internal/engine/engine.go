@@ -29,7 +29,7 @@ type compiledVersion struct {
 	jsKeys   []string
 }
 type Engine struct {
-	javascript *native.JavaScriptRuntime
+	javascript [4]*native.JavaScriptRuntime
 	Store      *store.Store
 	eventClock func() time.Time
 	mu         sync.Mutex
@@ -68,8 +68,10 @@ func (e *Engine) compileLocked(s *config.Snapshot) (*executionPlan, error) {
 		}
 	}
 	e.versions[0].jsKeys = keys
-	if e.javascript != nil {
-		e.javascript.Prune(append(append([]string(nil), keys...), e.versions[1].jsKeys...))
+	for _, worker := range e.javascript {
+		if worker != nil {
+			worker.Prune(append(append([]string(nil), keys...), e.versions[1].jsKeys...))
+		}
 	}
 	return p, nil
 }
@@ -114,6 +116,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		changed := e.Store.InboxChanged()
 		err := e.processBatch(ctx)
 		if errors.Is(err, store.ErrComputationChanged) {
 			// A concurrent config publish or prune invalidated staged reads.
@@ -128,7 +131,15 @@ func (e *Engine) Run(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(200 * time.Millisecond):
+			case <-changed:
+				continue
+			}
+		}
+		if store.IsTransientReadError(err) {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(100 * time.Millisecond):
 				continue
 			}
 		}
@@ -145,7 +156,10 @@ func (e *Engine) Process(ctx context.Context, in *store.Input) (store.Result, er
 	return e.process(ctx, in, snap, plan)
 }
 
+type executionPlanKey struct{}
+
 func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snapshot, plan *executionPlan) (store.Result, error) {
+	ctx = context.WithValue(ctx, executionPlanKey{}, plan)
 	r := store.Result{State: map[string]string{}}
 	if in.Kind == "host-object" {
 		return e.hostObject(ctx, snap, in)
@@ -275,7 +289,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			r.State[stateKey] = string(encoded)
 			return nil
 		}
-		if discard {
+		if discard && !ranPreprocessing {
 			return nil
 		}
 		if old.Error != "" {
@@ -284,9 +298,9 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 				return err
 			}
 			r.Outputs = append(r.Outputs, o)
+			r.State[stateKey] = ""
 		}
-		r.State[stateKey] = ""
-		if item.Discovery != nil {
+		if discard || item.Discovery != nil {
 			return nil
 		}
 		if err := e.updateInventory(snap, h, item, value, &r); err != nil {
@@ -370,7 +384,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 				}
 				fmt.Fprintf(&token, "%d:%d;", start, end)
 			}
-			key := "trendeval:" + tp.stateHost + ":" + tp.trigger.ID + ":" + stable(tp.trigger.Expression, tp.trigger.Recovery, owner.Timezone)
+			key := store.TrendEvaluationKey(tp.stateHost, tp.trigger, owner.Timezone)
 			previous, err := get(key)
 			if err != nil {
 				return r, err
@@ -501,12 +515,13 @@ func event(in *store.Input, h *config.Host, it config.Item, kind, status, messag
 }
 
 type triggerState struct {
-	Unknown    bool
-	Problem    bool
-	Fault      string
-	Faults     []string               `json:",omitempty"`
-	FaultTags  map[string]config.Tags `json:",omitempty"`
-	FaultNames map[string]string      `json:",omitempty"`
+	Unknown      bool
+	Problem      bool
+	ExpressionOK bool `json:",omitempty"`
+	Fault        string
+	Faults       []string               `json:",omitempty"`
+	FaultTags    map[string]config.Tags `json:",omitempty"`
+	FaultNames   map[string]string      `json:",omitempty"`
 }
 
 func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result) error {
@@ -521,6 +536,17 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 	if raw != "" {
 		if err = json.Unmarshal([]byte(raw), &prev); err != nil {
 			return err
+		}
+	}
+	if !prev.Problem && len(prev.Faults) > 0 {
+		prev.ExpressionOK = true
+		prev.Problem = true
+	}
+	markKnown := func() {
+		if prev.Unknown {
+			prev.Unknown = false
+			b, _ := json.Marshal(prev)
+			r.State[key] = string(b)
 		}
 	}
 	call := func(fn string, args []string) val {
@@ -542,26 +568,24 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 	}
 	problem := v.n != 0
 	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.RecoveryMode == "NONE" {
+		markKnown()
 		return nil
 	}
 	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.Recovery != "" && (t.RecoveryMode == "" || t.RecoveryMode == "RECOVERY_EXPRESSION") {
 		v = tp.recovery.eval(call)
-		if !v.known || v.str || v.vector {
+		if !v.known || v.str || v.vector || !finiteFloat(v.n) {
 			prev.Unknown = true
 			b, _ := json.Marshal(prev)
 			r.State[key] = string(b)
 			return nil
 		}
 		if v.n == 0 {
+			markKnown()
 			return nil
 		}
 	}
-	if problem == prev.Problem && !(problem && t.EventMode == "MULTIPLE") && !(!problem && len(prev.Faults) > 0 && t.CorrelationMode == "TAG_VALUE") {
-		if prev.Unknown {
-			prev.Unknown = false
-			b, _ := json.Marshal(prev)
-			r.State[key] = string(b)
-		}
+	if problem == (prev.Problem && !prev.ExpressionOK) && !(problem && t.EventMode == "MULTIPLE") && !(!problem && len(prev.Faults) > 0 && t.CorrelationMode == "TAG_VALUE") {
+		markKnown()
 		return nil
 	}
 	state := triggerState{Problem: problem, Fault: prev.Fault, Faults: append([]string(nil), prev.Faults...), FaultTags: prev.FaultTags, FaultNames: prev.FaultNames}
@@ -635,6 +659,11 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			r.Outputs = append(r.Outputs, o)
 		}
 		state.Faults = remaining
+		state.Problem = len(remaining) > 0
+		state.ExpressionOK = state.Problem
+		if state.Problem {
+			state.Fault = remaining[len(remaining)-1]
+		}
 	}
 	b, _ := json.Marshal(state)
 	r.State[key] = string(b)
@@ -705,10 +734,11 @@ func (e *Engine) scriptRuntime(item config.Item) *native.JavaScriptRuntime {
 		if step.Type == "JAVASCRIPT" {
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			if e.javascript == nil {
-				e.javascript = native.NewJavaScriptRuntime()
+			index := uint64(item.ID) % uint64(len(e.javascript))
+			if e.javascript[index] == nil {
+				e.javascript[index] = native.NewJavaScriptRuntime()
 			}
-			return e.javascript
+			return e.javascript[index]
 		}
 	}
 	return nil
@@ -716,8 +746,10 @@ func (e *Engine) scriptRuntime(item config.Item) *native.JavaScriptRuntime {
 func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.javascript != nil {
-		e.javascript.Close()
-		e.javascript = nil
+	for i, worker := range e.javascript {
+		if worker != nil {
+			worker.Close()
+			e.javascript[i] = nil
+		}
 	}
 }

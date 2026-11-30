@@ -59,7 +59,7 @@ func parseHistoryWindowIn(fn string, args []string, clock, ns int64, zone string
 		w.Count, w.Limit = n, n
 	} else if period != "" {
 		d, err := config.Duration(period)
-		if err != nil || d <= 0 || d%time.Second != 0 || fn == "last" {
+		if err != nil || d <= 0 || d%time.Second != 0 || fn == "last" || fn == "lastclock" {
 			return w, fmt.Errorf("invalid history window %s", period)
 		}
 		if fn == "nodata" && d < 30*time.Second {

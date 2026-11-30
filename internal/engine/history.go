@@ -34,15 +34,26 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	if host == "" {
 		host = h.Name
 	}
+	lookup, ok := ctx.Value(executionPlanKey{}).(*executionPlan)
 	var item *config.Item
-	for _, hh := range s.Hosts {
-		if hh.Name == host && config.Active(hh.Enabled) {
-			for i := range hh.Items {
-				if hh.Items[i].Key == parts[1] {
-					v := hh.Items[i]
-					item = &v
+	if ok {
+		owner := lookup.lookup.hosts[host]
+		if owner != nil && config.Active(owner.Enabled) {
+			item = lookup.lookup.items[host][parts[1]]
+		}
+	} else {
+		for i := range s.Hosts {
+			owner := &s.Hosts[i]
+			if owner.Name != host || !config.Active(owner.Enabled) {
+				continue
+			}
+			for j := range owner.Items {
+				if v := &owner.Items[j]; v.Key == parts[1] && !v.HostObjectItem {
+					item = v
+					break
 				}
 			}
+			break
 		}
 	}
 	if item == nil || !config.Active(item.Enabled) {
@@ -147,12 +158,12 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	}
 	count := w.Count
 	if fn == "forecast" || fn == "timeleft" {
-		return predictiveValue(fn, args, hs, in.Value.Clock, h.SemanticsVersion)
+		return predictiveValue(fn, args, hs, in.Value.Clock, in.Value.NS, h.SemanticsVersion)
 	}
 	if len(hs) == 0 && (fn == "count" || fn == "find" || fn == "countunique") {
 		return num(0)
 	}
-	if len(hs) == 0 || (fn == "change" || fn == "diff") && len(hs) < 2 || (singleHistoryValue(fn) || fn == "change" || fn == "diff") && len(hs) < count {
+	if len(hs) == 0 || (fn == "change" || fn == "diff") && len(hs) < 2 || fn != "find" && (singleHistoryValue(fn) || fn == "change" || fn == "diff") && len(hs) < count {
 		return val{}
 	}
 	if value, handled := extendedHistory(fn, args, hs, w, in.Value.Clock); handled {
@@ -193,7 +204,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 			return boolean(matched)
 		}
 	}
-	if fn == "last" || fn == "first" {
+	if fn == "last" || fn == "first" || fn == "last_foreach_window" {
 		v := hs[len(hs)-1]
 		if count <= 1 && fn != "first" {
 			v = hs[0]
@@ -213,7 +224,8 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 		return val{s: v.Value, str: true, known: true}
 	}
 	if fn == "strlen" {
-		return num(float64(len([]rune(hs[0].Value))))
+		index := max(0, count-1)
+		return num(float64(len([]rune(hs[index].Value))))
 	}
 	if fn == "countunique" {
 		seen := map[string]bool{}

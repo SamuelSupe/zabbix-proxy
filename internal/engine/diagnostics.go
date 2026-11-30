@@ -8,7 +8,7 @@ import (
 
 // CheckConfiguration collects independent item/macro/expression failures before
 // the final whole-graph check. It never substitutes a partial runnable snapshot.
-func CheckConfiguration(c *config.Config, current ...*config.Snapshot) []config.Diagnostic {
+func CheckConfiguration(c *config.Config, current ...*config.Snapshot) ([]config.Diagnostic, *config.Snapshot) {
 	var out []config.Diagnostic
 	metadata := map[string]*config.Metadata{}
 	add := func(host, key, field string, m *config.Metadata, err error) {
@@ -48,7 +48,7 @@ func CheckConfiguration(c *config.Config, current ...*config.Snapshot) []config.
 			if !prototype && !config.Active(it.Enabled) {
 				return
 			}
-			if err := config.ExpandItem(&it, h.Macros, h.Name); err != nil {
+			if err := config.ExpandItem(&it, h.Macros, h.Name, h.MacroPriority); err != nil {
 				add(h.Name, it.Key, "key", it.Meta, err)
 			}
 			metadata[h.Name+"\x00"+it.Key] = it.Meta
@@ -95,9 +95,11 @@ func CheckConfiguration(c *config.Config, current ...*config.Snapshot) []config.
 			}
 		}
 	}
-	if snap, err := c.Compile(); err != nil {
+	candidate, err := c.Compile()
+	if err != nil {
 		add("", "", "", nil, err)
 	} else {
+		snap := candidate
 		if len(current) > 0 && current[0] != nil {
 			snap, _, err = config.ProjectConfiguration(current[0], snap)
 		}
@@ -110,7 +112,7 @@ func CheckConfiguration(c *config.Config, current ...*config.Snapshot) []config.
 			out[len(out)-1].Code = "projected_graph_invalid"
 		}
 	}
-	return out
+	return out, candidate
 }
 func PreprocessingTypes() []string {
 	var out []string

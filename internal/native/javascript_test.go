@@ -26,6 +26,20 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(m.Run())
 }
+
+func TestJavaScriptWorkerGlobalsBelongToTheItem(t *testing.T) {
+	runtime := NewJavaScriptRuntime()
+	defer runtime.Close()
+	if value, _, err := runtime.Run(t.Context(), "check-a", "1", `itemOnly = value; return itemOnly;`, "first"); err != nil || value != "first" {
+		t.Fatal(value, err)
+	}
+	if value, _, err := runtime.Run(t.Context(), "check-b", "1", `return typeof itemOnly;`, ""); err != nil || value != "undefined" {
+		t.Fatal("different item saw another item's JavaScript globals", value, err)
+	}
+	if value, _, err := runtime.Run(t.Context(), "check-a", "2", `return itemOnly;`, ""); err != nil || value != "first" {
+		t.Fatal("editing one check lost its globals", value, err)
+	}
+}
 func TestJavaScriptAdditionalObjectsAndBinaryHashing(t *testing.T) {
 	sum := sha256.Sum256([]byte("中文"))
 	for code, want := range map[string]string{

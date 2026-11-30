@@ -36,11 +36,16 @@ func (g *Gateway) consoleZabbix(a config.API, token string, selection bool) (con
 	if token != "" {
 		token, err = config.ValidateAPIToken(token)
 	} else {
-		path := a.TokenFile
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(filepath.Dir(g.Config.Path), path)
+		var active config.API
+		if source := g.source.Load(); source != nil && source.API != nil {
+			active = *source.API
+		}
+		path, err := g.consoleTokenPath("zabbix", a.URL, a.TokenFile, active.URL, active.TokenFile)
+		if err != nil {
+			return a, "", err
 		}
 		token, err = config.ReadAPIToken(path)
+		return a, token, err
 	}
 	return a, token, err
 }
@@ -54,7 +59,7 @@ func (g *Gateway) saveConsoleZabbix(draft consoleDraft, a *config.API, token str
 		return err
 	}
 	if token != "" {
-		resolved.TokenFile = ".console-secrets/zabbix-" + rand.Text() + ".token"
+		resolved.TokenFile = ".console-secrets/zabbix-" + assessment.Hash(resolved.URL) + "-" + rand.Text() + ".token"
 		if err = consoleAtomic(filepath.Join(filepath.Dir(g.Config.Path), resolved.TokenFile), []byte(value), 0600); err != nil {
 			return fmt.Errorf("无法保存 Zabbix API Token 文件")
 		}

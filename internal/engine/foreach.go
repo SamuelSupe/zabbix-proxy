@@ -238,7 +238,11 @@ func (e *Engine) foreach(ctx context.Context, s *config.Snapshot, h *config.Host
 		}
 		if fn == "last_foreach" {
 			name = "last"
-			argument = ""
+			if h.SemanticsVersion == "6.0" {
+				argument = ""
+			} else if argument != "" {
+				name = "last_foreach_window"
+			}
 		}
 		selected := []string{"/" + owner.Name + "/" + it.Key, argument}
 		if fn == "count_foreach" && len(args) > 2 {

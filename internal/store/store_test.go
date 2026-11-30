@@ -14,6 +14,81 @@ import (
 	"zabbix-proxy/internal/wire"
 )
 
+func TestGroupedAgentAdmissionsRecoverEachReceiptAndCursor(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	s, err := Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &config.Snapshot{Hash: "grouped", Hosts: []config.Host{{Name: "h", Items: []config.Item{{Key: "log", Mode: "active"}}}}}
+	if err := s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	id := snap.Hosts[0].Items[0].ID
+	value, size, mtime := "sample", uint64(81), int64(70)
+	first := []wire.Value{{Key: "log", ID: 1, Value: &value, Clock: 1700000000, LastLogSize: &size}}
+	second := []wire.Value{{Key: "log", ID: 1, Value: &value, Clock: 1700000000, Mtime: &mtime}}
+	before, _ := s.Status(ctx)
+	requests := []*agentAdmission{
+		{ctx: ctx, snap: snap, host: "h", session: "one", values: first, done: make(chan struct{})},
+		{ctx: ctx, snap: snap, host: "h", session: "two", values: second, done: make(chan struct{})},
+		{ctx: ctx, snap: snap, host: "h", session: "one", values: first, done: make(chan struct{})},
+	}
+	s.commitAgentAdmissions(requests)
+	for _, req := range requests {
+		if req.err != nil || req.accepted != 1 || req.failed != 0 {
+			t.Fatal(req.accepted, req.failed, req.err)
+		}
+	}
+	after, err := s.Status(ctx)
+	if err != nil || after["inbox"] != 2 || after["wal_sequence"] != before["wal_sequence"]+1 {
+		t.Fatal("group must commit once and deduplicate inside the group", before, after, err)
+	}
+	s.Close()
+	s, err = Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, req := range requests[:2] {
+		accepted, failed, err := s.AcceptAgent(ctx, snap, "h", req.session, req.values)
+		if err != nil || accepted != 1 || failed != 0 {
+			t.Fatal(accepted, failed, err)
+		}
+	}
+	status, _ := s.Status(ctx)
+	gotSize, gotMtime, err := s.Cursor(ctx, id)
+	if err != nil || status["inbox"] != 2 || gotSize != size || gotMtime != mtime {
+		t.Fatal("session receipts or cursor fields changed across restart", status, gotSize, gotMtime, err)
+	}
+}
+
+func TestCollectedReceiptNeverCommitsPartOfInvalidBatch(t *testing.T) {
+	ctx := t.Context()
+	s, snap := seedQueue(t, t.TempDir())
+	defer s.Close()
+	value := "sample"
+	valid := wire.Value{ItemID: snap.Hosts[0].Items[0].ID, Value: &value}
+	invalid := wire.Value{ItemID: -2, Value: &value}
+	values := []wire.Value{valid, invalid}
+	if n, failed, err := s.AcceptCollected(ctx, snap, "h", values, nil, "inform"); err != nil || n != 0 || failed != 2 {
+		t.Fatal(n, failed, err)
+	}
+	if _, err := s.Next(ctx); !errors.Is(err, ErrEmpty) {
+		t.Fatal("partial Inform committed", err)
+	}
+	for range 2 {
+		if n, failed, err := s.AcceptCollected(ctx, snap, "h", values[:1], nil, "inform"); err != nil || n != 1 || failed != 0 {
+			t.Fatal(n, failed, err)
+		}
+	}
+	status, err := s.Status(ctx)
+	if err != nil || status["inbox"] != 1 {
+		t.Fatal("accepted Inform was not deduplicated", status, err)
+	}
+}
+
 func TestDurableAcceptanceAndReplay(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state")
@@ -527,6 +602,69 @@ func TestAdmissionPinsRevisionAndRejectsDisabledItemWithoutCursorMutation(t *tes
 	}
 }
 
+func TestHostObjectReplacementDoesNotReuseUserHistory(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(t.TempDir(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	user := config.Item{Key: "system.uname", Mode: "active", ValueType: "text", History: "7d"}
+	makeSnapshot := func(hash string, items []config.Item) *config.Snapshot {
+		snap := &config.Snapshot{Hash: hash, HostObjects: &config.HostObjects{Interval: "5m"}, Hosts: []config.Host{{Name: "h", Items: items}}}
+		config.PrepareHostObjects(snap)
+		return snap
+	}
+	item := func(snap *config.Snapshot) config.Item {
+		for _, check := range snap.Hosts[0].Items {
+			if check.Key == user.Key {
+				return check
+			}
+		}
+		t.Fatal("system.uname missing")
+		return config.Item{}
+	}
+	first := makeSnapshot("user", []config.Item{user})
+	if err := s.Apply(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	original := item(first).ID
+	raw := "Linux"
+	clock := time.Now().Unix()
+	if n, _, err := s.AcceptAgent(ctx, first, "h", "s", []wire.Value{{Key: user.Key, Clock: clock, Value: &raw}}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	in, err := s.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Commit(ctx, in, Result{History: []Sample{{ItemID: original, Clock: clock, Value: raw}}}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := makeSnapshot("supplement", nil)
+	if err = s.Apply(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	synthetic := item(replacement)
+	if !synthetic.HostObjectItem || synthetic.ID == original {
+		t.Fatal("supplement reused a user's item ID", synthetic)
+	}
+	if err = s.Prune(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.History(ctx, original, 0, 1)
+	if err != nil || len(rows) != 1 || rows[0].Value != raw {
+		t.Fatal("retired user history was pruned", rows, err)
+	}
+	readded := makeSnapshot("readded", []config.Item{user})
+	if err = s.Apply(ctx, readded); err != nil {
+		t.Fatal(err)
+	}
+	if id := item(readded).ID; id == original || id == synthetic.ID {
+		t.Fatal("restored user item reused a retired ID", id)
+	}
+}
+
 func TestHostObjectScheduleFitsPartialCapacity(t *testing.T) {
 	ctx := t.Context()
 	s, err := Open(t.TempDir(), 1)
@@ -565,7 +703,7 @@ func TestProblemsUsesFrozenNamesAndLegacySingleFault(t *testing.T) {
 	}
 	m := `{"Problem":true,"Faults":["two","one"],"FaultNames":{"one":"frozen"}}`
 	legacy := `{"Problem":true,"Fault":"old"}`
-	if err = s.append(ctx, transaction{State: map[string]*string{"trigger:h:a": &m, "trigger:h:b": &legacy}}); err != nil {
+	if err = appendFixture(s, ctx, transaction{State: map[string]*string{"trigger:h:a": &m, "trigger:h:b": &legacy}}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Problems(ctx)

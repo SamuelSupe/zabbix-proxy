@@ -166,6 +166,22 @@ func (b *ComputationBatch) State(ctx context.Context, key string) (string, error
 	return b.store.State(ctx, key)
 }
 
+func (b *ComputationBatch) StateValues(ctx context.Context, keys, values []string) error {
+	if err := b.store.StateValues(ctx, keys, values); err != nil {
+		return err
+	}
+	for i, key := range keys {
+		if value, ok := b.tx.State[key]; ok {
+			if value == nil {
+				values[i] = ""
+			} else {
+				values[i] = *value
+			}
+		}
+	}
+	return nil
+}
+
 func (b *ComputationBatch) HasHistoryInPeriod(ctx context.Context, item, since, end, ns int64) (bool, error) {
 	for _, sample := range b.tx.History {
 		if sample.ItemID == item && sample.InPeriod(since, end, ns) {

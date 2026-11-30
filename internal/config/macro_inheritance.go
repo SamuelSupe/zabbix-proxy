@@ -2,21 +2,27 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 )
 
 // Template distance wins first. Numeric API template IDs break equal-distance
 // ties; exports without those IDs require an explicit override for conflicting values.
-func (c *Config) inheritedMacros(h Host) (map[string]string, error) {
+func (c *Config) inheritedMacros(h Host, priorities ...map[string]int) (map[string]string, error) {
 	type candidate struct {
 		depth  int
 		values map[string]string
 	}
 	candidates := map[string]candidate{}
 	templates := map[string]Template{}
+	var sourceIDs []uint64
 	for _, t := range c.Templates {
 		templates[t.Name] = t
+		if id, err := strconv.ParseUint(t.SourceID, 10, 64); err == nil && id != 0 {
+			sourceIDs = append(sourceIDs, id)
+		}
 	}
+	slices.Sort(sourceIDs)
 	type link struct {
 		name  string
 		depth int
@@ -37,7 +43,11 @@ func (c *Config) inheritedMacros(h Host) (map[string]string, error) {
 		if !ok {
 			return nil, fmt.Errorf("host %s: missing template %s", h.Name, current.name)
 		}
-		for key, value := range t.Macros {
+		macros, err := normalizeMacros(t.Macros)
+		if err != nil {
+			return nil, fmt.Errorf("template %s: %w", t.Name, err)
+		}
+		for key, value := range macros {
 			previous, ok := candidates[key]
 			if !ok || current.depth < previous.depth {
 				previous = candidate{current.depth, map[string]string{}}
@@ -82,6 +92,16 @@ func (c *Config) inheritedMacros(h Host) (map[string]string, error) {
 			}
 		}
 		result[key] = value
+		if len(priorities) != 0 {
+			rank := len(sourceIDs)
+			for name, option := range candidate.values {
+				if id, err := strconv.ParseUint(templates[name].SourceID, 10, 64); err == nil && id != 0 && option == value {
+					index, _ := slices.BinarySearch(sourceIDs, id)
+					rank = min(rank, index)
+				}
+			}
+			priorities[0][key] = 1 + candidate.depth*(len(sourceIDs)+1) + rank
+		}
 	}
 	return result, nil
 }

@@ -43,7 +43,11 @@ func (c *Config) prepareHostPrototypes(owner *Host, cache map[string]string, dep
 			for _, key := range owner.DeclaredMacroKeys {
 				inherited[key] = owner.Macros[key]
 			}
-			for key, value := range child.Macros {
+			local, err := normalizeMacros(child.Macros)
+			if err != nil {
+				return err
+			}
+			for key, value := range local {
 				inherited[key] = value
 			}
 			child.Macros = inherited
@@ -97,6 +101,7 @@ func (c *Config) prepareHostPrototypes(owner *Host, cache map[string]string, dep
 			prototype.Templates = catalog
 			prototype.Macros = globals.Macros
 			prototype.TLS = c.TLS
+			prototype.Host.RegularExpressions = c.RegularExpressions
 			prototype.Timezone = owner.Timezone
 		}
 		for i := range d.Prototypes {
@@ -241,16 +246,26 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 				value[i] = v
 			}
 		case map[string]any:
+			result := make(map[string]any, len(value))
 			for key, child := range value {
 				if key == "discovery" {
+					result[key] = child
 					continue
+				}
+				expandedKey, err := ExpandLLD(key, macros, false, prototype.Host.SemanticsVersion)
+				if err != nil {
+					return nil, err
+				}
+				if _, exists := result[expandedKey]; exists || expandedKey == "discovery" && key != expandedKey {
+					return nil, fmt.Errorf("duplicate field after discovery macro expansion")
 				}
 				v, err := expand(child)
 				if err != nil {
 					return nil, err
 				}
-				value[key] = v
+				result[expandedKey] = v
 			}
+			return result, nil
 		}
 		return value, nil
 	}
@@ -312,7 +327,7 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 	}
 	enabled := host.Enabled
 	host.Enabled = nil
-	c := &Config{Timezone: prototype.Timezone, TLS: prototype.TLS, Templates: expanded.Templates, Macros: prototype.Macros, Hosts: []Host{host}}
+	c := &Config{Timezone: prototype.Timezone, TLS: prototype.TLS, Templates: expanded.Templates, Macros: prototype.Macros, Hosts: []Host{host}, RegularExpressions: prototype.Host.RegularExpressions}
 	snap, err := c.Compile()
 	if err != nil {
 		return host, err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/wire"
@@ -65,10 +66,47 @@ func (s *Store) PassiveState(ctx context.Context, snap *config.Snapshot, h confi
 func (s *Store) PassiveInterfaceState(ctx context.Context, snap *config.Snapshot, h config.Host, a config.AgentInterface) (PassiveAvailability, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return PassiveAvailability{}, err
 	}
 	return s.passiveState(h, a, passiveEpoch(snap, h, a))
+}
+
+// PollAvailability captures one scheduling view for all unique interfaces.
+// Serialized states are decoded only when the committed observation changes.
+func (s *Store) PollAvailability(ctx context.Context, revision int64) (map[string]PassiveAvailability, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readyRead(ctx); err != nil {
+		return nil, err
+	}
+	view, err := s.admission(revision)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]PassiveAvailability, len(view.pollKeys))
+	for slot, key := range view.pollKeys {
+		raw := s.data.State[key.current]
+		if raw == "" && key.legacy != "" {
+			raw = s.data.State[key.legacy]
+		}
+		if raw != key.raw {
+			state := PassiveAvailability{Available: 2}
+			if raw != "" && raw[0] != '{' && key.legacy != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 2 {
+					continue
+				}
+				state.Available = n
+			} else if raw != "" && json.Unmarshal([]byte(raw), &state) != nil {
+				continue
+			}
+			key.raw, key.state = raw, state
+			view.pollKeys[slot] = key
+		}
+		result[slot] = key.state
+	}
+	return result, nil
 }
 
 // AcceptPassive atomically records an endpoint observation and its sample. An

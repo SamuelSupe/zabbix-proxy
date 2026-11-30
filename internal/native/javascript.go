@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"hash"
 	"net/textproto"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -32,8 +34,32 @@ import (
 
 //go:embed javascript.js
 var javascriptObjects string
-var workerRequests []*C.zhttp
-var workerCreated int
+var workerRequests = map[int]*C.zhttp{}
+var workerNextRequest int
+var workerOffline bool
+
+const scriptHTTPOrigins = "ZABBIX_PROXY_JAVASCRIPT_HTTP_ORIGINS"
+
+func scriptHTTPOrigin(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host), true
+}
+
+func allowedScriptHTTP(target, provisioned string) bool {
+	origin, ok := scriptHTTPOrigin(target)
+	if !ok || strings.ContainsAny(target, "\x00\r\n\\") {
+		return false
+	}
+	for raw := range strings.SplitSeq(provisioned, ",") {
+		if strings.TrimRight(strings.TrimSpace(raw), "/") == origin {
+			return true
+		}
+	}
+	return false
+}
 
 type scriptLog struct {
 	Level   int
@@ -257,19 +283,8 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		}
 		return base64.StdEncoding.EncodeToString(signature), nil
 	case "http.new":
-		if workerCreated >= 10 {
-			return nil, fmt.Errorf("at most ten HttpRequest objects are allowed")
-		}
-		workerCreated++
-		for i, request := range workerRequests {
-			if request == nil {
-				p := C.zhttp_new()
-				if p == nil {
-					return nil, fmt.Errorf("cannot allocate HttpRequest")
-				}
-				workerRequests[i] = p
-				return i, nil
-			}
+		if workerOffline {
+			return nil, fmt.Errorf("HTTP is disabled for this JavaScript invocation")
 		}
 		if len(workerRequests) >= 10 {
 			return nil, fmt.Errorf("at most ten HttpRequest objects are allowed")
@@ -278,23 +293,24 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		if request == nil {
 			return nil, fmt.Errorf("cannot allocate HttpRequest")
 		}
-		workerRequests = append(workerRequests, request)
-		return len(workerRequests) - 1, nil
-	case "http.free":
-		var id int
-		if json.Unmarshal(arg(0), &id) == nil && id >= 0 && id < len(workerRequests) && workerRequests[id] != nil {
-			C.zhttp_free(workerRequests[id])
-			workerRequests[id] = nil
-		}
-		return nil, nil
+		workerNextRequest++
+		workerRequests[workerNextRequest] = request
+		return workerNextRequest, nil
 	case "http.request":
 		var id, auth int
-		if json.Unmarshal(arg(0), &id) != nil || id < 0 || id >= len(workerRequests) || workerRequests[id] == nil || json.Unmarshal(arg(6), &auth) != nil || auth < 0 || auth > 15 {
+		if json.Unmarshal(arg(0), &id) != nil || workerRequests[id] == nil || json.Unmarshal(arg(6), &auth) != nil || auth < 0 || auth > 15 {
 			return nil, fmt.Errorf("invalid HTTP object or authentication")
 		}
 		var headers []string
 		if json.Unmarshal(arg(4), &headers) != nil {
 			return nil, fmt.Errorf("invalid HTTP headers")
+		}
+		headerBytes := 0
+		for _, header := range headers {
+			headerBytes += len(header) + 1
+			if headerBytes > 128<<10 || strings.ContainsAny(header, "\x00\r\n") {
+				return nil, fmt.Errorf("invalid HTTP header or header size")
+			}
 		}
 		hasData := string(arg(3)) != "null"
 		data := []byte(nil)
@@ -331,7 +347,19 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		var responseSize C.size_t
 		var status C.long
 		var responseHeaders, problem *C.char
-		response := C.zhttp_request(workerRequests[id], cstr(text(2)), cstr(text(1)), cstr(string(data)), C.size_t(len(data)), C.int(present), cstr(strings.Join(headers, "\n")), cstr(proxy), C.int(setProxy), C.long(auth), cstr(text(7)), cstr(text(8)), &responseSize, &status, &responseHeaders, &problem)
+		method := strings.ToUpper(text(1))
+		if method == "" || strings.ContainsAny(method, "\x00\r\n \t") {
+			return nil, fmt.Errorf("invalid HTTP method")
+		}
+		target := text(2)
+		restricted := 0
+		if origins, configured := os.LookupEnv(scriptHTTPOrigins); configured {
+			if !allowedScriptHTTP(target, origins) || proxy != "" {
+				return nil, fmt.Errorf("HTTP destination is outside the configured JavaScript network policy")
+			}
+			restricted = 1
+		}
+		response := C.zhttp_request(workerRequests[id], cstr(target), cstr(method), cstr(string(data)), C.size_t(len(data)), C.int(present), cstr(strings.Join(headers, "\n")), cstr(proxy), C.int(setProxy), C.int(restricted), C.long(auth), cstr(text(7)), cstr(text(8)), &responseSize, &status, &responseHeaders, &problem)
 		if problem != nil {
 			defer C.free(unsafe.Pointer(problem))
 			return nil, fmt.Errorf("HTTP request failed: %s", C.GoString(problem))

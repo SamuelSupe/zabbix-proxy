@@ -107,7 +107,7 @@ func ExpandSNMP(h *Host, base string) error {
 		}
 		seen[s.ID] = true
 		for _, p := range []*string{&s.Address, &s.Community, &s.SecurityName, &s.SecurityLevel, &s.AuthProtocol, &s.AuthPassphrase, &s.PrivProtocol, &s.PrivPassphrase, &s.ContextName, &s.CommunityFile, &s.AuthPassphraseFile, &s.PrivPassphraseFile} {
-			v, e := ExpandProfile(*p, h.Macros, h.Name, h.SemanticsVersion)
+			v, e := ExpandProfile(*p, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 			if e != nil {
 				return fmt.Errorf("SNMP interface %s: unresolved macro", s.ID)
 			}

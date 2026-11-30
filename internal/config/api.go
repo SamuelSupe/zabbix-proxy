@@ -78,6 +78,7 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 		}
 	}
 	selectHosts := func(params map[string]any) error {
+		// tls_psk_identity is write-only in the Zabbix host API.
 		params["output"] = []string{"hostid", "host", "status", "inventory_mode", "tls_connect", "tls_accept", "tls_issuer", "tls_subject"}
 		params["selectInventory"] = "extend"
 		params["selectParentTemplates"] = []string{"templateid"}

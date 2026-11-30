@@ -54,6 +54,14 @@ The scope now also includes direct SNMP collection; see [SNMP capabilities and q
 Subsequent performance and boundary corrections are recorded in the
 [deep optimization report](deep-optimization-20261107.md); these do not close the full semantic release gates.
 
+## 官方模板迁移回归
+
+[scripts/template-migration-qualification.py](../scripts/template-migration-qualification.py) 使用 Zabbix 7.4.16 的 MySQL Agent 2、PostgreSQL Agent 2、Network Generic Device by SNMP 和 Cisco IOS by SNMP 导出文件，并校验每个文件的 SHA-256。在 Linux 测试机上执行 `make dev-image build` 后运行 `python3 scripts/template-migration-qualification.py`，也可用 `--templates` 指定已下载的原文件目录。运行需要 Docker、MySQL 8.4、PostgreSQL 16 和官方 Agent 2 7.4 镜像。
+
+回归覆盖真实 MySQL 复制延迟、PostgreSQL 校验和失败率、两种数据库自动发现后的库大小、通用设备接口状态、Cisco CPU 发现以及三个默认 ICMP 检查。Cisco 专有 OID 来自 Net-SNMP 测试端点。测试停止并恢复四个目标，检查实际采样、官方触发器及其恢复事件的故障 ID。部分检查项在主机上覆盖为五秒周期，保留模板的触发阈值和恢复条件。导入报告、采集回执与结果写入独立的测试结果目录。
+
+导入支持官方预处理名 `MATCHES_REGEX`、`NOT_MATCHES_REGEX` 和 `CHECK_REGEX_ERROR`，并兼容已有本地名称。前两者校验匹配结果，后者从匹配中提取错误。普通正则替换继续使用 `REGEX`。
+
 ## Implemented paths
 
 - ZBXD bounded ordinary/large frames, zlib input, legacy and item-ID active data,

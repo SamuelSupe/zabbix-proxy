@@ -44,7 +44,7 @@ func discoveryContextChanged(before, after Host, oldRule, newRule Item) bool {
 	if !sameDefinition(before.RegularExpressions, after.RegularExpressions) {
 		return true
 	}
-	if sameDefinition(before.Macros, after.Macros) {
+	if sameDefinition(before.Macros, after.Macros) && sameDefinition(before.MacroPriority, after.MacroPriority) {
 		return false
 	}
 	encoded, _ := json.Marshal([]Item{ruleDefinition(oldRule), ruleDefinition(newRule)})
@@ -59,7 +59,7 @@ func discoveryContextChanged(before, after Host, oldRule, newRule Item) bool {
 	for key := range keys {
 		left, lok := before.Macros[key]
 		right, rok := after.Macros[key]
-		if lok == rok && left == right {
+		if lok == rok && left == right && before.MacroPriority[key] == after.MacroPriority[key] {
 			continue
 		}
 		name, _, _, err := macroParts(key)
@@ -153,6 +153,9 @@ func ProjectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionIm
 					}
 				}
 				if ok {
+					if previous.HostObjectItem != it.HostObjectItem {
+						ok = false
+					}
 					priorID := itemNativeID(previous)
 					if nativeID != "" && priorID != "" && nativeID != priorID {
 						ok = false

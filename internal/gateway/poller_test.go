@@ -412,3 +412,23 @@ func TestAgentIncomingPolicyIsIndependentFromOutgoing(t *testing.T) {
 		t.Fatal("outgoing authentication did not follow tls_connect")
 	}
 }
+
+func TestICMPPartialLossAndLocalProbeFailures(t *testing.T) {
+	for _, tc := range []struct {
+		summary  string
+		received int
+		seconds  float64
+	}{
+		{"3 packets transmitted, 2 received, 33.3333% packet loss\nrtt min/avg/max/mdev = 1.400/3.500/5.600/2.100 ms", 2, .0035},
+		{"3 packets transmitted, 3 received, 0% packet loss\nrtt min/avg/max/mdev = 0.010/0.050/0.090/0.030 ms", 3, .0001},
+		{"3 packets transmitted, 2 packets received, 33% packet loss\nround-trip min/avg/max = 1.400/3.500/5.600 ms", 2, .0035},
+		{"3 packets transmitted, 0 received, +3 errors, 100% packet loss", 0, 0},
+		{"ping: Operation not permitted", -1, 0},
+		{"3 packets transmitted, 1 received, 66.6667% packet loss", -1, 0},
+	} {
+		got, err := parsePingSummary(tc.summary)
+		if tc.received < 0 && err == nil || tc.received >= 0 && (err != nil || got.received != tc.received || got.seconds != tc.seconds) {
+			t.Errorf("summary %q = %+v, %v", tc.summary, got, err)
+		}
+	}
+}

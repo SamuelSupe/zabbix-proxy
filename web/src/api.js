@@ -6,7 +6,7 @@ export async function api(path,method='GET',body){
 }
 export const clone=value=>structuredClone(value);
 export const pretty=value=>JSON.stringify(value,null,2);
-export const modes={active:'Agent 主动',passive:'Agent 被动',snmp:'SNMP agent',snmptrap:'SNMP trap',dependent:'依赖项',calculated:'计算项',internal:'内部可用性',nested:'嵌套发现'};
+export const modes={active:'Agent 主动',passive:'Agent 被动',icmp:'ICMP',snmp:'SNMP agent',snmptrap:'SNMP trap',dependent:'依赖项',calculated:'计算项',internal:'内部可用性',nested:'嵌套发现'};
 export const transports={unencrypted:'明文',psk:'TLS-PSK',cert:'证书'};
 export const titles={hosts:'主机',snmp:'SNMP',templates:'模板',items:'检查项',discovery:'发现规则',triggers:'触发器',correlations:'事件关联',publish:'配置更改',dataway:'目标 DataWay',zabbix:'Zabbix Server'};
 export const hasSNMP=host=>Boolean(host?.snmp_interfaces?.length);

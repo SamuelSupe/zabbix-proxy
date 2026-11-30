@@ -53,7 +53,7 @@ func (s *Store) snmpState(h config.Host, a config.SNMPInterface, epoch int64) (P
 func (s *Store) SNMPInterfaceState(ctx context.Context, snap *config.Snapshot, h config.Host, a config.SNMPInterface) (PassiveAvailability, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return PassiveAvailability{}, err
 	}
 	return s.snmpState(h, a, snmpEpoch(snap, h, a))

@@ -609,7 +609,7 @@ func TestAgentReceiptUpgradePreservesHolesAcrossCheckpointAndTail(t *testing.T) 
 	if err := s.Checkpoint(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.commitCore(transaction{Dedup: []string{`{"Host":"h","Session":"session","ID":3}`}}); err != nil {
+	if err := commitCoreFixture(s, transaction{Dedup: []string{`{"Host":"h","Session":"session","ID":3}`}}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -749,8 +749,11 @@ func TestSparseHistoryCompactionSurvivesUnpublishedCopyAndPreservesTieOrder(t *t
 	commit(1, strings.Repeat("x", 2<<20), "first", []Output{{Category: "metric", Payload: []byte("queued before compaction")}})
 	oldPath := filepath.Join(dir, segmentName(s.data.History[item][0].Ref.Record.Segment))
 	commit(2, "short", "second", nil)
-	if err := s.compactHistory(); err != nil {
-		t.Fatal(err)
+	s.mu.Lock()
+	_, compactErr := s.compactHistory(ctx)
+	s.mu.Unlock()
+	if compactErr != nil {
+		t.Fatal(compactErr)
 	}
 	if segmentName(s.data.History[item][0].Ref.Record.Segment) == filepath.Base(oldPath) {
 		t.Fatal("expected a prepared history copy in a new segment")
@@ -790,6 +793,53 @@ func TestSparseHistoryCompactionSurvivesUnpublishedCopyAndPreservesTieOrder(t *t
 	}
 }
 
+func TestCompactionReclaimsMixedRetentionTransaction(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := Open(dir, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snap := &config.Snapshot{Hash: "mixed-retention", Hosts: []config.Host{{Name: "h", Items: []config.Item{
+		{Key: "short", History: "1d", Trends: "0"}, {Key: "long", History: "30d", Trends: "0"},
+	}}}}
+	if err := s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	short, long := snap.Hosts[0].Items[0].ID, snap.Hosts[0].Items[1].ID
+	clock := time.Now().Add(-48 * time.Hour).Unix()
+	var oldPaths []string
+	for i := int64(0); i < 3; i++ {
+		mixed := transaction{History: []Sample{
+			{ItemID: short, Clock: clock + i, Value: strings.Repeat("x", 2<<20)},
+			{ItemID: long, Clock: clock + i, Value: "retained"},
+		}}
+		if err := appendFixture(s, ctx, mixed); err != nil {
+			t.Fatal(err)
+		}
+		rows := s.data.History[long]
+		oldPaths = append(oldPaths, filepath.Join(dir, segmentName(rows[len(rows)-1].Ref.Record.Segment)))
+		if err := s.Checkpoint(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Prune(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, oldPath := range oldPaths {
+		if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+			t.Fatal("expired members pinned a mixed segment", oldPath, err)
+		}
+	}
+	rows, err := s.History(ctx, long, 0, 10)
+	if err != nil || len(rows) != 3 || rows[0].Clock != clock+2 ||
+		rows[1].Clock != clock+1 || rows[2].Clock != clock ||
+		rows[0].Value != "retained" || rows[1].Value != "retained" || rows[2].Value != "retained" {
+		t.Fatal("retained member failed to survive compaction", rows, err)
+	}
+}
+
 func TestCheckpointReplaysConcurrentLateSamplesAndPrune(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -800,7 +850,7 @@ func TestCheckpointReplaysConcurrentLateSamplesAndPrune(t *testing.T) {
 		return transaction{History: []Sample{{ItemID: id, Clock: clock, Value: strconv.FormatInt(clock, 10)}}}
 	}
 	for _, clock := range []int64{10, 20, 30} {
-		if err := s.append(ctx, add(clock)); err != nil {
+		if err := appendFixture(s, ctx, add(clock)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -836,4 +886,16 @@ func TestCheckpointReplaysConcurrentLateSamplesAndPrune(t *testing.T) {
 			t.Fatal(rows)
 		}
 	}
+}
+
+func appendFixture(s *Store, ctx context.Context, tx transaction) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.append(ctx, tx)
+}
+
+func commitCoreFixture(s *Store, tx transaction) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commitCore(tx)
 }

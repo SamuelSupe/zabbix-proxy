@@ -53,7 +53,8 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 	var buffer []byte
 	var offset int64
 	var changed time.Time
-	var blocked, eof, truncated bool
+	var blocked, eof, truncated, draining bool
+	chunk := make([]byte, 65536)
 	defer func() {
 		if file != nil {
 			file.Close()
@@ -62,11 +63,17 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return nil
-		case <-ticker.C:
 		}
+		if !draining {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
+		draining = false
 		info, statErr := os.Stat(path)
 		if statErr != nil && !os.IsNotExist(statErr) {
 			return statErr
@@ -131,7 +138,6 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			truncated = true
 		}
 		if !blocked && !truncated {
-			chunk := make([]byte, 65536)
 			n, readErr := file.Read(chunk)
 			eof = readErr == io.EOF
 			if n > 0 {
@@ -141,6 +147,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			if readErr != nil && readErr != io.EOF {
 				return readErr
 			}
+			draining = n == len(chunk) && !eof
 		}
 		blocked = false
 		for len(buffer) > 0 {
@@ -185,10 +192,12 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			source := string(buffer[headers[0][2]:headers[0][3]])
 			marker := strings.LastIndex(string(buffer[:headers[0][2]]), "ZBXTRAP")
 			after := headers[0][3]
-			if after < end {
+			if after+1 < end && buffer[after] == '\r' && buffer[after+1] == '\n' {
+				after += 2
+			} else if after < end {
 				after++
 			}
-			message := strings.TrimSuffix(string(buffer[:marker])+string(buffer[after:end]), "\n")
+			message := strings.TrimSuffix(strings.TrimSuffix(string(buffer[:marker])+string(buffer[after:end]), "\n"), "\r")
 			snapshot, release, err := g.Store.AcquireSnapshot(ctx)
 			if err != nil {
 				return err
@@ -267,8 +276,14 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				}
 				n, _ := strconv.Atoi(strings.TrimPrefix(openPath, path+"."))
 				openPath = path
-				if n > 1 {
-					openPath = path + "." + strconv.Itoa(n-1)
+				if n > 0 {
+					for n--; n >= 0; n-- {
+						nextArchive := path + "." + strconv.Itoa(n)
+						if _, err := os.Stat(nextArchive); err == nil {
+							openPath = nextArchive
+							break
+						}
+					}
 				}
 				droppingLine = false
 				file.Close()
@@ -277,12 +292,21 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				offset = 0
 			}
 		}
+		draining = draining && !blocked && !truncated
 	}
 }
 
 func trapFilePeer(ctx context.Context, iface config.SNMPInterface, source string) bool {
 	if ip := net.ParseIP(strings.Trim(source, "[]")); ip != nil {
 		return trapPeer(ctx, iface, ip)
+	}
+	if len(iface.TrapSources) > 0 {
+		for _, allowed := range iface.TrapSources {
+			if strings.EqualFold(allowed, source) {
+				return true
+			}
+		}
+		return false
 	}
 	host, _, err := net.SplitHostPort(iface.Address)
 	if err == nil && strings.EqualFold(host, source) {

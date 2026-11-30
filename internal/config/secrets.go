@@ -54,22 +54,54 @@ func (c *Config) secretFile(path string) (string, error) {
 	return strings.TrimRight(string(body), "\r\n"), nil
 }
 func (c *Config) resolveSecrets(h *Host, cache map[string]string) error {
-	for key := range c.SecretMacros {
+	type scopedReference struct {
+		ref  SecretReference
+		host bool
+	}
+	references := make(map[string]scopedReference)
+	for key, reference := range c.SecretMacros {
 		macro := key
-		if strings.HasPrefix(key, h.Name+"/") {
-			macro = strings.TrimPrefix(key, h.Name+"/")
+		hostMacro, specific := strings.CutPrefix(key, h.Name+"/")
+		if specific {
+			macro = hostMacro
 		} else if !strings.HasPrefix(key, "{$") {
 			continue
 		}
+		macro, err := canonicalMacroKey(macro)
+		if err != nil {
+			return err
+		}
+		if previous, exists := references[macro]; exists {
+			if previous.host == specific && previous.ref != reference {
+				return fmt.Errorf("conflicting secret references for macro %s", macro)
+			}
+			if previous.host {
+				continue
+			}
+		}
+		references[macro] = scopedReference{ref: reference, host: specific}
+	}
+	if len(references) != 0 {
+		var err error
+		h.Macros, err = normalizeMacros(h.Macros)
+		if err != nil {
+			return err
+		}
+	}
+	for macro, reference := range references {
 		if _, ok := h.Macros[macro]; !ok {
 			h.Macros[macro] = secretMarker + "text"
+			if h.MacroPriority != nil && !reference.host {
+				h.MacroPriority[macro] = globalMacroPriority
+			}
+		}
+		if reference.host {
+			delete(h.MacroPriority, macro)
 		}
 	}
 	for key, value := range h.Macros {
-		reference, explicit := c.SecretMacros[h.Name+"/"+key]
-		if !explicit {
-			reference, explicit = c.SecretMacros[key]
-		}
+		scoped, explicit := references[key]
+		reference := scoped.ref
 		if !explicit && !strings.HasPrefix(value, secretMarker) {
 			continue
 		}

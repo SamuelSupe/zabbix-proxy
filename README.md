@@ -1,6 +1,6 @@
 # zabbix-proxy
 
-Go gateway for existing Zabbix Agent/Agent 2 and direct SNMP v1/v2c/v3 collection, forwarding metrics, logs, events and HOST objects to
+Go gateway for existing Zabbix Agent/Agent 2 and direct SNMP v1/v2c/v3 collection and ICMP reachability checks, forwarding metrics, logs, events and HOST objects to
 DataWay. See the [Linux deployment guide](docs/linux-deployment.md) and [GitLab releases](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/releases) for arm64 and amd64 packages. Predictive functions, seasonal baselines, STL anomaly rates and event macros are described in
 [the latest execution report](docs/preprocessing-state-20261108.md). See [the compatibility and release gates](docs/compatibility.md).
 
@@ -257,7 +257,7 @@ The latest real-Agent investigation and fixes are described in
 ## Linux deployment examples
 
 The binaries are dynamically linked. Debian Bookworm runtime packages are
-`ca-certificates libssl3 libcurl4 libpcre2-8-0 libxml2 libduktape207 libsnmp40`; the Docker image
+`ca-certificates libssl3 libcurl4 libpcre2-8-0 libxml2 libduktape207 libsnmp40 iputils-ping`; the Docker image
 installs these and runs as UID 10001. Mount a writable persistent `state_dir`
 owned by that UID and a readable configuration/token directory.
 

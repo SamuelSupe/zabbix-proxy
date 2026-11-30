@@ -10,6 +10,12 @@ import (
 )
 
 func Read(r io.Reader, max int) ([]byte, error) {
+	return ReadAdmitted(r, max, nil)
+}
+
+// ReadAdmitted reserves the advertised frame bytes before allocating them.
+// The caller owns the reservation until it releases the decoded request.
+func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) {
 	var header [5]byte
 	if _, e := io.ReadFull(r, header[:]); e != nil {
 		return nil, e
@@ -33,6 +39,13 @@ func Read(r io.Reader, max int) ([]byte, error) {
 	if size > uint64(max) || (header[4]&2 != 0 && uncompressed > uint64(max)) {
 		return nil, fmt.Errorf("frame exceeds %d bytes", max)
 	}
+	reserve := int64(size)
+	if header[4]&2 != 0 {
+		reserve += int64(uncompressed)
+	}
+	if admit != nil && !admit(reserve) {
+		return nil, fmt.Errorf("frame admission capacity reached")
+	}
 	b := make([]byte, int(size))
 	if _, e := io.ReadFull(r, b); e != nil {
 		return nil, e
@@ -43,7 +56,7 @@ func Read(r io.Reader, max int) ([]byte, error) {
 			return nil, e
 		}
 		defer z.Close()
-		b, e = io.ReadAll(io.LimitReader(z, int64(max)+1))
+		b, e = io.ReadAll(io.LimitReader(z, int64(uncompressed)+1))
 		if e != nil {
 			return nil, e
 		}

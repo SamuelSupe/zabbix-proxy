@@ -46,7 +46,7 @@ func TestDiscoveryDeadlinesSurviveRefreshAndWALReplay(t *testing.T) {
 		if err := s.discover(&tx, &result); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.append(ctx, tx); err != nil {
+		if err := appendFixture(s, ctx, tx); err != nil {
 			t.Fatal(err)
 		}
 		return tx
@@ -128,7 +128,7 @@ func TestLegacyDiscoveryItemUsesPersistedLastSeen(t *testing.T) {
 	snap.Revision++
 	snap.Hosts[0].Items = append(snap.Hosts[0].Items, config.Item{ID: itemID, Key: "value[a]", DiscoveryParent: rule.ID})
 	firstMiss := "108"
-	if err := s.append(ctx, transaction{Snapshot: snap, Seen: map[int64]int64{itemID: 100}, State: map[string]*string{lostItem(itemID): &firstMiss}}); err != nil {
+	if err := appendFixture(s, ctx, transaction{Snapshot: snap, Seen: map[int64]int64{itemID: 100}, State: map[string]*string{lostItem(itemID): &firstMiss}}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -141,7 +141,7 @@ func TestLegacyDiscoveryItemUsesPersistedLastSeen(t *testing.T) {
 		if err := s.discover(&tx, &DiscoveryResult{Rule: rule, Host: "owner", ConfigHash: "legacy", CheckedAt: clock}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.append(ctx, tx); err != nil {
+		if err := appendFixture(s, ctx, tx); err != nil {
 			t.Fatal(err)
 		}
 		snap, err := s.Snapshot(ctx, 0)

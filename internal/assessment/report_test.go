@@ -45,7 +45,7 @@ func TestMigrationReportEnumeratesFailuresWithoutLeakingMacroValues(t *testing.T
   templates:
     - template: Unsupported
       items:
-        - {key: 'http.secret[password]', type: HTTP_AGENT}
+        - {key: 'http.secret["password]inside",[nested,private]]', type: HTTP_AGENT}
         - key: active.bad
           type: ZABBIX_ACTIVE
           preprocessing:
@@ -69,8 +69,16 @@ hosts:
 		t.Fatal(candidate.Report)
 	}
 	encoded, _ := json.Marshal(candidate.Report)
-	if strings.Contains(string(encoded), "never-print-this-secret") || strings.Contains(string(encoded), "[password]") {
+	if strings.Contains(string(encoded), "never-print-this-secret") || strings.Contains(string(encoded), "password]inside") || strings.Contains(string(encoded), "nested,private") {
 		t.Fatal("diagnostic leaked credentials", string(encoded))
+	}
+	if !strings.Contains(string(encoded), "unsupported item type HTTP_AGENT") {
+		t.Fatal("missing specific import failure", candidate.Report.Diagnostics)
+	}
+	for _, d := range candidate.Report.Diagnostics {
+		if strings.Contains(d.Message, "http.secret") && !strings.Contains(d.Message, "http.secret[<redacted>]: unsupported item type HTTP_AGENT") {
+			t.Fatal("item parameters must be redacted without losing the reason", d)
+		}
 	}
 	codes := map[string]bool{}
 	for _, d := range candidate.Report.Diagnostics {
@@ -86,6 +94,19 @@ hosts:
 		t.Fatal("missing coverage limitations")
 	}
 }
+func TestUnstructuredDiagnosticOnlyRestoresReasonsAfterCompleteKeys(t *testing.T) {
+	for input, want := range map[string]string{
+		`key a[first]: private]: invalid key`:                                        "key a[<redacted>]",
+		`host h key db.read["token]suffix",[a,b]]: unsupported preprocessing FUTURE`: "host h key db.read[<redacted>]: unsupported preprocessing FUTURE",
+		`key a[secret]: key b["second"]: invalid timeout`:                            "key a[<redacted>]: key b[<redacted>]: invalid timeout",
+		`key a["unfinished]: do not reveal`:                                          "key a[<redacted>]",
+	} {
+		if got := redactDiagnosticText(input); got != want {
+			t.Errorf("%q: %q", input, got)
+		}
+	}
+}
+
 func TestStagingRenamePreservesPlanAndPreviewDoesNotOpenWAL(t *testing.T) {
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "candidate.yaml"), filepath.Join(dir, "proxy.yaml")

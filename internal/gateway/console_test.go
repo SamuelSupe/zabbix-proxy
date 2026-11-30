@@ -452,7 +452,7 @@ func TestConsoleZabbixCredentialsSelectionPublicationAndLastGood(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "proxy.yaml")
-	os.WriteFile(path, []byte("reload_mode: manual\ndataway: {url: http://localhost:9}\nhosts:\n  - host: h\n    allowed_ips: [127.0.0.1]\n    items:\n      - key: k\n        value_type: uint\n        delay: 15s\n"), 0600)
+	os.WriteFile(path, []byte("reload_mode: manual\nconsole: {probe_urls: ["+upstream.URL+"/api_jsonrpc.php]}\ndataway: {url: http://localhost:9}\nhosts:\n  - host: h\n    allowed_ips: [127.0.0.1]\n    items:\n      - key: k\n        value_type: uint\n        delay: 15s\n"), 0600)
 	c, err := config.Read(path)
 	if err != nil {
 		t.Fatal(err)

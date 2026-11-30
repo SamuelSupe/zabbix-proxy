@@ -12,7 +12,11 @@ static void proxy_snmp_init(void) {
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_DISABLE_PERSISTENT_SAVE,1);
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_MIB_ERRORS,0);
  netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_MIB_WARNINGS,0);
- if(!getenv("MIBS"))setenv("MIBS","",0);
+ if(!getenv("MIBS")){
+  register_mib_handlers();
+  char no_modules[]="[snmp] mibs :";
+  netsnmp_config(no_modules);
+ }
  init_mib();
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_PRINT_NUMERIC_OIDS,1);
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_PRINT_NUMERIC_ENUM,1);
@@ -22,8 +26,15 @@ static void proxy_snmp_init(void) {
 static char *proxy_snmp_oid(const char *name) {
  oid ids[MAX_OID_LEN];size_t n=MAX_OID_LEN;
  if(!snmp_parse_oid(name,ids,&n))return NULL;
- char *out=calloc(MAX_OID_LEN*12+1,1);size_t at=0;
- for(size_t i=0;i<n;i++)at+=snprintf(out+at,MAX_OID_LEN*12-at,".%lu",(unsigned long)ids[i]);
+ const size_t capacity=MAX_OID_LEN*21+1;
+ char *out=calloc(capacity,1);
+ if(!out)return NULL;
+ size_t at=0;
+ for(size_t i=0;i<n;i++){
+  int written=snprintf(out+at,capacity-at,".%lu",(unsigned long)ids[i]);
+  if(written<0||(size_t)written>=capacity-at){free(out);return NULL;}
+  at+=(size_t)written;
+ }
  return out;
 }
 static int proxy_snmp_has_hint(const char *name) {
@@ -46,8 +57,17 @@ static char *proxy_snmp_format(const char *name,int type,const void *data,size_t
  }
  netsnmp_variable_list *var=NULL;
  if(!snmp_varlist_add_variable(&var,ids,n,type,value,size))return NULL;
- size_t cap=262144;char *out=malloc(cap);
- int result=whole?snprint_variable(out,cap,ids,n,var):snprint_value(out,cap,ids,n,var);
+ size_t cap=512;char *out=malloc(cap);
+ if(!out){snmp_free_varbind(var);return NULL;}
+ int result;
+ for(;;){
+  result=whole?snprint_variable(out,cap,ids,n,var):snprint_value(out,cap,ids,n,var);
+  if(result>=0||cap==262144)break;
+  cap*=2;
+  char *next=realloc(out,cap);
+  if(!next)break;
+  out=next;
+ }
  snmp_free_varbind(var);if(result<0){free(out);return NULL;}return out;
 }
 */
@@ -65,6 +85,7 @@ import (
 
 var mibMu sync.Mutex
 var mibOnce sync.Once
+var displayHints = make(map[string]bool)
 
 func hasDisplayHint(name string) bool {
 	resolved, err := ResolveOID(name)
@@ -73,9 +94,18 @@ func hasDisplayHint(name string) bool {
 	}
 	mibMu.Lock()
 	defer mibMu.Unlock()
+	if hint, ok := displayHints[resolved]; ok {
+		return hint
+	}
+	mibOnce.Do(func() { C.proxy_snmp_init() })
 	s := C.CString(resolved)
 	defer C.free(unsafe.Pointer(s))
-	return C.proxy_snmp_has_hint(s) != 0
+	hint := C.proxy_snmp_has_hint(s) != 0
+	if len(displayHints) >= 4096 {
+		clear(displayHints)
+	}
+	displayHints[resolved] = hint
+	return hint
 }
 
 // Standard aliases also work on distributions that omit IETF MIB text files.
@@ -104,6 +134,9 @@ func ResolveOID(name string) (string, error) {
 			name += "." + suffix
 		}
 	}
+	if value, ok := numericOID(name); ok {
+		return value, nil
+	}
 	mibMu.Lock()
 	defer mibMu.Unlock()
 	mibOnce.Do(func() { C.proxy_snmp_init() })
@@ -115,6 +148,24 @@ func ResolveOID(name string) (string, error) {
 	}
 	defer C.free(unsafe.Pointer(out))
 	return C.GoString(out), nil
+}
+
+func numericOID(name string) (string, bool) {
+	remaining := strings.TrimPrefix(name, ".")
+	var out strings.Builder
+	for count := 1; ; count++ {
+		arc, tail, more := strings.Cut(remaining, ".")
+		value, err := strconv.ParseUint(arc, 10, 32)
+		if err != nil || count > 128 {
+			return "", false
+		}
+		out.WriteByte('.')
+		out.WriteString(strconv.FormatUint(value, 10))
+		if !more {
+			return out.String(), true
+		}
+		remaining = tail
+	}
 }
 
 func FormatPDU(p gosnmp.SnmpPDU, whole bool) (string, error) {
@@ -164,7 +215,12 @@ func FormatPDU(p gosnmp.SnmpPDU, whole bool) (string, error) {
 	mibOnce.Do(func() { C.proxy_snmp_init() })
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	data := C.CBytes(append(raw, 0))
+	var data unsafe.Pointer
+	if p.Type == gosnmp.ObjectIdentifier {
+		data = unsafe.Pointer(C.CString(string(raw)))
+	} else {
+		data = C.CBytes(raw)
+	}
 	defer C.free(data)
 	flag := 0
 	if whole {

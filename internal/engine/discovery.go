@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,7 +39,12 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		return nil, fmt.Errorf("LLD expects a JSON array, not null")
 	}
 	d := &store.DiscoveryResult{Host: h.Name, Rule: rule}
+	var items *config.DiscoveredItems
+	if len(rule.Discovery.Prototypes) != 0 {
+		items = config.IndexDiscoveredItems(h.Items)
+	}
 	seen := map[string]bool{}
+	claimedItems := map[int64]bool{}
 	seenTriggers := map[string]bool{}
 	hostRows := map[string]string{}
 	var matchingHosts []config.Host
@@ -167,7 +173,10 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, err
 			}
 			if !config.Active(it.Discover) {
-				suppressed[replace(it.Key)] = true
+				key, err := config.ExpandProfile(replace(it.Key), h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+				if err == nil {
+					suppressed[key] = true
+				}
 				continue
 			}
 			if err := config.ExpandItemLLD(&it, macros, h.SemanticsVersion); err != nil {
@@ -180,40 +189,39 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				}
 			}
 
+			if err := config.ExpandItem(&it, h.Macros, h.Name, h.MacroPriority); err != nil {
+				return nil, err
+			}
 			if strings.Contains(it.Key, "{#") || strings.Contains(it.Key, "{$") {
-				return nil, fmt.Errorf("unresolved LLD key %s", it.Key)
+				return nil, fmt.Errorf("unresolved LLD key %s", it.OriginalKey)
 			}
 			if seen[it.Key] {
 				d.Errors = append(d.Errors, fmt.Sprintf("Cannot create item %q: item with the same key already exists", it.Key))
 				suppressed[it.Key] = true
 				continue
 			}
-			index, err := config.DiscoveredItemIndex(h.Items, it)
+			index, err := items.Match(it)
 			if err != nil {
 				return nil, err
 			}
-			collision := false
-			for i, old := range h.Items {
-				if old.Key == it.Key && i != index {
-					collision = true
-					break
-				}
-			}
-			if collision {
+			if items.Collides(it.Key, index) {
 				d.Errors = append(d.Errors, fmt.Sprintf("Cannot create item %q: item with the same key already exists", it.Key))
 				suppressed[it.Key] = true
 				continue
 			}
 			if index >= 0 {
 				prior := h.Items[index]
+				if prior.ID != 0 && claimedItems[prior.ID] {
+					d.Errors = append(d.Errors, fmt.Sprintf("Cannot create item %q: discovery rows claim the same prior item", it.Key))
+					suppressed[it.Key] = true
+					continue
+				}
+				claimedItems[prior.ID] = true
 				it.ID = prior.ID
 				it.Enabled = config.RediscoveredEnabled(prior.Enabled, prior.DiscoveryDisabled)
 				it.ManualEnabled = prior.ManualEnabled
 			}
 			seen[it.Key] = true
-			if err := config.ExpandItem(&it, h.Macros, h.Name); err != nil {
-				return nil, err
-			}
 			if it.Mode == "" {
 				it.Mode = rule.Mode
 			}
@@ -267,6 +275,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			d.Items = kept
 		}
 		var rowTriggers []config.Trigger
+		rowTriggerIDs := map[string]string{}
 		for _, proto := range rule.Discovery.Triggers {
 			b, _ := json.Marshal(proto)
 			var tr config.Trigger
@@ -279,10 +288,8 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if !config.Active(tr.Discover) {
 				continue
 			}
-			tr.Expression = replace(tr.Expression)
-			tr.Recovery = replace(tr.Recovery)
-			for i, v := range tr.Dependencies {
-				tr.Dependencies[i] = replace(v)
+			if err := config.ExpandTriggerExpressions(&tr, func(text string) (string, error) { return config.ExpandLLD(text, macros, false, h.SemanticsVersion) }); err != nil {
+				return nil, err
 			}
 			tr.Tags, _ = tr.Tags.Expand(func(value string) (string, error) { return replace(value), expansionError })
 			if expansionError != nil {
@@ -295,27 +302,14 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if err != nil {
 				return nil, err
 			}
-			tree, err := parseExpression(tr.Expression)
+			keys, err := discoveryTriggerRefs(tr.Expression)
 			if err != nil {
 				return nil, err
 			}
 			// Identity follows the prototype and concrete referenced keys, not thresholds
 			// or descriptive row attributes that may change on the next discovery.
-			refs := map[string]bool{}
-			var walk func(*expr)
-			walk = func(x *expr) {
-				if x == nil {
-					return
-				}
-				if len(x.args) > 0 {
-					refs[x.args[0]] = true
-				}
-				walk(x.left)
-				walk(x.right)
-			}
-			walk(tree)
 			skip := false
-			for ref := range refs {
+			for _, ref := range keys {
 				if strings.HasPrefix(ref, "/") {
 					parts := strings.SplitN(ref[1:], "/", 2)
 					if len(parts) == 2 && (parts[0] == "" || parts[0] == h.Name) && suppressed[parts[1]] {
@@ -326,11 +320,6 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if skip {
 				continue
 			}
-			var keys []string
-			for k := range refs {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
 			tr.ID = stable("lld-trigger", config.HostIdentity(*h), strconv.FormatInt(rule.ID, 10), proto.ID,
 				strings.Join(keys, "\x00"), strconv.FormatInt(inputID, 10))
 			tr.DiscoveryPrototype = config.TriggerPrototypeIdentity(proto)
@@ -358,17 +347,12 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, fmt.Errorf("LLD trigger expansion resource limit exceeded")
 			}
 			rowTriggers = append(rowTriggers, tr)
+			rowTriggerIDs[proto.ID] = tr.ID
 		}
 		for i := range rowTriggers {
 			for j, dep := range rowTriggers[i].Dependencies {
-				for k, proto := range rule.Discovery.Triggers {
-					if dep == proto.ID {
-						for _, candidate := range rowTriggers {
-							if candidate.Expression == replace(rule.Discovery.Triggers[k].Expression) {
-								rowTriggers[i].Dependencies[j] = candidate.ID
-							}
-						}
-					}
+				if id := rowTriggerIDs[dep]; id != "" {
+					rowTriggers[i].Dependencies[j] = id
 				}
 			}
 		}
@@ -459,47 +443,66 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 }
 
 func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) (*config.Snapshot, error) {
-	b, _ := json.Marshal(snap)
-	var candidate config.Snapshot
-	if err := json.Unmarshal(b, &candidate); err != nil {
-		return nil, err
+	if len(d.Items)+len(d.Triggers)+len(d.Hosts) == 0 {
+		return snap, nil
 	}
+	candidate := *snap
+	candidate.Hosts = append([]config.Host(nil), snap.Hosts...)
+	changed := false
 	for hi := range candidate.Hosts {
 		h := &candidate.Hosts[hi]
 		if h.Name != d.Host {
 			continue
 		}
+		h.Items = append([]config.Item(nil), h.Items...)
+		h.Triggers = append([]config.Trigger(nil), h.Triggers...)
+		var items *config.DiscoveredItems
+		if len(d.Items) != 0 {
+			items = config.IndexDiscoveredItems(h.Items)
+		}
 		for _, it := range d.Items {
-			index, err := config.DiscoveredItemIndex(h.Items, it)
+			index, err := items.Match(it)
 			if err != nil {
 				return nil, err
 			}
-			for i, old := range h.Items {
-				if old.Key == it.Key && i != index {
-					return nil, fmt.Errorf("discovered item collides with key %s", it.Key)
-				}
+			if items.Collides(it.Key, index) {
+				return nil, fmt.Errorf("discovered item collides with key %s", it.Key)
 			}
 			if index < 0 {
+				items.ReplaceKey("", it.Key, len(h.Items))
 				h.Items = append(h.Items, it)
+				changed = true
 			} else {
-				it.ID = h.Items[index].ID
-				h.Items[index] = it
-			}
-		}
-		for _, tr := range d.Triggers {
-			found := false
-			for i, old := range h.Triggers {
-				if old.ID == tr.ID {
-					if old.DiscoveryParent != d.Rule.ID {
-						return nil, fmt.Errorf("discovered trigger identity collision")
-					}
-					h.Triggers[i] = tr
-					found = true
-					break
+				prior := h.Items[index]
+				items.ReplaceKey(prior.Key, it.Key, index)
+				it.ID, it.DiscoverySeen = prior.ID, prior.DiscoverySeen
+				if !reflect.DeepEqual(prior, it) {
+					h.Items[index] = it
+					changed = true
 				}
 			}
-			if !found {
+		}
+		triggerIndex := make(map[string]int, len(h.Triggers))
+		for i, old := range h.Triggers {
+			triggerIndex[old.ID] = i
+		}
+		for _, tr := range d.Triggers {
+			if i, found := triggerIndex[tr.ID]; found {
+				prior := h.Triggers[i]
+				if prior.DiscoveryParent != d.Rule.ID {
+					return nil, fmt.Errorf("discovered trigger identity collision")
+				}
+				tr.Enabled = config.RediscoveredEnabled(prior.Enabled, prior.DiscoveryDisabled)
+				tr.ManualEnabled = prior.ManualEnabled
+				tr.DiscoveryDisabled = false
+				if !reflect.DeepEqual(prior, tr) {
+					h.Triggers[i] = tr
+					changed = true
+				}
+			} else {
+				triggerIndex[tr.ID] = len(h.Triggers)
 				h.Triggers = append(h.Triggers, tr)
+				changed = true
 			}
 		}
 	}
@@ -509,20 +512,41 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) (*confi
 	}
 	d.Hosts = nil
 	renames := map[string]string{}
-	created := map[string]bool{}
+	updated := map[string]bool{}
 	for _, update := range updates {
+		updated[config.HostIdentity(update.Host)] = true
 		if update.Index < 0 {
-			created[config.HostIdentity(update.Host)] = true
 			candidate.Hosts = append(candidate.Hosts, update.Host)
+			changed = true
 		} else {
-			renames[candidate.Hosts[update.Index].Name] = update.Host.Name
-			candidate.Hosts[update.Index] = update.Host
+			previous := candidate.Hosts[update.Index]
+			if previous.Name != update.Host.Name {
+				renames[previous.Name] = update.Host.Name
+			}
+			if !reflect.DeepEqual(previous, update.Host) {
+				candidate.Hosts[update.Index] = update.Host
+				changed = true
+			}
 		}
 		d.Hosts = append(d.Hosts, update.Host)
 	}
-	for i := range candidate.Hosts {
-		if !created[config.HostIdentity(candidate.Hosts[i])] {
-			config.RebindHostReferences(candidate.Hosts[i:i+1], renames)
+	if !changed {
+		return snap, nil
+	}
+	if len(renames) > 0 {
+		for i := range candidate.Hosts {
+			if !updated[config.HostIdentity(candidate.Hosts[i])] {
+				body, err := json.Marshal(candidate.Hosts[i])
+				if err != nil {
+					return nil, err
+				}
+				var detached config.Host
+				if err := json.Unmarshal(body, &detached); err != nil {
+					return nil, err
+				}
+				candidate.Hosts[i] = detached
+				config.RebindHostReferences(candidate.Hosts[i:i+1], renames)
+			}
 		}
 	}
 

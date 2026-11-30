@@ -204,19 +204,19 @@ func TestIdleAgentConnectionStopsOnCancellation(t *testing.T) {
 	}
 	defer conn.Close()
 	g := &Gateway{Config: &config.Config{MaxFrame: 4096}, Store: s}
+	started := make(chan struct{})
 	done := make(chan struct{})
-	go func() { defer close(done); g.handle(ctx, conn) }()
-	deadline := time.Now().Add(time.Second)
-	for g.current.Load() == nil {
-		if time.Now().After(deadline) {
-			t.Fatal("connection handler did not start")
-		}
-		time.Sleep(time.Millisecond)
+	go func() { defer close(done); close(started); g.handle(ctx, conn) }()
+	<-started
+	select {
+	case <-done:
+		t.Fatal("idle connection closed before cancellation")
+	case <-time.After(25 * time.Millisecond):
 	}
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(500 * time.Millisecond):
 		conn.Close()
 		<-done
 		t.Fatal("idle connection delayed shutdown instead of following cancellation")

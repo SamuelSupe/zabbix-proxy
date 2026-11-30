@@ -25,6 +25,9 @@ func (e *Engine) processBatch(ctx context.Context) error {
 	if len(batch.Inputs) == 1 {
 		return e.processOne(ctx, &batch.Inputs[0])
 	}
+	if done, err := e.processIndependent(ctx, batch.Inputs); done || err != nil {
+		return err
+	}
 	// Only this evaluation sees staged data. Pollers, config and senders
 	// continue to use the committed store while the batch is computed.
 	view := context.WithValue(ctx, computationKey{}, batch)
@@ -59,6 +62,69 @@ func (e *Engine) processBatch(ctx context.Context) error {
 		return err
 	}
 	return processErr
+}
+
+// A contiguous group can run concurrently only if each input owns all state it
+// can read or change. LLD, inventory, dependencies and triggers stay ordered.
+func (e *Engine) processIndependent(ctx context.Context, inputs []store.Input) (bool, error) {
+	snap, plan, err := e.processingPlan(ctx, inputs[0].Revision)
+	if err != nil {
+		return false, err
+	}
+	if len(plan.always) != 0 || snap.HostObjects != nil && config.Active(snap.HostObjects.Enabled) {
+		return false, nil
+	}
+	count, scripts := 0, false
+	seen := make(map[int64]bool, len(e.javascript))
+	for i := range inputs[:min(len(inputs), len(e.javascript))] {
+		in := &inputs[i]
+		if in.Revision != snap.Revision || in.Kind != "" || in.Value.Key == "__proxy_timer__" || seen[in.ItemID] ||
+			len(plan.byItem[in.ItemID]) != 0 || len(plan.dependents[in.ItemID]) != 0 {
+			break
+		}
+		selection, ok := plan.targets[in.ItemID]
+		if !ok {
+			break
+		}
+		item := &snap.Hosts[selection.host].Items[selection.item]
+		if item.Discovery != nil || item.InventoryLink != "" || item.HostObjectItem {
+			break
+		}
+		seen[in.ItemID] = true
+		scripts = scripts || plan.singleCommit[in.ItemID]
+		count++
+	}
+	if count < 2 || !scripts {
+		return false, nil
+	}
+	type computed struct {
+		in     *store.Input
+		result store.Result
+		err    error
+	}
+	completed := make(chan computed, count)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for i := range inputs[:count] {
+		in := &inputs[i]
+		go func() {
+			result, err := e.process(ctx, in, snap, plan)
+			completed <- computed{in: in, result: result, err: err}
+		}()
+	}
+	for range count {
+		result := <-completed
+		if err != nil {
+			continue
+		}
+		if err = result.err; err == nil {
+			err = e.Store.Commit(ctx, result.in, result.result)
+		}
+		if err != nil {
+			cancel()
+		}
+	}
+	return true, err
 }
 
 func (e *Engine) readState(ctx context.Context, key string) (string, error) {

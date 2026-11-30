@@ -32,7 +32,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: zabbix-proxy version or zabbix-proxy run|run-cluster|check-config|inspect-config|compatibility-report|preview-config|reload-config|status|replay-failed|problems|close-problem|set-discovered-state -config path")
+		return fmt.Errorf("usage: zabbix-proxy version, zabbix-proxy encrypt-state -state-dir path, or zabbix-proxy run|run-cluster|check-config|inspect-config|compatibility-report|preview-config|reload-config|status|replay-failed|problems|close-problem|set-discovered-state -config path")
 	}
 	command := os.Args[1]
 	if command == "version" {
@@ -62,6 +62,12 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if command == "encrypt-state" {
+		if *stateDir == "" {
+			return fmt.Errorf("encrypt-state requires -state-dir")
+		}
+		return store.EncryptState(ctx, *stateDir)
+	}
 	absPath, e := filepath.Abs(*path)
 	if e != nil {
 		return e

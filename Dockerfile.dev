@@ -1,3 +1,5 @@
 FROM golang:1.26.7-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev libcurl4-openssl-dev libpcre2-dev libxml2-dev duktape-dev libsnmp-dev snmp snmpd pkg-config && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev libcurl4-openssl-dev libpcre2-dev libxml2-dev duktape-dev libsnmp-dev snmp snmpd iputils-ping pkg-config && rm -rf /var/lib/apt/lists/*
+# Use unprivileged ICMP sockets even under a container's empty capability bounding set.
+RUN if [ -n "$(getcap /usr/bin/ping)" ]; then setcap -r /usr/bin/ping; fi
 WORKDIR /src

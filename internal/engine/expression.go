@@ -9,14 +9,16 @@ import (
 )
 
 type val struct {
-	n       float64
-	u       uint64
-	integer bool
-	vec     []val
-	vector  bool
-	s       string
-	str     bool
-	known   bool
+	n        float64
+	u        uint64
+	integer  bool
+	vec      []val
+	vector   bool
+	s        string
+	str      bool
+	known    bool
+	jsonNull bool
+	jsonBool bool
 }
 
 func num(n float64) val { return val{n: n, known: !math.IsInf(n, 0) && !math.IsNaN(n)} }
@@ -27,7 +29,7 @@ func (v val) numericOperand() val {
 		if n, err := strconv.ParseUint(v.s, 10, 64); err == nil {
 			return unum(n)
 		}
-		if n, err := strconv.ParseFloat(v.s, 64); err == nil {
+		if n, err := strconv.ParseFloat(v.s, 64); err == nil && finiteFloat(n) {
 			return num(n)
 		}
 	}
@@ -94,7 +96,8 @@ func (p *parser) parse(min int) (*expr, error) {
 			return nil, fmt.Errorf("unclosed expression")
 		}
 		p.i++
-	case ch == '-' || strings.HasPrefix(p.s[p.i:], "not "):
+	case ch == '-' || len(p.s)-p.i > 3 && strings.HasPrefix(p.s[p.i:], "not") &&
+		(p.s[p.i+3] == '(' || unicode.IsSpace(rune(p.s[p.i+3]))):
 		op := "neg"
 		if ch == '-' {
 			p.i++
@@ -142,7 +145,7 @@ func (p *parser) parse(min int) (*expr, error) {
 			return nil, e
 		}
 		if p.i < len(p.s) {
-			factor := map[byte]float64{'K': 1024, 'M': 1024 * 1024, 'G': 1024 * 1024 * 1024, 's': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
+			factor := map[byte]float64{'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30, 'T': 1 << 40, 's': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
 			if f, ok := factor[p.s[p.i]]; ok {
 				n *= f
 				p.i++

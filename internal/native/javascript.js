@@ -1,7 +1,10 @@
 (function () {
+    var bridge = this.__zbx_call;
+    delete this.__zbx_call;
+    delete this.Duktape;
     function call(op, args) {
         var input = JSON.stringify({op: op, args: args}).replace(/[\u007f-\uffff]/g, function(c) {return '\\u' + ('0000' + c.charCodeAt(0).toString(16)).slice(-4);});
-        var response = JSON.parse(__zbx_call(input));
+        var response = JSON.parse(bridge(input));
         if (response.error) {throw new Error(response.error);}
         return response.value;
     }
@@ -34,7 +37,6 @@
     this.HTTPAUTH_NONE = 0; this.HTTPAUTH_BASIC = 1; this.HTTPAUTH_DIGEST = 2; this.HTTPAUTH_NEGOTIATE = 4; this.HTTPAUTH_NTLM = 8;
     this.HttpRequest = function() {
         this._id = call('http.new', []); this._headers = []; this._headerSize = 0;
-        Duktape.fin(this, function(object) { if (object._id >= 0) {call('http.free', [object._id]); object._id = -1;} });
         this._proxy = null; this._auth = 0; this._user = ''; this._password = ''; this._response = {status: 0, headers: {}};
     };
     var p = HttpRequest.prototype;

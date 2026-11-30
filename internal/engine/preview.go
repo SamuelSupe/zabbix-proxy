@@ -36,7 +36,7 @@ func TestItem(ctx context.Context, h config.Host, it config.Item, samples []Test
 	if it.SemanticsVersion == "" {
 		it.SemanticsVersion = h.SemanticsVersion
 	}
-	if err := config.ExpandItem(&it, h.Macros, h.Name); err != nil {
+	if err := config.ExpandItem(&it, h.Macros, h.Name, h.MacroPriority); err != nil {
 		return nil, err
 	}
 	var js native.JavaScriptRuntime

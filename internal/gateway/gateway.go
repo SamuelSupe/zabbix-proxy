@@ -48,6 +48,9 @@ func New(ctx context.Context, c *config.Config, s *store.Store) (*Gateway, error
 }
 
 func newGateway(ctx context.Context, c *config.Config, s *store.Store, replicated bool) (*Gateway, error) {
+	if len(c.SecretMacros) != 0 && !s.Encrypted() {
+		return nil, fmt.Errorf("external macro secrets require state encryption via %s", store.StateKeyEnvironment)
+	}
 	if c.Console.Enabled {
 		if err := validateConsoleOrigin(c.Console.Origin); err != nil {
 			return nil, err
@@ -127,6 +130,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer g.sender.Client.CloseIdleConnections()
 	var listener net.Listener
 	if acceptAgents {
 		var err error
@@ -168,7 +172,25 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 		fmt.Fprintf(w, "zabbix_proxy_config_sync_error %d\n", n)
 	})
 	g.mountConsole(mux)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second}
+	var adminMu sync.Mutex
+	var adminHandlers sync.WaitGroup
+	adminClosing := false
+	server := &http.Server{
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			adminMu.Lock()
+			if adminClosing {
+				adminMu.Unlock()
+				http.Error(w, "shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			adminHandlers.Add(1)
+			adminMu.Unlock()
+			defer adminHandlers.Done()
+			mux.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second,
+	}
 	errs := make(chan error, 5)
 	var wg sync.WaitGroup
 	start := func(fn func() error) {
@@ -255,6 +277,9 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 				}
 			case <-prune.C:
 				if err := g.Store.Prune(ctx, g.current.Load()); err != nil {
+					if store.IsTransientReadError(err) {
+						continue
+					}
 					return err
 				}
 			}
@@ -262,6 +287,8 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	})
 	if listener != nil {
 		slots := make(chan struct{}, g.Config.Workers)
+		readers := make(chan struct{}, max(32, 4*g.Config.Workers))
+		var frameBytes atomic.Int64
 		start(func() error {
 			for {
 				conn, e := listener.Accept()
@@ -269,9 +296,27 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 					return e
 				}
 				select {
-				case slots <- struct{}{}:
-					wg.Add(1)
-					go func() { defer wg.Done(); defer func() { <-slots }(); g.handle(ctx, conn.(*net.TCPConn)) }()
+				case readers <- struct{}{}:
+					wg.Go(func() {
+						reading := true
+						defer func() {
+							if reading {
+								<-readers
+							} else {
+								<-slots
+							}
+						}()
+						g.handleAdmitted(ctx, conn.(*net.TCPConn), &frameBytes, func() bool {
+							select {
+							case slots <- struct{}{}:
+								<-readers
+								reading = false
+								return true
+							default:
+								return false
+							}
+						})
+					})
 				default:
 					conn.Close()
 				}
@@ -284,12 +329,18 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	case result = <-errs:
 	}
 	cancel()
+	adminMu.Lock()
+	adminClosing = true
+	adminMu.Unlock()
 	if listener != nil {
 		listener.Close()
 	}
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
-	server.Shutdown(shutdown)
+	if err := server.Shutdown(shutdown); err != nil {
+		_ = server.Close()
+	}
 	stop()
+	adminHandlers.Wait()
 	wg.Wait()
 	return result
 }
@@ -314,26 +365,29 @@ func (g *Gateway) tlsConfig(snap *config.Snapshot) (native.TLSConfig, map[string
 	return g.agentTLS, g.agentDigests
 }
 func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
+	g.handleAdmitted(ctx, tcp, nil, func() bool { return true })
+}
+
+func (g *Gateway) handleAdmitted(ctx context.Context, tcp *net.TCPConn, frameBytes *atomic.Int64, admit func() bool) {
 	defer tcp.Close()
 	stop := context.AfterFunc(ctx, func() { tcp.Close() })
 	defer stop()
 	deadline := time.Now().Add(10 * time.Second)
-	tcp.SetDeadline(deadline)
+	tcp.SetDeadline(time.Now().Add(time.Second))
 	addr, _, _ := net.SplitHostPort(tcp.RemoteAddr().String())
-	snap, release, err := g.Store.AcquireSnapshot(ctx)
-	if err != nil {
-		return
-	}
-	defer release()
-	g.current.Store(snap)
 	encrypted, e := native.IsTLS(tcp)
 	if e != nil {
 		return
 	}
+	tcp.SetDeadline(deadline)
 	var conn io.ReadWriteCloser = tcp
 	var secure *native.Conn
 	var proof string
 	if encrypted {
+		snap, err := g.Store.ActiveSnapshotView(ctx)
+		if err != nil {
+			return
+		}
 		tc, digests := g.tlsConfig(snap)
 		tc.Deadline = deadline
 		tc.Context = ctx
@@ -345,7 +399,8 @@ func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
 		conn = secure
 		proof = digests[secure.Identity]
 	}
-	b, e := wire.Read(conn, g.Config.MaxFrame)
+	b, releaseFrame, e := readAgentFrame(conn, g.Config.MaxFrame, frameBytes)
+	defer releaseFrame()
 	if e != nil {
 		return
 	}
@@ -353,7 +408,29 @@ func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
 	if e = json.Unmarshal(b, &req); e != nil {
 		return
 	}
+	if !admit() {
+		return
+	}
+	snap, release, err := g.Store.AcquireSnapshot(ctx)
+	if err != nil {
+		return
+	}
+	defer release()
+	g.current.Store(snap)
 	g.respondAgent(ctx, conn, snap, req, secure, addr, proof)
+}
+
+func readAgentFrame(conn io.Reader, maxFrame int, usage *atomic.Int64) ([]byte, func(), error) {
+	if usage == nil {
+		body, err := wire.Read(conn, maxFrame)
+		return body, func() {}, err
+	}
+	var reserved int64
+	body, err := wire.ReadAdmitted(conn, maxFrame, func(size int64) bool {
+		reserved = size
+		return usage.Add(size) <= max(32<<20, 2*int64(maxFrame))
+	})
+	return body, func() { usage.Add(-reserved) }, err
 }
 
 func agentRequestHost(req wire.Request) string {

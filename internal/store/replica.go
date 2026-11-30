@@ -93,7 +93,7 @@ func (s *Store) openReplica() error {
 		if err != nil {
 			return err
 		}
-		r, err := decodeReplicaRecord(body)
+		r, err := s.decodeReplicaRecord(body)
 		if err != nil {
 			return err
 		}
@@ -136,6 +136,11 @@ func (s *Store) openReplica() error {
 // alone cannot distinguish an empty disk from a populated standalone WAL.
 func (s *Store) seedDigest() (string, error) {
 	h := sha256.New()
+	// Independently initialized encrypted empty checkpoints have different
+	// nonces, and both represent the same empty replication seed.
+	if s.cipher != nil && s.sequence == 0 && s.data.Revision == 0 {
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
 	err := filepath.WalkDir(s.dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -203,15 +208,19 @@ func (s *Store) clearReplicaPending() error {
 	return os.Remove(filepath.Join(s.dir, replicaPendingFile))
 }
 
-func decodeReplicaRecord(body []byte) (*replicaRecord, error) {
+func (s *Store) decodeReplicaRecord(body []byte) (*replicaRecord, error) {
 	if len(body) > MaxReplicaRecord {
 		return nil, fmt.Errorf("replica transaction exceeds limit")
 	}
-	var r replicaRecord
-	if err := json.Unmarshal(body, &r); err != nil {
+	plain, err := s.cipher.unseal(body, "replica", 0)
+	if err != nil {
 		return nil, err
 	}
-	if r.Sequence == 0 || r.Tx == nil || r.Tx.Replica != nil || r.Tx.HistoryCopy || len(r.Tx.Relocations) != 0 {
+	var r replicaRecord
+	if err := json.Unmarshal(plain, &r); err != nil {
+		return nil, err
+	}
+	if r.Sequence == 0 || r.Tx == nil || r.Tx.Replica != nil || r.Tx.HistoryCopy || r.Tx.EncryptionCopy || len(r.Tx.Relocations) != 0 {
 		return nil, fmt.Errorf("invalid logical replica transaction")
 	}
 	for _, out := range r.Tx.Outputs {
@@ -251,6 +260,10 @@ func (s *Store) replicate(ctx context.Context, t transaction) error {
 	if err != nil {
 		return err
 	}
+	body, err = s.cipher.seal(body, "replica", 0)
+	if err != nil {
+		return err
+	}
 	if len(body) > MaxReplicaRecord {
 		return fmt.Errorf("replica transaction exceeds limit")
 	}
@@ -268,6 +281,9 @@ func (s *Store) replicate(ctx context.Context, t transaction) error {
 func (s *Store) ResumeReplication(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.replicaSending != nil {
+		return s.ready(ctx)
+	}
 	if s.fault != nil {
 		return s.fault
 	}
@@ -282,13 +298,24 @@ func (s *Store) ResumeReplication(ctx context.Context) error {
 
 func (s *Store) finishReplication(ctx context.Context, t *transaction) error {
 	r := s.pendingReplica
-	if err := s.replica.Send(ctx, r.body); err != nil {
+	// Writers wait on this intent before reserving another position. Read-only
+	// callers can inspect the previous committed state while the peer replies.
+	done := make(chan struct{})
+	s.replicaSending = done
+	defer func() {
+		s.replicaSending = nil
+		close(done)
+	}()
+	s.mu.Unlock()
+	err := s.replica.Send(ctx, r.body)
+	s.mu.Lock()
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrReplicaUnavailable, err)
 	}
 	if t == nil {
 		// After an uncertain reply the caller can reuse its inputs. Commit
 		// from the durable bytes so both replicas apply the same transaction.
-		pending, err := decodeReplicaRecord(r.body)
+		pending, err := s.decodeReplicaRecord(r.body)
 		if err != nil {
 			s.fault = err
 			return err
@@ -311,7 +338,7 @@ func (s *Store) finishReplication(ctx context.Context, t *transaction) error {
 // ApplyReplica only accepts the configured primary and exact next record.
 // Local checkpoint/segment offsets may differ, so output refs are rebuilt here.
 func (s *Store) ApplyReplica(ctx context.Context, from string, body []byte) error {
-	r, err := decodeReplicaRecord(body)
+	r, err := s.decodeReplicaRecord(body)
 	if err != nil {
 		return err
 	}
@@ -339,12 +366,22 @@ func (s *Store) ApplyReplica(ctx context.Context, from string, body []byte) erro
 		s.fault = err
 		return err
 	}
-	if r.Tx.Maintenance {
-		if err := s.compactHistory(); err != nil {
-			s.fault = err
-			return err
-		}
-		return s.startCheckpoint()
+	if r.Tx.Maintenance && s.replicaMaintenance == nil {
+		done := make(chan struct{})
+		s.replicaMaintenance = done
+		go func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			defer func() { s.replicaMaintenance = nil; close(done) }()
+			if err := s.ready(context.Background()); err != nil {
+				return
+			}
+			if _, err := s.compactHistory(context.Background()); err != nil {
+				s.readFailure(err)
+			} else {
+				_ = s.startCheckpoint()
+			}
+		}()
 	}
 	return nil
 }

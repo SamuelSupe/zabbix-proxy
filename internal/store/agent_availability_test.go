@@ -408,7 +408,7 @@ func TestRenamedHostKeepsLegacySNMPObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	unavailable := "0"
-	if err = state.append(ctx, transaction{State: map[string]*string{SNMPAvailabilityKey("old", "main"): &unavailable}}); err != nil {
+	if err = appendFixture(state, ctx, transaction{State: map[string]*string{SNMPAvailabilityKey("old", "main"): &unavailable}}); err != nil {
 		t.Fatal(err)
 	}
 	state.Close()

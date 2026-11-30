@@ -15,6 +15,7 @@ import (
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/dataway"
 	"zabbix-proxy/internal/engine"
+	"zabbix-proxy/internal/native"
 	"zabbix-proxy/internal/snmp"
 	"zabbix-proxy/internal/webui"
 )
@@ -146,6 +147,14 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 422, testErr)
 			return
 		}
+		activeURL := ""
+		if source := g.source.Load(); source != nil && source.API != nil {
+			activeURL = source.API.URL
+		}
+		if err := g.allowConsoleProbe(settings.URL, activeURL); err != nil {
+			consoleError(w, 422, err)
+			return
+		}
 		result, testErr := config.ProbeAPI(ctx, settings, token, request.Query)
 		if testErr != nil {
 			consoleError(w, 422, testErr)
@@ -187,6 +196,10 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		c, token, testErr := g.consoleDestination(*request.Dataway, request.Content)
 		if testErr != nil {
 			consoleError(w, 422, testErr)
+			return
+		}
+		if err := g.allowConsoleProbe(c.URL, g.sender.Configuration().URL); err != nil {
+			consoleError(w, 422, err)
 			return
 		}
 		results, testErr := dataway.New(nil, c).Probe(ctx, c, token)
@@ -312,7 +325,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 				if item.Timeout == "" {
 					item.Timeout = "3s"
 				}
-				if err := config.ExpandItem(&item, host.Macros, host.Name); err != nil {
+				if err := config.ExpandItem(&item, host.Macros, host.Name, host.MacroPriority); err != nil {
 					consoleError(w, 422, err)
 					return
 				}
@@ -326,7 +339,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 				request.Item = item
 				request.Samples = []engine.TestSample{{Value: result.Value, Clock: float64(time.Now().Unix())}}
 			}
-			results, testErr := engine.TestItem(ctx, host, request.Item, request.Samples)
+			results, testErr := engine.TestItem(native.WithoutScriptHTTP(ctx), host, request.Item, request.Samples)
 			if testErr != nil {
 				consoleError(w, 422, testErr)
 				return

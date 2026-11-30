@@ -1,0 +1,205 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"zabbix-proxy/internal/config"
+	"zabbix-proxy/internal/wire"
+)
+
+func TestEncryptStatePreservesLiveConfigurationAndAllPayloads(t *testing.T) {
+	t.Setenv(StateKeyEnvironment, "")
+	ctx := t.Context()
+	dir := t.TempDir()
+	keyFile := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyFile, []byte(strings.Repeat("ab", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "dummy-external-secret-keep-exact-old-revision"
+	s, err := Open(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snap := &config.Snapshot{Hash: "first", Hosts: []config.Host{
+		{Name: "h", Macros: map[string]string{"{$SECRET}": secret}, Items: []config.Item{{Key: "k"}}},
+	}}
+	if err := s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	values := []wire.Value{{Key: "k", Value: new(secret), Clock: 100}, {Key: "k", Value: new(secret), Clock: 101}}
+	if accepted, failed, err := s.Accept(ctx, snap, "h", "", values); err != nil || accepted != 2 || failed != 0 {
+		t.Fatal(accepted, failed, err)
+	}
+	in, err := s.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(ctx, in, Result{History: []Sample{{ItemID: in.ItemID, Clock: 100, Value: secret}},
+		Outputs: []Output{{Category: "metric", Payload: []byte(secret)}}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	t.Setenv(StateKeyEnvironment, keyFile)
+	if other, err := Open(dir, 100); err == nil {
+		other.Close()
+		t.Fatal("plaintext state opened in encrypted mode without migrating")
+	}
+	if err := EncryptState(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(data, []byte(secret)) {
+			t.Errorf("plaintext survived migration in %s", filepath.Base(path))
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte(strings.Repeat("cd", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := Open(dir, 100); err == nil {
+		other.Close()
+		t.Fatal("state accepted a different encryption key")
+	}
+	if err := os.WriteFile(keyFile, []byte(strings.Repeat("ab", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.Snapshot(ctx, snap.Revision)
+	if err != nil || got.Hosts[0].Macros["{$SECRET}"] != secret {
+		t.Fatal("configuration changed", err)
+	}
+	pending, err := reopened.Next(ctx)
+	if err != nil || pending.Value.Clock != 101 || *pending.Value.Value != secret {
+		t.Fatal("inbox changed", err)
+	}
+	out, err := reopened.Batch(ctx, "metric", 1)
+	if err != nil || string(out.Payload) != secret {
+		t.Fatal("outbox changed", err)
+	}
+	rows, err := reopened.History(ctx, in.ItemID, 0, 1)
+	if err != nil || len(rows) != 1 || rows[0].Value != secret {
+		t.Fatal("history changed", err, rows)
+	}
+}
+
+func TestEncryptedReplicaPreservesUncertainIntent(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("ee", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(StateKeyEnvironment, key)
+	placement := ReplicaAssignment{Domain: "domain", Epoch: 1, Primary: "a", Standby: "b"}
+	standby, err := OpenReplicated(filepath.Join(dir, "b"), 20, ReplicaOptions{ReplicaAssignment: placement, Node: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer standby.Close()
+	const secret = "fake-secret-must-not-appear-in-replica-body"
+	lost := true
+	options := ReplicaOptions{ReplicaAssignment: placement, Node: "a", Send: func(ctx context.Context, body []byte) error {
+		if bytes.Contains(body, []byte(secret)) {
+			t.Error("replication carried plaintext")
+		}
+		if err := standby.ApplyReplica(ctx, "a", body); err != nil {
+			return err
+		}
+		if lost {
+			lost = false
+			return context.DeadlineExceeded
+		}
+		return nil
+	}}
+	path := filepath.Join(dir, "a")
+	primary, err := OpenReplicated(path, 20, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &config.Snapshot{Hash: "candidate", Sensitive: true, Hosts: []config.Host{{Name: "a", Macros: map[string]string{"{$S}": secret}}}}
+	if err := primary.Apply(t.Context(), snap); err == nil {
+		t.Fatal("expected lost replication response")
+	}
+	primary.Close()
+	primary, err = OpenReplicated(path, 20, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	if err := primary.ResumeReplication(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Store{primary, standby} {
+		got, err := s.Snapshot(t.Context(), 0)
+		if err != nil || got.Hosts[0].Macros["{$S}"] != secret {
+			t.Fatal("replicated configuration changed", err)
+		}
+	}
+}
+
+func TestEncryptedChunkedCheckpointRecoversReferences(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("af", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(StateKeyEnvironment, key)
+	path := filepath.Join(dir, "state")
+	s, snap := seedQueue(t, path)
+	item := snap.Hosts[0].Items[0].ID
+	secret := "secret-sentinel-persisted-in-a-checkpoint-chunk"
+	tx := transaction{State: map[string]*string{"test:secret": &secret}}
+	for i := int64(1); i <= 9000; i++ {
+		tx.History = append(tx.History, Sample{ItemID: item, Clock: i, Value: "sample"})
+	}
+	s.mu.Lock()
+	err := s.append(t.Context(), tx)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Checkpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	checkpoint := filepath.Join(path, "checkpoint")
+	body, err := os.ReadFile(checkpoint)
+	if err != nil || !bytes.HasPrefix(body, []byte(chunkedCheckpointMagic)) || bytes.Contains(body, []byte(secret)) {
+		t.Fatal("expected a sealed multi-frame checkpoint", err)
+	}
+	s, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.HistoryAt(t.Context(), item, 4090, 4100, 0, 11)
+	if err != nil || len(rows) != 11 || rows[0].Clock != 4100 || rows[10].Clock != 4090 {
+		t.Fatal("history changed across checkpoint chunks", err, rows)
+	}
+	value, err := s.State(t.Context(), "test:secret")
+	if err != nil || value != secret {
+		t.Fatal("state chunk was not restored", err)
+	}
+	s.Close()
+	if err := os.Truncate(checkpoint, int64(len(body)-1)); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(path, 100); err == nil {
+		s.Close()
+		t.Fatal("truncated checkpoint chunk was accepted")
+	}
+}

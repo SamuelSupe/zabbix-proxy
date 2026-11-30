@@ -11,7 +11,7 @@ import (
 )
 
 func inventoryKey(s *config.Snapshot, h *config.Host, field string) string {
-	return fmt.Sprintf("inventory:%s:%d", stable(config.HostIdentity(*h), field), s.InventoryEpochs[h.Name][field])
+	return store.InventoryStateKey(config.HostIdentity(*h), field, s.InventoryEpochs[h.Name][field])
 }
 
 func (e *Engine) updateInventory(s *config.Snapshot, h *config.Host, item config.Item, value string, r *store.Result) error {
@@ -52,8 +52,12 @@ func (e *Engine) updateInventory(s *config.Snapshot, h *config.Host, item config
 func inventoryBuffer(value string) string {
 	if len(value) > 65535 {
 		value = value[:65535]
-		for !utf8.ValidString(value) {
-			value = value[:len(value)-1]
+		for i, r := range value {
+			if r == utf8.RuneError {
+				if _, size := utf8.DecodeRuneInString(value[i:]); size == 1 {
+					return value[:i]
+				}
+			}
 		}
 	}
 	return value

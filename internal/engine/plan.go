@@ -28,6 +28,7 @@ type triggerPlan struct {
 	dependencies         []string
 }
 type executionPlan struct {
+	lookup        planReferences
 	targets       map[int64]itemSelection
 	dependents    map[int64][]config.Item
 	metrics       map[int64]metricOutput
@@ -41,15 +42,37 @@ type executionPlan struct {
 	singleCommit  map[int64]bool
 }
 
+type planReferences struct {
+	hosts map[string]*config.Host
+	items map[string]map[string]*config.Item
+}
+
+func indexReferences(s *config.Snapshot) planReferences {
+	refs := planReferences{hosts: make(map[string]*config.Host, len(s.Hosts)), items: make(map[string]map[string]*config.Item, len(s.Hosts))}
+	for i := range s.Hosts {
+		h := &s.Hosts[i]
+		refs.hosts[h.Name] = h
+		items := make(map[string]*config.Item, len(h.Items))
+		for j := range h.Items {
+			item := &h.Items[j]
+			if !item.HostObjectItem {
+				items[item.Key] = item
+			}
+		}
+		refs.items[h.Name] = items
+	}
+	return refs
+}
 func triggerKey(host, id string) string { return host + "\x00" + id }
 func expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, allowMissing ...bool) (map[int64]bool, bool, error) {
+	return indexReferences(s).expressionRefs(x, host, s, calculated, allowMissing...)
+}
+func (index planReferences) expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, allowMissing ...bool) (map[int64]bool, bool, error) {
 	refs := map[int64]bool{}
 	timer := false
 	profile, zone := "", ""
-	for _, owner := range s.Hosts {
-		if owner.Name == host {
-			profile, zone = owner.SemanticsVersion, owner.Timezone
-		}
+	if owner := index.hosts[host]; owner != nil {
+		profile, zone = owner.SemanticsVersion, owner.Timezone
 	}
 	var walk func(*expr) error
 	walk = func(x *expr) error {
@@ -112,27 +135,16 @@ func expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, a
 			if name == "" {
 				name = host
 			}
-			found := false
-			valueType := ""
-			var regexps map[string][]config.RegularExpression
-			for _, h := range s.Hosts {
-				if h.Name == name {
-					regexps = h.RegularExpressions
-					for _, it := range h.Items {
-						if !it.HostObjectItem && it.Key == parts[1] {
-							refs[it.ID] = true
-							valueType = it.ValueType
-							found = true
-						}
-					}
-				}
-			}
-			if !found {
+			item := index.items[name][parts[1]]
+			if item == nil {
 				if calculated || len(allowMissing) > 0 && allowMissing[0] {
 					return nil
 				}
 				return fmt.Errorf("unresolved item reference %s", reference)
 			}
+			refs[item.ID] = true
+			valueType := item.ValueType
+			regexps := index.hosts[name].RegularExpressions
 			if x.op == "trendstl" {
 				if valueType != "uint" && valueType != "float" {
 					return fmt.Errorf("trendstl requires a numeric item")
@@ -230,15 +242,20 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 	}
 	for i := range copySnap.Hosts {
 		h := &copySnap.Hosts[i]
-		h.Items = append([]config.Item(nil), h.Items...)
+		detached := false
 		for j := range h.Items {
 			if h.Items[j].ID == 0 {
+				if !detached {
+					h.Items = append([]config.Item(nil), h.Items...)
+					detached = true
+				}
 				next++
 				h.Items[j].ID = next
 			}
 		}
 	}
 	s = &copySnap
+	p.lookup = indexReferences(s)
 	items := map[int64]store.CalculatedCheck{}
 	edges := map[int64][]int64{}
 	allTriggers := map[string]*triggerPlan{}
@@ -248,6 +265,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			continue
 		}
 		keys := map[string]int64{}
+		location, _ := time.LoadLocation(h.Timezone)
 		for ii, it := range h.Items {
 			p.targets[it.ID] = itemSelection{hi, ii}
 			if it.ValueType == "float" || it.ValueType == "uint" {
@@ -258,7 +276,6 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			}
 			p.noHistory[it.ID] = it.History == "0"
 			interval, _ := config.ParseInterval(it.Delay)
-			location, _ := time.LoadLocation(h.Timezone)
 			items[it.ID] = store.CalculatedCheck{Host: h.Name, Item: it, Interval: interval, Timezone: h.Timezone, Location: location}
 		}
 		for _, it := range h.Items {
@@ -281,7 +298,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				if e != nil {
 					return nil, fmt.Errorf("host %s calculated key %s: %w", h.Name, it.Key, e)
 				}
-				refs, _, e := expressionRefs(tree, h.Name, s, true)
+				refs, _, e := p.lookup.expressionRefs(tree, h.Name, s, true)
 				if e != nil {
 					return nil, fmt.Errorf("host %s calculated key %s: %w", h.Name, it.Key, e)
 				}
@@ -308,7 +325,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			if e != nil {
 				return nil, fmt.Errorf("host %s trigger %s: %w", h.Name, t.Name, e)
 			}
-			refs, timer, e := expressionRefs(tree, h.Name, s, false)
+			refs, timer, e := p.lookup.expressionRefs(tree, h.Name, s, false)
 			if e != nil {
 				return nil, fmt.Errorf("host %s trigger %s: %w", h.Name, t.Name, e)
 			}
@@ -325,24 +342,17 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				}
 				visible := owner
 				endpoint := eventInterface{"*UNKNOWN*", "*UNKNOWN*", "*UNKNOWN*", "*UNKNOWN*"}
-				for _, host := range s.Hosts {
-					if host.Name != owner {
-						continue
-					}
-					endpoint = eventEndpoint(host, config.Item{})
+				if host := p.lookup.hosts[owner]; host != nil {
+					endpoint = eventEndpoint(*host, config.Item{})
 					if host.VisibleName != "" {
 						visible = host.VisibleName
 					}
 					tp.tags = config.MergeTags(tp.tags, host.Tags)
-					for _, it := range host.Items {
-						if it.Key == key {
-							endpoint = eventEndpoint(host, it)
-							tp.eventItems = append(tp.eventItems, it)
-							tp.tags = config.MergeTags(tp.tags, it.Tags)
-							break
-						}
+					if item := p.lookup.items[owner][key]; item != nil {
+						endpoint = eventEndpoint(*host, *item)
+						tp.eventItems = append(tp.eventItems, *item)
+						tp.tags = config.MergeTags(tp.tags, item.Tags)
 					}
-					break
 				}
 				tp.eventVisible = append(tp.eventVisible, visible)
 				tp.eventInterfaces = append(tp.eventInterfaces, endpoint)
@@ -357,7 +367,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				if e != nil {
 					return nil, e
 				}
-				more, tm, e := expressionRefs(tp.recovery, h.Name, s, false)
+				more, tm, e := p.lookup.expressionRefs(tp.recovery, h.Name, s, false)
 				if e != nil {
 					return nil, e
 				}
@@ -366,7 +376,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				}
 				tp.timer = tp.timer || tm
 			}
-			tp.eventName, e = compileEventName(name, &h, s, tp)
+			tp.eventName, e = compileEventName(name, &h, s, tp, p.lookup)
 			if e != nil {
 				return nil, fmt.Errorf("host %s trigger %s event_name: %w", h.Name, t.Name, e)
 			}
@@ -406,6 +416,20 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			return nil, e
 		}
 	}
+	bySource := make(map[string][]string)
+	byExpression := make(map[string][]string)
+	for _, key := range triggerKeys {
+		tp := allTriggers[key]
+		byExpression[tp.trigger.Expression] = append(byExpression[tp.trigger.Expression], key)
+		if id := tp.trigger.SourceID; id != "" {
+			ref := triggerKey(tp.host, id)
+			bySource[ref] = append(bySource[ref], key)
+		}
+		if id := tp.trigger.APISourceID; id != "" && id != tp.trigger.SourceID {
+			ref := triggerKey(tp.host, id)
+			bySource[ref] = append(bySource[ref], key)
+		}
+	}
 	for _, key := range triggerKeys {
 		tp := allTriggers[key]
 		for _, dep := range tp.trigger.Dependencies {
@@ -413,23 +437,25 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			sameHost := triggerKey(tp.host, dep)
 			if _, ok := allTriggers[sameHost]; ok {
 				resolved = sameHost
-			} else {
-				for k, candidate := range allTriggers {
-					if candidate.host == tp.host && (candidate.trigger.SourceID == dep || candidate.trigger.APISourceID == dep) {
-						if resolved != "" {
-							return nil, fmt.Errorf("ambiguous trigger dependency %s", dep)
-						}
-						resolved = k
-					}
+			} else if candidates := bySource[sameHost]; len(candidates) > 0 {
+				if len(candidates) > 1 {
+					return nil, fmt.Errorf("ambiguous trigger dependency %s", dep)
 				}
+				resolved = candidates[0]
 			}
 			if resolved == "" {
-				for k, candidate := range allTriggers {
-					if config.TriggerDependencyMatches(dep, candidate.trigger) {
+				expression := dep
+				if strings.HasPrefix(dep, "\x00") {
+					if parts := strings.Split(dep, "\x00"); len(parts) == 4 {
+						expression = parts[2]
+					}
+				}
+				for _, key := range byExpression[expression] {
+					if config.TriggerDependencyMatches(dep, allTriggers[key].trigger) {
 						if resolved != "" {
 							return nil, fmt.Errorf("ambiguous trigger dependency %s", dep)
 						}
-						resolved = k
+						resolved = key
 					}
 				}
 			}
@@ -569,7 +595,7 @@ func validateItem(h config.Host, it config.Item) error {
 		it.SemanticsVersion = h.SemanticsVersion
 	}
 
-	if it.Mode != "" && it.Mode != "active" && it.Mode != "passive" && it.Mode != "dependent" && it.Mode != "calculated" && it.Mode != "internal" && it.Mode != "nested" && it.Mode != "snmp" && it.Mode != "snmptrap" {
+	if it.Mode != "" && it.Mode != "active" && it.Mode != "passive" && it.Mode != "dependent" && it.Mode != "calculated" && it.Mode != "internal" && it.Mode != "nested" && it.Mode != "snmp" && it.Mode != "snmptrap" && it.Mode != "icmp" {
 		return fmt.Errorf("key %s: unsupported mode %s", it.Key, it.Mode)
 	}
 	if it.Mode == "nested" && (it.Discovery == nil || it.SemanticsVersion != "7.4") {
@@ -578,6 +604,11 @@ func validateItem(h config.Host, it config.Item) error {
 
 	if it.Mode == "internal" && it.Key != "zabbix[host,agent,available]" && it.Key != "zabbix[host,active_agent,available]" && it.Key != "zabbix[host,snmp,available]" {
 		return fmt.Errorf("unsupported internal item %s", it.Key)
+	}
+	if it.Mode == "icmp" {
+		if _, err := config.ICMPEndpoint(h, it); err != nil {
+			return err
+		}
 	}
 	if it.Mode == "passive" {
 		a, err := config.AgentForItem(h, it)

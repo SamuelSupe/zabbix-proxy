@@ -182,7 +182,7 @@ func TestNestedDiscoveryDurableRowsProjectionAndCascade(t *testing.T) {
 		t.Fatal(err)
 	}
 	statePath := t.TempDir() + "/state"
-	s, err := store.Open(statePath, 1000)
+	s, err := store.Open(statePath, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +206,9 @@ func TestNestedDiscoveryDurableRowsProjectionAndCascade(t *testing.T) {
 	}
 	if err := s.Commit(ctx, in, result); err != nil {
 		t.Fatal(err)
+	}
+	if status, err := s.Status(ctx); err != nil || status["inbox"] != 2 {
+		t.Fatalf("full inbox must commit nested rules atomically: %v, %v", status, err)
 	}
 	s.Close()
 	e.Close()

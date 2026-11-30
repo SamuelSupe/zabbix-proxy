@@ -175,7 +175,9 @@ func macroArguments(s string) ([]string, error) {
 	}
 	return args, nil
 }
-func regexOutput(template string, groups []string) string {
+
+// RegexOutput expands Zabbix capture references once, preserving literal backslashes.
+func RegexOutput(template string, groups []string) string {
 	var out strings.Builder
 	for i := 0; i < len(template); i++ {
 		if template[i] == '\\' && i+1 < len(template) {
@@ -249,7 +251,7 @@ func applyMacroFunction(name, value string, args []string) (string, error) {
 		if len(groups) == 0 {
 			return "", nil
 		}
-		return regexOutput(args[1], groups), nil
+		return RegexOutput(args[1], groups), nil
 	case "regrepl":
 		if len(args)%2 != 0 {
 			return "", fmt.Errorf("regrepl requires pattern/replacement pairs")
@@ -266,7 +268,7 @@ func applyMacroFunction(name, value string, args []string) (string, error) {
 					break
 				}
 				out.WriteString(value[copied:begin])
-				out.WriteString(regexOutput(args[i+1], groups))
+				out.WriteString(RegexOutput(args[i+1], groups))
 				copied = end
 				offset = end
 				if begin == end {
