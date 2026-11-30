@@ -30,6 +30,7 @@ type triggerPlan struct {
 type executionPlan struct {
 	targets       map[int64]itemSelection
 	dependents    map[int64][]config.Item
+	metrics       map[int64]metricOutput
 	foreach       map[string][]itemSelection
 	noHistory     map[int64]bool
 	formulas      map[int64]*expr
@@ -207,7 +208,14 @@ func expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, a
 	return refs, timer, e
 }
 func buildPlan(s *config.Snapshot) (*executionPlan, error) {
-	p := &executionPlan{targets: map[int64]itemSelection{}, dependents: map[int64][]config.Item{}, foreach: map[string][]itemSelection{}, formulas: map[int64]*expr{}, noHistory: map[int64]bool{}}
+	p := &executionPlan{
+		targets:    map[int64]itemSelection{},
+		dependents: map[int64][]config.Item{},
+		metrics:    map[int64]metricOutput{},
+		foreach:    map[string][]itemSelection{},
+		formulas:   map[int64]*expr{},
+		noHistory:  map[int64]bool{},
+	}
 	// Validation also runs before Store.Apply, when durable IDs have not been assigned.
 	// Assign private temporary IDs without mutating the candidate snapshot.
 	copySnap := *s
@@ -242,6 +250,9 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 		keys := map[string]int64{}
 		for ii, it := range h.Items {
 			p.targets[it.ID] = itemSelection{hi, ii}
+			if it.ValueType == "float" || it.ValueType == "uint" {
+				p.metrics[it.ID] = compileMetricOutput(&h, it)
+			}
 			if !it.HostObjectItem {
 				keys[it.Key] = it.ID
 			}

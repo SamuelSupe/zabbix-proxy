@@ -300,7 +300,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if err := e.accumulateTrend(ctx, item, sampleValue, &r); err != nil {
 			return err
 		}
-		o, err := sample(in, h, item, value)
+		o, err := plan.sample(in, h, item, value)
 		if err != nil {
 			return err
 		}
@@ -458,43 +458,25 @@ func encode(category, name string, kvs point.KVs, ts int64) (store.Output, error
 	}
 	return store.Output{Category: category, Payload: out}, nil
 }
-func tags(h *config.Host, it config.Item) point.KVs {
+func tagValues(h *config.Host, it config.Item) map[string]string {
 	m := config.MergeTags(h.Tags, it.Tags).PointTags()
 	m["host"] = h.Name
 	m["item_key"] = it.Key
-	return point.NewTags(m)
+	return m
 }
-func sample(in *store.Input, h *config.Host, it config.Item, value string) (store.Output, error) {
+func tags(h *config.Host, it config.Item) point.KVs {
+	return point.NewTags(tagValues(h, it))
+}
+func (p *executionPlan) sample(in *store.Input, h *config.Host, it config.Item, value string) (store.Output, error) {
 	if it.ValueType == "log" {
 		return logSample(in, h, it, value)
 	}
 	if it.ValueType != "float" && it.ValueType != "uint" {
 		return event(in, h, it, "value", "info", value, "")
 	}
-	kvs := tags(h, it)
-	field := it.Field
-	if field == "" {
-		field = "value_" + it.ValueType
-	}
-	if it.ValueType == "float" {
-		n, err := strconv.ParseFloat(value, 64)
-		if err != nil {
-			return store.Output{}, err
-		}
-		kvs = kvs.Add(field, n)
-	} else {
-		n, err := strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			return store.Output{}, err
-		}
-		kvs = kvs.Add(field, n)
-	}
-	name := it.Measurement
-	if name == "" {
-		name = "zabbix_agent"
-	}
-	return encode("metric", name, kvs, in.Value.Clock*1e9+in.Value.NS)
+	return p.metrics[it.ID].sample(in, it.ValueType, value)
 }
+
 func event(in *store.Input, h *config.Host, it config.Item, kind, status, message, fault string) (store.Output, error) {
 	id := stable(h.Name, strconv.FormatInt(in.ID, 10), strconv.FormatInt(it.ID, 10), kind)
 	kvs := tags(h, it).AddTag("df_source", "zabbix").AddTag("event_kind", kind).AddTag("df_status", status).AddTag("df_sub_status", status).AddTag("df_event_id", id).Add("df_title", it.Name).Add("df_message", message)

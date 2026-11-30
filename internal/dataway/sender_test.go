@@ -28,6 +28,8 @@ func TestDatawayContractAndAcknowledgements(t *testing.T) {
 		ok     bool
 	}{{"", 200, true}, {`{"error_code":"dataway.cached"}`, 200, true}, {"{}", 200, true}, {"{\n  }", 200, true}, {"null", 200, false}, {`{"other":""}`, 200, false}, {"<html>login</html>", 200, false}, {`{"error_code":"rejected"}`, 200, false}, {"", 302, false}, {"", 401, false}, {"", 429, false}, {"", 503, false}} {
 		t.Run(tc.body+http.StatusText(tc.status), func(t *testing.T) {
+			t.Parallel()
+			payload := "point:" + http.StatusText(tc.status) + tc.body
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/v1/write/metric" || r.URL.Query().Get("token") != "test-token" {
 					t.Error("wrong request target")
@@ -37,12 +39,14 @@ func TestDatawayContractAndAcknowledgements(t *testing.T) {
 				}
 				z, e := gzip.NewReader(r.Body)
 				if e != nil {
-					t.Fatal(e)
+					t.Error(e)
+					w.WriteHeader(http.StatusBadRequest)
+					return
 				}
-				b, _ := io.ReadAll(z)
+				b, e := io.ReadAll(z)
 				z.Close()
-				if string(b) != "point" {
-					t.Error("wrong payload")
+				if e != nil || string(b) != payload {
+					t.Errorf("invalid request body: %q (%v)", b, e)
 				}
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))
@@ -51,7 +55,7 @@ func TestDatawayContractAndAcknowledgements(t *testing.T) {
 			token := filepath.Join(t.TempDir(), "token")
 			os.WriteFile(token, []byte("test-token\n"), 0600)
 			s := New(nil, config.Dataway{URL: server.URL, TokenFile: token})
-			_, _, e := s.Send(context.Background(), "metric", []byte("point"))
+			_, _, e := s.Send(context.Background(), "metric", []byte(payload))
 			if (e == nil) != tc.ok {
 				t.Fatal(e)
 			}

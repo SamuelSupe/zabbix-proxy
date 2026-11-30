@@ -43,25 +43,38 @@ func semanticEngine(t *testing.T, host config.Host) (*Engine, *config.Snapshot, 
 
 func TestProcessingCachePinsPrivateSnapshotsAcrossPublicationAndEviction(t *testing.T) {
 	ctx := context.Background()
-	e, old, _ := semanticEngine(t, config.Host{Items: []config.Item{
+	e, old, _ := semanticEngine(t, config.Host{Tags: config.Tags{"profile": {"k"}}, Items: []config.Item{
 		{Key: "k", ValueType: "uint", Preprocessing: []config.Step{{Type: "MULTIPLIER", Params: []string{"2"}}}},
 		{Key: "child", Mode: "dependent", Master: "k", ValueType: "uint", Preprocessing: []config.Step{{Type: "MULTIPLIER", Params: []string{"2"}}}},
 	}})
-	check := func(snap *config.Snapshot, want, child string, clock int64) {
+	check := func(snap *config.Snapshot, want, child, measurement, field string, clock int64) {
 		t.Helper()
 		results := feedSemantic(t, e, snap, "k", "7", clock, 0)
 		if len(results) != 1 || len(results[0].History) != 2 || results[0].History[0].Value != want || results[0].History[1].Value != child {
 			t.Fatal(results, want, child)
 		}
+		if len(results[0].Outputs) != 2 || results[0].Outputs[0].Category != "metric" {
+			t.Fatalf("revision %d: expected root and dependent metrics, got %v", snap.Revision, results[0].Outputs)
+		}
+		decoder := point.GetDecoder(point.WithDecEncoding(point.Protobuf))
+		defer point.PutDecoder(decoder)
+		points, err := decoder.Decode(results[0].Outputs[0].Payload)
+		if err != nil || len(points) != 1 || points[0].Name() != measurement || points[0].Get(field) == nil ||
+			points[0].GetTag("profile") != measurement {
+			t.Fatalf("revision %d: want %s:%s and its profile tag, got %v (%v)", snap.Revision, measurement, field, points, err)
+		}
 	}
-	check(old, "14", "28", 1700000000)
+	check(old, "14", "28", "k", "value_uint", 1700000000)
 	// Changing a caller-owned copy must neither alter WAL configuration nor the
 	// cached execution of queued data under the published revision.
 	old.Hosts[0].Items[0].Preprocessing[0].Params[0] = "99"
-	check(old, "14", "28", 1700000001)
+	old.Hosts[0].Items[0].Measurement = "caller_copy"
+	old.Hosts[0].Tags["profile"] = []string{"caller_copy"}
+	check(old, "14", "28", "k", "value_uint", 1700000001)
 	for _, factor := range []string{"3", "4"} {
-		c := &config.Config{Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Items: []config.Item{
-			{Key: "k", ValueType: "uint", Preprocessing: []config.Step{{Type: "MULTIPLIER", Params: []string{factor}}}},
+		measurement := "metrics_" + factor
+		c := &config.Config{Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Tags: config.Tags{"profile": {measurement}}, Items: []config.Item{
+			{Key: "k", ValueType: "uint", Measurement: measurement, Field: "count", Preprocessing: []config.Step{{Type: "MULTIPLIER", Params: []string{factor}}}},
 			{Key: "child", Mode: "dependent", Master: "k", ValueType: "uint"},
 		}}}}
 		next, err := c.Compile()
@@ -71,13 +84,16 @@ func TestProcessingCachePinsPrivateSnapshotsAcrossPublicationAndEviction(t *test
 		if err = e.Store.Apply(ctx, next); err != nil {
 			t.Fatal(err)
 		}
+		if next.Hosts[0].Items[0].ID != old.Hosts[0].Items[0].ID {
+			t.Fatal("metric mapping update changed item identity")
+		}
 		want := "21"
 		if factor == "4" {
 			want = "28"
 		}
-		check(next, want, want, 1700000002)
+		check(next, want, want, measurement, "count", 1700000002)
 	}
-	check(old, "14", "28", 1700000003)
+	check(old, "14", "28", "k", "value_uint", 1700000003)
 }
 func drainSemantic(t *testing.T, e *Engine, checkedAt ...int64) []store.Result {
 	t.Helper()

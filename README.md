@@ -174,8 +174,30 @@ the stored configuration revision. Unknown/disabled item failures are reported i
 Zabbix's processed/failed counts. A storage failure rejects the whole uncommitted
 batch. Duplicate session/value IDs are counted as accepted without re-enqueueing.
 
-Numeric fields are `value_float`/`value_uint` in `zabbix_agent`; local `measurement`
-and `field` can override them. Original capture timestamps and full keys are retained.
+Numeric samples use a measurement derived from the item key name. The proxy
+takes the expanded key before the first `[`, lowercases ASCII letters, and turns
+characters outside `[a-z0-9_]` into underscores. It prefixes names starting with
+a digit with `_` and uses `zabbix_item` if the key name is empty. Numeric fields
+are `value_float` or `value_uint`. The proxy retains capture timestamps and
+numeric types. It prioritizes `host` and `item_key` when the tag limit applies.
+An `item_key` longer than 1024 bytes uses a UTF-8 prefix and a hash suffix
+so long keys with the same prefix remain distinguishable. [Write API limits](https://docs.guance.com/datakit/apis/)
+
+In Guance PromQL, query `system_cpu_load:value_float` for
+`system.cpu.load[all,avg1]` and `system_uptime:value_uint` for `system.uptime`.
+Items such as `net.if.in[eth0]` and `net.if.in[eth1]` share the `net_if_in`
+measurement. Use `net_if_in:value_uint{item_key="net.if.in[eth0]"}` to select
+one interface. Local `measurement` and `field` settings still override the
+defaults. The numeric field takes precedence over a custom tag with the same
+name. A `field` of `host` or `item_key` uses the default numeric field name
+to retain both identity tags. Set an explicit `measurement` to separate parameter
+variants that represent different quantities. [Guance PromQL reference](https://docs.guance.com/dql/promql/)
+
+After upgrading, pending inputs use the new naming when they are processed.
+The outbox sends already encoded points with their original names. Queries
+that used the old default should use `zabbix_agent` for historical points
+and old outbox deliveries, and the new measurements for newly encoded points.
+
 Do not put credentials in item keys or labels. Every `log` item (including SNMP Trap)
 uses `/v1/write/logging` with `message`; `text`/`string` use keyevent `df_message`.
 Log `source` is the point name and `service` is a scalar tag. Both are configurable

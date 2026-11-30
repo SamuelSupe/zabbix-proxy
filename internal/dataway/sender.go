@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +33,8 @@ type destination struct {
 	config.Dataway
 	changed chan struct{}
 }
+
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
 
 func New(s *store.Store, c config.Dataway) *Sender {
 	sender := &Sender{Store: s, Client: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -161,16 +164,30 @@ func (s *Sender) Send(ctx context.Context, category string, payload []byte) (int
 	return s.send(ctx, c, token, category, payload)
 }
 
+func gzipBody(payload []byte) (*bytes.Buffer, error) {
+	body := new(bytes.Buffer)
+	writer := gzipWriters.Get().(*gzip.Writer)
+	writer.Reset(body)
+	defer func() {
+		// The HTTP request owns body. The idle compressor must release it.
+		writer.Reset(io.Discard)
+		gzipWriters.Put(writer)
+	}()
+	if _, err := writer.Write(payload); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
 func (s *Sender) send(ctx context.Context, c config.Dataway, token, category string, payload []byte) (int, time.Duration, error) {
 	if category != "metric" && category != "keyevent" && category != "logging" && category != "object" {
 		return 0, 0, fmt.Errorf("invalid category")
 	}
-	var body bytes.Buffer
-	z := gzip.NewWriter(&body)
-	if _, e := z.Write(payload); e != nil {
-		return 0, 0, e
-	}
-	if e := z.Close(); e != nil {
+	body, e := gzipBody(payload)
+	if e != nil {
 		return 0, 0, e
 	}
 	u, e := url.Parse(strings.TrimRight(c.URL, "/") + "/v1/write/" + category)
@@ -180,7 +197,7 @@ func (s *Sender) send(ctx context.Context, c config.Dataway, token, category str
 	q := u.Query()
 	q.Set("token", token)
 	u.RawQuery = q.Encode()
-	req, e := http.NewRequestWithContext(ctx, "POST", u.String(), &body)
+	req, e := http.NewRequestWithContext(ctx, "POST", u.String(), body)
 	if e != nil {
 		return 0, 0, fmt.Errorf("invalid DataWay request")
 	}
