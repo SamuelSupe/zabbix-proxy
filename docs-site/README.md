@@ -1,0 +1,41 @@
+# zabbix-proxy 文档站 / Documentation site
+
+站点以简体中文为首页，英文位于 `/en/`。两种语言使用同一组页面路径，切换语言后保留当前页面。全文搜索使用构建时生成的 Pagefind 索引。
+
+Simplified Chinese is the root locale and English is under `/en/`. Pages share route names across locales, so the language picker keeps readers on the same topic. The production build includes a Pagefind full-text search index.
+
+## 构建与预览 / Build and preview
+
+在 Linux 中运行。macOS 用户先进入 OrbStack。需要 Node.js 24 LTS（或 22.23.4 以上的 22.x）、npm 和 Python 3.10+。以下命令从仓库根目录执行。
+
+Run on Linux. On macOS, enter OrbStack first. Use Node.js 24 LTS (or Node.js 22.23.4 or later in the 22.x line), npm, and Python 3.10+. Run from the repository root.
+
+```sh
+npm --prefix docs-site ci
+npm --prefix docs-site run build
+npm --prefix docs-site run check
+npm --prefix docs-site run preview -- --host 0.0.0.0 --port 4321
+```
+
+浏览器打开 [中文](http://localhost:4321/) 或 [English](http://localhost:4321/en/)。用 `npm --prefix docs-site run dev` 编辑并预览页面。测试全文搜索时使用生产构建的预览。
+
+Open [Chinese](http://localhost:4321/) or [English](http://localhost:4321/en/) in a browser. Run `npm --prefix docs-site run dev` for live editing. Use the production preview to try full-text search.
+
+## 静态托管 / Static hosting
+
+部署 `docs-site/dist/` 到支持目录索引的静态服务器。发布在子路径时，在构建、检查和预览时保持同一 `DOCS_BASE_PATH`。可选的 `DOCS_SITE_URL` 为实际站点 origin，用于生成规范地址和站点地图。
+
+Publish `docs-site/dist/` on a static web server with directory indexes. If publishing under a subpath, set the same `DOCS_BASE_PATH` during build, checks, and preview. The optional `DOCS_SITE_URL` is the production origin used for canonical URLs and the sitemap.
+
+```sh
+export DOCS_SITE_URL=https://docs.example.com
+export DOCS_BASE_PATH=/zabbix-proxy/
+npm --prefix docs-site run build
+npm --prefix docs-site run check
+```
+
+## 更新文档 / Edit the guides
+
+中文位于 `src/content/docs/`，英文位于其 `en/` 子目录。新增或改名时同步更新相同路径的两个版本，并在 `astro.config.mjs` 中更新导航。原始验证报告位于仓库 `docs/`，站内的验证页引用其证据与复测方式。
+
+Chinese content lives in `src/content/docs/`, with its English counterparts in `en/`. Add or rename both versions together and update the sidebar in `astro.config.mjs`. Original qualification reports live in the repository's `docs/` directory. The validation guide indexes the evidence and reproduction commands.

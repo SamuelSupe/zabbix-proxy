@@ -1,0 +1,16 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+
+const home = import.meta.env.BASE_URL;
+---
+
+<StarlightPage frontmatter={{
+  title: '404',
+  pagefind: false,
+  tableOfContents: false,
+  prev: false,
+  next: false,
+}}>
+  <p>未找到这个页面。<a href={home}>返回文档首页</a>。</p>
+  <p lang="en">Page not found. <a href={home + 'en/'}>Back to the English documentation.</a></p>
+</StarlightPage>

@@ -1,0 +1,67 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+
+const { english = false } = Astro.props;
+const copy = english
+  ? {
+      headline: 'Send Zabbix and SNMP data to Guance',
+      summary: 'Collect from existing agents and network devices, buffer locally, and deliver metrics, logs, events, and host objects to DataWay.',
+      quickstart: 'Quick start',
+      deployment: 'Linux deployment',
+      stages: ['Agent · SNMP · ICMP', 'zabbix-proxy / Local WAL', 'DataWay / Four output channels'],
+      guides: 'Find your guide',
+      links: [
+        ['quickstart', 'Quick start', 'Run the gateway and verify data with a mock DataWay.'],
+        ['agent', 'Collection', 'Connect a Zabbix agent or collect from network devices.'],
+        ['migration', 'Template migration', 'Import templates and validate their behavior before cutover.'],
+        ['dataway', 'Operations', 'Inspect delivery, queue health, and recovery.'],
+      ],
+    }
+  : {
+      headline: '将 Zabbix 和 SNMP 数据接入观测云',
+      summary: '从现有 Agent 和网络设备采集数据，经本地 WAL 持久化后，将指标、日志、事件和主机对象投递到 DataWay。',
+      quickstart: '快速开始',
+      deployment: 'Linux 部署',
+      stages: ['Agent · SNMP · ICMP', 'zabbix-proxy / 本地 WAL', 'DataWay / 四类投递通道'],
+      guides: '按任务浏览',
+      links: [
+        ['quickstart', '快速开始', '启动网关，用模拟 DataWay 核对采集回执。'],
+        ['agent', '数据采集', '连接 Zabbix Agent，或直接采集网络设备。'],
+        ['migration', '模板迁移', '导入现有模板，在切换前验证行为。'],
+        ['dataway', '运行与维护', '查看投递、队列状态及恢复流程。'],
+      ],
+    };
+---
+
+<div class="docs-home not-content">
+  <p class="home-headline">{copy.headline}</p>
+  <p class="home-summary">{copy.summary}</p>
+  <div class="home-actions">
+    <a class="primary" href="quickstart/">{copy.quickstart}<Icon name="right-arrow" /></a>
+    <a href="deployment/">{copy.deployment}<Icon name="right-arrow" /></a>
+  </div>
+
+  <ol class="data-flow" role="list">
+    {copy.stages.map((stage, index) => (
+      <li>
+        <span>{stage}</span>
+        {index < copy.stages.length - 1 && <Icon name="right-arrow" />}
+      </li>
+    ))}
+  </ol>
+
+  <section class="guide-links" aria-labelledby="guide-links">
+    <h2 id="guide-links">{copy.guides}</h2>
+    <ul role="list">
+      {copy.links.map(([slug, title, description]) => (
+        <li>
+          <a href={slug + '/'}>
+            <strong>{title}</strong>
+            <Icon name="right-arrow" />
+            <span>{description}</span>
+          </a>
+        </li>
+      ))}
+    </ul>
+  </section>
+</div>

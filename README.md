@@ -1,5 +1,7 @@
 # zabbix-proxy
 
+[文档站（简体中文 / English） · Documentation site](docs-site/README.md)
+
 Go gateway for existing Zabbix Agent/Agent 2 and direct SNMP v1/v2c/v3 collection and ICMP reachability checks, forwarding metrics, logs, events and HOST objects to
 DataWay. See the [Linux deployment guide](docs/linux-deployment.md) and [GitLab releases](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/releases) for arm64 and amd64 packages. Predictive functions, seasonal baselines, STL anomaly rates and event macros are described in
 [the latest execution report](docs/preprocessing-state-20261108.md). See [the compatibility and release gates](docs/compatibility.md).

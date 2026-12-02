@@ -1,0 +1,30 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+import config from 'virtual:starlight/user-config';
+
+const [source] = config.social;
+const label = Astro.locals.starlightRoute.lang === 'zh-CN' ? '源码' : 'Source';
+---
+
+<a class="source-link" href={source.href}>
+  <Icon name={source.icon} />
+  {label}
+  <Icon name="external" />
+</a>
+
+<style>
+  .source-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    white-space: nowrap;
+    color: var(--sl-color-white);
+    font-size: 0.9rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .source-link:hover {
+    color: var(--sl-color-text-accent);
+  }
+</style>
