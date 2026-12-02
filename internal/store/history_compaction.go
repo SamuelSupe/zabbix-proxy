@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,12 +19,26 @@ type historySegmentUsage struct {
 	rows, legacy int
 }
 
-func (s *Store) trackHistorySegment(row historyRef, delta int) {
+func (s *Store) trackHistorySegment(item int64, row historyRef, delta int) {
 	id := row.Ref.Record.Segment
+	if s.historySegmentItems == nil {
+		s.historySegmentItems = make(map[uint64]map[int64]int)
+	}
+	items := s.historySegmentItems[id]
+	if items == nil {
+		items = make(map[int64]int)
+		s.historySegmentItems[id] = items
+	}
+	items[item] += delta
+	if items[item] == 0 {
+		delete(items, item)
+	}
 	u := s.historySegments[id]
 	u.rows += delta
 	if u.rows == 0 {
 		delete(s.historySegments, id)
+		delete(s.historySegmentItems, id)
+		delete(s.compactionChecked, id)
 		return
 	}
 	if s.historySegments == nil {
@@ -42,8 +57,40 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 	if s.compacting {
 		return false, nil
 	}
+	s.compacting = true
+	defer func() { s.compacting = false }()
+	through := s.checkpointSequence
+	if through == 0 {
+		return false, nil
+	}
+	// Sealed segment sizes are immutable. Recheck liveness after discovery.
+	inspect := make(map[uint64]bool)
+	for id, u := range s.historySegments {
+		if id <= through && s.compactionChecked[id] != u.rows {
+			inspect[id] = true
+		}
+	}
+	s.readerLifetime.RLock()
+	s.mu.Unlock()
 	segments, err := s.segments()
+	sizes := make(map[uint64]int64)
+	for _, id := range segments {
+		if !inspect[id] {
+			continue
+		}
+		info, statErr := os.Stat(filepath.Join(s.dir, segmentName(id)))
+		if statErr != nil {
+			err = statErr
+			break
+		}
+		sizes[id] = info.Size()
+	}
+	s.readerLifetime.RUnlock()
+	s.mu.Lock()
 	if err != nil {
+		return false, err
+	}
+	if err := s.ready(ctx); err != nil {
 		return false, err
 	}
 	pinned := map[uint64]bool{}
@@ -55,11 +102,7 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 			pinned[out.Ref.Record.Segment] = true
 		}
 	}
-	for id := range s.compactionChecked {
-		if s.historySegments[id].rows == 0 {
-			delete(s.compactionChecked, id)
-		}
-	}
+	reclaimable := false
 	type candidate struct {
 		path     string
 		size     int64
@@ -71,31 +114,37 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 	var selectedBytes int64
 	for _, id := range segments {
 		u := s.historySegments[id]
-		if id > s.checkpointSequence || pinned[id] || u.rows == 0 || s.compactionChecked[id] == u.rows {
+		if id <= through && !pinned[id] && u.rows == 0 {
+			reclaimable = true
+		}
+		if id > through || pinned[id] || u.rows == 0 || s.compactionChecked[id] == u.rows {
 			continue
 		}
 		path := filepath.Join(s.dir, segmentName(id))
-		info, err := os.Stat(path)
-		if err != nil {
-			return false, err
-		}
-		size := info.Size()
-		if size <= segmentLimit && size >= 1<<20 && (u.legacy != 0 || u.bytes*2 <= size && size-u.bytes >= 1<<20) {
-			if selectedBytes+size > 2*segmentLimit-4096 {
-				break
+		size := sizes[id]
+		if size >= 1<<20 && (u.legacy != 0 || u.bytes*2 <= size && size-u.bytes >= 1<<20) {
+			if len(selected) > 0 && selectedBytes+u.bytes > segmentLimit-4096 {
+				continue
 			}
 			candidates[id] = &candidate{path, size, u.rows, make(map[recordRef][]historyLocation)}
 			selected = append(selected, id)
-			selectedBytes += size
+			selectedBytes += u.bytes
 			if len(selected) == 8 {
 				break
 			}
 		}
 	}
 	if len(selected) == 0 {
-		return false, nil
+		return reclaimable, nil
 	}
-	for item, rows := range s.data.History {
+	items := make(map[int64]bool)
+	for _, id := range selected {
+		for item := range s.historySegmentItems[id] {
+			items[item] = true
+		}
+	}
+	for item := range items {
+		rows := s.data.History[item]
 		for _, row := range rows {
 			if c := candidates[row.Ref.Record.Segment]; c != nil {
 				ref := row.Ref.Record
@@ -105,27 +154,27 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 	}
 
 	// Keep the source segments open to readers while replication continues.
-	s.compacting = true
-	defer func() { s.compacting = false }()
 	s.readerLifetime.RLock()
 	s.mu.Unlock()
 	var samples []Sample
 	var locations []historyLocation
 	var dense []uint64
+	budget := int64(segmentLimit - 4096)
 	for _, id := range selected {
 		c := candidates[id]
-		var rows []Sample
-		var refs []historyLocation
-		rows, refs, err = s.readHistorySegment(ctx, c.path, c.size, c.byRecord)
+		var part historyCopy
+		part, err = s.readHistorySegment(ctx, c.path, c.size, c.byRecord, budget)
 		if err != nil {
 			break
 		}
-		if len(rows) == 0 {
+		if part.dense {
 			dense = append(dense, id)
 			continue
 		}
-		samples = append(samples, rows...)
-		locations = append(locations, refs...)
+		budget -= part.bytes
+		samples = append(samples, part.samples...)
+		locations = append(locations, part.locations...)
+
 	}
 	s.readerLifetime.RUnlock()
 	s.mu.Lock()
@@ -142,7 +191,7 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		s.compactionChecked[id] = candidates[id].rows
 	}
 	if len(samples) == 0 {
-		return false, nil
+		return reclaimable, nil
 	}
 
 	// Replay ignores copies until the checkpoint publishes their references.
@@ -156,29 +205,25 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		return writeErr
 	})
 	if err != nil {
+		if !errors.Is(err, ErrRecordTooLarge) {
+			s.fault = err
+		}
 		return false, err
 	}
 	s.data.Sequence = ref.Sequence
-	moved := make(map[int64]map[valueRef]historyRef)
 	for i, pos := range locations {
-		if moved[pos.item] == nil {
-			moved[pos.item] = make(map[valueRef]historyRef)
+		rows := s.data.History[pos.item]
+		j := sort.Search(len(rows), func(j int) bool { return !historyNewer(pos.row, rows[j]) })
+		if j == len(rows) || rows[j].Ref != pos.row.Ref {
+			continue
 		}
+		s.detachHistory(pos.item)
 		row := pos.row
 		row.OrderSeq, row.OrderIdx = row.order()
 		row.Ref = valueRef{ref, i}
-		moved[pos.item][pos.row.Ref] = row
-	}
-	for item, refs := range moved {
-		s.detachHistory(item)
-		rows := s.data.History[item]
-		for i := range rows {
-			if row, ok := refs[rows[i].Ref]; ok {
-				s.trackHistorySegment(rows[i], -1)
-				s.trackHistorySegment(row, 1)
-				rows[i] = row
-			}
-		}
+		s.trackHistorySegment(pos.item, s.data.History[pos.item][j], -1)
+		s.trackHistorySegment(pos.item, row, 1)
+		s.data.History[pos.item][j] = row
 	}
 	return true, nil
 }
@@ -188,7 +233,14 @@ type historyLocation struct {
 	row  historyRef
 }
 
-func (s *Store) readHistorySegment(ctx context.Context, path string, segmentBytes int64, byRecord map[recordRef][]historyLocation) ([]Sample, []historyLocation, error) {
+type historyCopy struct {
+	samples   []Sample
+	locations []historyLocation
+	bytes     int64
+	dense     bool
+}
+
+func (s *Store) readHistorySegment(ctx context.Context, path string, segmentBytes int64, byRecord map[recordRef][]historyLocation, budget int64) (historyCopy, error) {
 	refs := make([]recordRef, 0, len(byRecord))
 	for ref := range byRecord {
 		refs = append(refs, ref)
@@ -196,41 +248,44 @@ func (s *Store) readHistorySegment(ctx context.Context, path string, segmentByte
 	sort.Slice(refs, func(i, j int) bool { return refs[i].Offset < refs[j].Offset })
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, err
+		return historyCopy{}, err
 	}
 	defer f.Close()
-	var samples []Sample
-	var locations []historyLocation
-	var sampleBytes int64
+	var part historyCopy
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return historyCopy{}, err
 		}
 		record, err := s.readTransaction(f, ref)
 		if err != nil {
-			return nil, nil, err
+			return historyCopy{}, err
 		}
 		for _, pos := range byRecord[ref] {
 			i := pos.row.Ref.Index
 			if i < 0 || i >= len(record.History) {
-				return nil, nil, fmt.Errorf("invalid history WAL index")
+				return historyCopy{}, fmt.Errorf("invalid history WAL index")
 			}
 			sample := record.History[i]
 			if sample.ItemID != pos.item || sample.Clock != pos.row.Clock || sample.NS != pos.row.NS {
-				return nil, nil, fmt.Errorf("history WAL sample does not match its index")
+				return historyCopy{}, fmt.Errorf("history WAL sample does not match its index")
 			}
 			encoded, err := json.Marshal(sample)
 			if err != nil {
-				return nil, nil, err
+				return historyCopy{}, err
 			}
-			sampleBytes += int64(len(encoded) + 1)
-			if sampleBytes*2 > segmentBytes || segmentBytes-sampleBytes < 1<<20 {
-				return nil, nil, nil
+			n := int64(len(encoded) + 1)
+			if n > segmentLimit-4096 || (part.bytes+n)*2 > segmentBytes || segmentBytes-part.bytes-n < 1<<20 {
+				return historyCopy{dense: true}, nil
 			}
+			if n > budget-part.bytes {
+				return part, nil
+			}
+			part.bytes += n
 			pos.row.Bytes = historySampleSize(sample)
-			samples = append(samples, sample)
-			locations = append(locations, pos)
+			part.samples = append(part.samples, sample)
+			part.locations = append(part.locations, pos)
+
 		}
 	}
-	return samples, locations, nil
+	return part, nil
 }

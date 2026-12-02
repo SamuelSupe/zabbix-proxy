@@ -134,15 +134,8 @@ func (e *Engine) observeHost(ctx context.Context, in *store.Input, it config.Ite
 	return nil
 }
 
-func (e *Engine) hostObject(ctx context.Context, snap *config.Snapshot, in *store.Input) (store.Result, error) {
+func (e *Engine) hostObject(ctx context.Context, snap *config.Snapshot, in *store.Input, host *config.Host) (store.Result, error) {
 	r := store.Result{State: map[string]string{"hostobject:queued:" + in.Host: ""}}
-	var host *config.Host
-	for i := range snap.Hosts {
-		if snap.Hosts[i].Name == in.Host {
-			host = &snap.Hosts[i]
-			break
-		}
-	}
 	if host == nil {
 		return r, fmt.Errorf("host object references missing immutable configuration")
 	}

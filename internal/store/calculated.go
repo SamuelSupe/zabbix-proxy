@@ -19,6 +19,9 @@ type CalculatedCheck struct {
 	Location *time.Location
 }
 
+const maxScheduledInputs = 512
+const maxScheduleBytes = 4 << 20
+
 // Scheduling and its queued marker share the receive commit. A restart cannot
 // duplicate a pending calculation or lose a committed scheduling decision.
 func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, checks []CalculatedCheck, clock int64) error {
@@ -27,14 +30,25 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 	if e := s.ready(ctx); e != nil {
 		return e
 	}
-	if _, ok := s.data.Snapshots[snap.Revision]; !ok {
+	if snap.Revision == 0 {
 		return ErrEmpty
 	}
+	view, err := s.admission(snap.Revision)
+	if err != nil {
+		return err
+	}
+	cursor := s.calculatedCursor
+	bytes := 0
 	t := transaction{State: map[string]*string{}}
 	for step := range checks {
 		i := (s.calculatedCursor + step) % len(checks)
-		check := checks[i]
-		it := check.Item
+		check := &checks[i]
+		it := &check.Item
+		estimate := 1024 + 6*len(check.Host)
+		if len(t.State) >= 2*maxScheduledInputs || len(t.Inputs) >= maxScheduledInputs || bytes != 0 && bytes+estimate > maxScheduleBytes {
+			cursor = i
+			break
+		}
 		queuedKey := fmt.Sprintf("calculated:queued:%d", it.ID)
 		if s.data.State[queuedKey] != "" {
 			continue
@@ -75,13 +89,15 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 			encoded, _ := json.Marshal(prev)
 			v := string(encoded)
 			t.State[key] = &v
+			bytes += 256
 		}
 		if prev.Fingerprint == fingerprint && clock < prev.Next {
 			continue
 		}
 		if len(s.data.Inbox)+len(s.data.Outbox)+len(t.Inputs) >= s.MaxPending {
-			s.calculatedCursor = i
-			if len(t.Inputs) == 0 {
+			cursor = i
+			if len(t.Inputs) == 0 && len(t.State) == 0 {
+				s.calculatedCursor = i
 				return ErrFull
 			}
 			break
@@ -95,47 +111,40 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 		encoded, _ := json.Marshal(prev)
 		v := string(encoded)
 		t.State[key] = &v
+		bytes += estimate
 		marker := "queued"
 		t.State[queuedKey] = &marker
 		t.Inputs = append(t.Inputs, Input{ID: s.data.NextInput + int64(len(t.Inputs)) + 1, Revision: snap.Revision, Host: check.Host, ItemID: it.ID, Kind: "calculated"})
 		t.Inputs[len(t.Inputs)-1].Value.Clock = clock
 		if it.Mode == "internal" {
+			h := view.hosts[check.Host]
 			identity := check.Host
-			for _, host := range snap.Hosts {
-				if host.Name == check.Host {
-					identity = config.HostIdentity(host)
-					break
-				}
+			if h != nil {
+				identity = config.HostIdentity(h.agent)
+			} else {
+				h = &admissionHost{}
 			}
 			value := strconv.FormatInt(activeAvailability(s.data.Hosts[identity], clock), 10)
-			if it.Key == "zabbix[host,agent,available]" {
+			switch it.Key {
+			case "zabbix[host,agent,available]":
 				value = "2"
-				for _, host := range snap.Hosts {
-					if host.Name == check.Host {
-						a, _ := config.AgentForItem(host, config.Item{})
-						if !config.HasPassiveInterfaceItems(host, a.ID) {
-							continue
-						}
-						state, err := s.passiveState(host, a, passiveEpoch(snap, host, a))
-						if err != nil {
-							return err
-						}
-						value = strconv.Itoa(state.Available)
+				a, _ := config.AgentForItem(h.agent, config.Item{})
+				if epoch, ok := h.agentEpoch[a.ID]; ok {
+					state, err := s.passiveState(h.agent, a, epoch)
+					if err != nil {
+						return err
 					}
+					value = strconv.Itoa(state.Available)
 				}
-			}
-			if it.Key == "zabbix[host,snmp,available]" {
+			case "zabbix[host,snmp,available]":
 				value = "2"
-				for _, host := range snap.Hosts {
-					if host.Name == check.Host {
-						if iface, err := config.SNMPForItem(host, config.Item{}); err == nil && hasSNMPItems(host, iface.ID) {
-							state, err := s.snmpState(host, iface, snmpEpoch(snap, host, iface))
-							if err != nil {
-								return err
-							}
-							value = strconv.Itoa(state.Available)
-						}
+				a, _ := config.SNMPForItem(h.agent, config.Item{})
+				if epoch, ok := h.snmpEpoch[a.ID]; ok {
+					state, err := s.snmpState(h.agent, a, epoch)
+					if err != nil {
+						return err
 					}
+					value = strconv.Itoa(state.Available)
 				}
 			}
 			t.Inputs[len(t.Inputs)-1].Kind = "internal"
@@ -145,7 +154,11 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 	if len(t.Inputs) == 0 && len(t.State) == 0 {
 		return nil
 	}
-	return s.append(ctx, t)
+	if err := s.append(ctx, t); err != nil {
+		return err
+	}
+	s.calculatedCursor = cursor
+	return nil
 }
 
 func activeAvailability(stats map[string]int64, clock int64) int64 {

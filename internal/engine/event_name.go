@@ -1,20 +1,38 @@
 package engine
 
 import (
-	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"zabbix-proxy/internal/config"
-	"zabbix-proxy/internal/store"
 )
 
 type eventNamePart struct {
 	text       string
 	format     string
 	expression *expr
+}
+
+// Function macro slots point to the immutable argument slices of the trigger
+// expression. A gated call may first be needed while formatting the event.
+func memoizeExpressionCalls(evaluate func(string, []string) val) func(string, []string) val {
+	results := make(map[*string]val)
+	return func(fn string, args []string) val {
+		if len(args) == 0 {
+			return evaluate(fn, args)
+		}
+		key := &args[0]
+		if v, ok := results[key]; ok {
+			return v
+		}
+		v := evaluate(fn, args)
+		results[key] = v
+		return v
+	}
 }
 
 func expressionFunctions(tree *expr) []*expr {
@@ -150,7 +168,7 @@ func compileEventName(text string, h *config.Host, s *config.Snapshot, tp *trigg
 	return parts, nil
 }
 
-func (e *Engine) eventName(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result, values map[string]string) (string, error) {
+func (e *Engine) eventName(h *config.Host, tp *triggerPlan, values map[string]string, call func(string, []string) val) (string, error) {
 	titleValues := make(map[string]string, len(values))
 	for key, value := range values {
 		if key != "{TRIGGER.ID}" && !strings.HasPrefix(key, "{FUNCTION.RECOVERY.VALUE") && !strings.HasPrefix(key, "{INVENTORY.") {
@@ -162,7 +180,7 @@ func (e *Engine) eventName(ctx context.Context, s *config.Snapshot, h *config.Ho
 		if e.eventClock != nil {
 			clock = e.eventClock()
 		}
-		zone, _ := time.LoadLocation(h.Timezone)
+		zone, _ := config.LoadLocation(h.Timezone)
 		if zone == nil {
 			zone = time.UTC
 		}
@@ -170,32 +188,78 @@ func (e *Engine) eventName(ctx context.Context, s *config.Snapshot, h *config.Ho
 		titleValues["{TIMESTAMP}"] = strconv.FormatInt(clock.Unix(), 10)
 	}
 	var result strings.Builder
+	remaining := 2048
 	for _, part := range tp.eventName {
+		if remaining == 0 {
+			break
+		}
 		if part.expression == nil {
-			text, err := config.ExpandEventMacrosIn(part.text, titleValues, h.SemanticsVersion, h.Timezone)
+			text, err := expandEventField(part.text, titleValues, h, remaining)
 			if err != nil {
 				return "", err
 			}
 			result.WriteString(text)
+			remaining -= utf8.RuneCountInString(text)
 			continue
 		}
-		v := part.expression.eval(func(fn string, args []string) val { return e.function(ctx, s, h, in, r, fn, args) })
+		v := part.expression.eval(call)
 		value := "*UNKNOWN*"
 		if v.known && !v.vector {
 			value = valueString(v)
 		}
 		if part.format != "" {
 			var err error
-			value, err = config.ExpandEventMacrosIn(part.format, map[string]string{"{ITEM.VALUE}": value}, h.SemanticsVersion, h.Timezone)
+			value, err = expandEventField(part.format, map[string]string{"{ITEM.VALUE}": value}, h, remaining)
 			if err != nil {
 				return "", err
 			}
 		}
+		value = runePrefix(value, remaining)
+		remaining -= utf8.RuneCountInString(value)
 		result.WriteString(value)
 	}
-	name := result.String()
-	if len([]rune(name)) > 2048 {
-		name = string([]rune(name)[:2048])
+	return result.String(), nil
+}
+
+func runePrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return name, nil
+	for i := range s {
+		if n == 0 {
+			return s[:i]
+		}
+		n--
+	}
+	return s
+}
+
+// Preserve full inputs to macro functions (a regsub can match the end of a
+// sample). Plain substitutions only need the prefix that fits the event field.
+func expandEventField(template string, values map[string]string, h *config.Host, limit int) (string, error) {
+	if !strings.Contains(template, "{") {
+		return runePrefix(template, limit), nil
+	}
+	var bounded map[string]string
+	for token, value := range values {
+		if len(value) <= limit || strings.Contains(template, "{"+token+".") {
+			continue
+		}
+		short := runePrefix(value, limit)
+		if len(short) == len(value) {
+			continue
+		}
+		if bounded == nil {
+			bounded = maps.Clone(values)
+		}
+		bounded[token] = short
+	}
+	if bounded != nil {
+		values = bounded
+	}
+	result, err := config.ExpandEventMacrosIn(template, values, h.SemanticsVersion, h.Timezone)
+	if err != nil && strings.HasPrefix(err.Error(), "macro expansion exceeds") {
+		return runePrefix("*UNKNOWN*", limit), nil
+	}
+	return runePrefix(result, limit), err
 }

@@ -116,7 +116,7 @@ func (p apiItemPrototype) export(master, iface string, valueMap *ValueMap, sourc
 	return v, nil
 }
 
-func readAPIPrototypes(ctx context.Context, client *apiClient, hosts map[string]string, rules []string, targets map[string]apiPrototypeTarget, scope string) error {
+func readAPIPrototypes(ctx context.Context, client *apiClient, idToHost map[string]string, rules []string, targets map[string]apiPrototypeTarget, scope string) error {
 	var itemRules, triggerRules, hostRules []string
 	for _, id := range rules {
 		t := targets[id]
@@ -154,7 +154,7 @@ func readAPIPrototypes(ctx context.Context, client *apiClient, hosts map[string]
 		}
 	}
 	if len(triggerRules) != 0 {
-		if err := readAPITriggerPrototypes(ctx, client, hosts, triggerRules, targets, scope); err != nil {
+		if err := readAPITriggerPrototypes(ctx, client, idToHost, triggerRules, targets, scope); err != nil {
 			return err
 		}
 	}
@@ -211,7 +211,10 @@ func readAPIItemPrototypes(ctx context.Context, client *apiClient, rules []strin
 					return fmt.Errorf("host %s item prototype %s: %w", t.host.Name, p.Key, err)
 				}
 				policy.delay, policy.history, policy.trends = p.Delay, p.History, p.Trends
-				policy.tags = tagMap(p.Tags)
+				policy.tags, err = tagMap(p.Tags)
+				if err != nil {
+					return err
+				}
 				binding.policy = policy
 				t.bindings.items[p.Key] = binding
 			}
@@ -355,7 +358,7 @@ func (c prototypeAPIReferences) lookup(host *Host, p apiItemPrototype) (string, 
 	return iface, valueMap, nil
 }
 
-func readAPITriggerPrototypes(ctx context.Context, client *apiClient, hosts map[string]string, rules []string, targets map[string]apiPrototypeTarget, scope string) error {
+func readAPITriggerPrototypes(ctx context.Context, client *apiClient, idToHost map[string]string, rules []string, targets map[string]apiPrototypeTarget, scope string) error {
 	type triggerPrototype struct {
 		apiTriggerIdentity
 		Type, Discover, Priority string
@@ -380,7 +383,7 @@ func readAPITriggerPrototypes(ctx context.Context, client *apiClient, hosts map[
 	var managed []int
 	for i := range values {
 		p := &values[i]
-		if err := p.expand(hosts); err != nil {
+		if err := p.expand(idToHost); err != nil {
 			return err
 		}
 		t, ok := targets[p.parentID()]
@@ -427,7 +430,7 @@ func readAPITriggerPrototypes(ctx context.Context, client *apiClient, hosts map[
 			if !missing[dep.ID] || refs[dep.ID] != "" {
 				return fmt.Errorf("inconsistent API trigger prototype dependency selection")
 			}
-			if err := dep.expand(hosts); err != nil {
+			if err := dep.expand(idToHost); err != nil {
 				return err
 			}
 			refs[dep.ID] = triggerReference(dep.Name, dep.Expression, dep.Recovery)
@@ -520,12 +523,7 @@ func (b apiObjectBinding) applyPrototypes(item *Item) {
 	for _, extra := range p.extraItems {
 		if !slices.ContainsFunc(d.Prototypes, func(it Item) bool { return it.Key == extra.Key }) {
 			extra.APISourceID = extra.SourceID
-			// Extras belong to the shared API bindings. Detach their discovery
-			// graph before applying host-local bindings to it.
-			if extra.Discovery != nil {
-				detached := *extra.Discovery
-				extra.Discovery = &detached
-			}
+			extra = (hostClone{metadata: true}).item(extra)
 			p.items[extra.Key].applyPrototypes(&extra)
 			d.Prototypes = append(d.Prototypes, extra)
 		}
@@ -535,12 +533,12 @@ func (b apiObjectBinding) applyPrototypes(item *Item) {
 			return triggerReference(tr.Name, tr.Expression, tr.Recovery) == triggerReference(extra.Name, extra.Expression, extra.Recovery)
 		}) {
 			extra.APISourceID = extra.SourceID
-			d.Triggers = append(d.Triggers, extra)
+			d.Triggers = append(d.Triggers, (hostClone{metadata: true}).trigger(extra))
 		}
 	}
 	for _, extra := range p.extraHosts {
 		if !slices.ContainsFunc(d.Hosts, func(h HostPrototype) bool { return h.Host.Name == extra.Host.Name }) {
-			d.Hosts = append(d.Hosts, extra)
+			d.Hosts = append(d.Hosts, (hostClone{metadata: true}).prototype(extra))
 		}
 	}
 }

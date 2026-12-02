@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"container/list"
 	"encoding/binary"
 	"encoding/json"
@@ -8,8 +9,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,6 +145,9 @@ func (s *Store) recover() error {
 		}
 		s.sequence = seq
 		s.checkpointSequence = seq
+		if s.data.AgentReceipts == nil {
+			s.data.AgentReceipts = make(map[string]receiptIDs)
+		}
 		s.rebuildIndexes()
 	} else if !os.IsNotExist(e) {
 		return e
@@ -227,25 +233,6 @@ func (w *journalWriter) replay(apply func(transaction, recordRef) error) error {
 func (s *Store) validateLiveRecords() error {
 	// Checkpoint references may point into segments older than the checkpoint.
 	// Missing/truncated payload files are never silently treated as an empty queue.
-	expected := map[recordRef]int{}
-	inbox := map[recordRef]int{}
-	for _, in := range s.data.Inbox {
-		inbox[in.Record]++
-	}
-	for _, out := range s.data.Outbox {
-		expected[out.Ref.Record]++
-	}
-	refs := s.liveRecords()
-	sort.Slice(refs, func(i, j int) bool {
-		a, b := refs[i], refs[j]
-		if a.Channel != b.Channel {
-			return a.Channel < b.Channel
-		}
-		if a.Segment != b.Segment {
-			return a.Segment < b.Segment
-		}
-		return a.Offset < b.Offset
-	})
 	var segment *os.File
 	defer func() {
 		if segment != nil {
@@ -254,7 +241,7 @@ func (s *Store) validateLiveRecords() error {
 	}()
 	var previous recordRef
 	var size int64
-	for _, ref := range refs {
+	return s.walkLiveRecords(func(ref recordRef, counts liveCounts) error {
 		if segment == nil || previous.Channel != ref.Channel || previous.Segment != ref.Segment {
 			if segment != nil {
 				segment.Close()
@@ -277,14 +264,14 @@ func (s *Store) validateLiveRecords() error {
 		if ref.Offset < 0 || ref.Size < frameHeader || ref.Offset+int64(ref.Size) > size || ref.Sequence > s.recordSequence(ref) {
 			return fmt.Errorf("invalid live WAL reference")
 		}
-		if inbox[ref] == 0 && expected[ref] == 0 {
+		if counts.inputs == 0 && counts.outputs == 0 {
 			// History indexes are already recovered from the checkpoint. Keep
 			// startup checksum and authentication checks without decoding values
 			// that no inbox or delivery record needs to recover.
 			if _, e := s.readTransactionPayload(segment, ref); e != nil {
 				return fmt.Errorf("invalid live history WAL payload: %w", e)
 			}
-			continue
+			return nil
 		}
 		t, e := s.readTransaction(segment, ref)
 		if e != nil {
@@ -300,7 +287,7 @@ func (s *Store) validateLiveRecords() error {
 				inputs++
 			}
 		}
-		if inputs != inbox[ref] {
+		if inputs != counts.inputs {
 			return fmt.Errorf("missing live inbox payload")
 		}
 		found := 0
@@ -314,11 +301,11 @@ func (s *Store) validateLiveRecords() error {
 			}
 			found++
 		}
-		if found != expected[ref] {
+		if found != counts.outputs {
 			return fmt.Errorf("missing live outbox payload")
 		}
-	}
-	return nil
+		return nil
+	})
 }
 func (w *journalWriter) appendRecord(t transaction) (recordRef, error) {
 	p, e := json.Marshal(t)
@@ -386,40 +373,81 @@ func (s *Store) readPinned(ref recordRef) (t transaction, err error) {
 	if err != nil {
 		return t, err
 	}
-	var payload []byte
+	h, err := s.acquireReader(path)
+	if err != nil {
+		return t, err
+	}
+	payload, err := s.readTransactionPayload(h.file, ref)
 	s.readerMu.Lock()
-	entry := s.readerFiles[path]
-	if entry == nil {
-		var file *os.File
-		file, err = os.Open(path)
-		if err == nil {
-			if s.readerFiles == nil {
-				s.readerFiles = make(map[string]*list.Element)
-			}
-			if s.readerOrder.Len() == 16 {
-				s.closeSegment(s.readerOrder.Back().Value.(*os.File).Name())
-			}
-			entry = s.readerOrder.PushFront(file)
-			s.readerFiles[path] = entry
-		}
-	}
-	if err == nil {
-		s.readerOrder.MoveToFront(entry)
-		payload, err = s.readTransactionPayload(entry.Value.(*os.File), ref)
-	}
+	h.refs--
+	closeFile := h.evicted && h.refs == 0
 	s.readerMu.Unlock()
+	if closeFile {
+		h.file.Close()
+	}
 	if err == nil {
 		err = json.Unmarshal(payload, &t)
 	}
 	return t, err
 }
 
-func (s *Store) closeSegment(path string) {
+type readerHandle struct {
+	file    *os.File
+	refs    int
+	evicted bool
+}
+
+func (s *Store) acquireReader(path string) (*readerHandle, error) {
+	s.readerMu.Lock()
+	if e := s.readerFiles[path]; e != nil {
+		s.readerOrder.MoveToFront(e)
+		h := e.Value.(*readerHandle)
+		h.refs++
+		s.readerMu.Unlock()
+		return h, nil
+	}
+	s.readerMu.Unlock()
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	s.readerMu.Lock()
+	if e := s.readerFiles[path]; e != nil {
+		s.readerOrder.MoveToFront(e)
+		h := e.Value.(*readerHandle)
+		h.refs++
+		s.readerMu.Unlock()
+		f.Close()
+		return h, nil
+	}
+	if s.readerFiles == nil {
+		s.readerFiles = make(map[string]*list.Element)
+	}
+	var obsolete *os.File
+	if s.readerOrder.Len() == 16 {
+		obsolete = s.evictReader(s.readerOrder.Back().Value.(*readerHandle).file.Name())
+	}
+	h := &readerHandle{file: f, refs: 1}
+	s.readerFiles[path] = s.readerOrder.PushFront(h)
+	s.readerMu.Unlock()
+	if obsolete != nil {
+		obsolete.Close()
+	}
+	return h, nil
+}
+
+// Called under readerMu or an exclusive lifetime pin.
+func (s *Store) evictReader(path string) *os.File {
 	if entry := s.readerFiles[path]; entry != nil {
-		entry.Value.(*os.File).Close()
+		h := entry.Value.(*readerHandle)
+		h.evicted = true
 		s.readerOrder.Remove(entry)
 		delete(s.readerFiles, path)
+		if h.refs == 0 {
+			return h.file
+		}
 	}
+	return nil
 }
 
 func (s *Store) readTransaction(f *os.File, ref recordRef) (t transaction, err error) {
@@ -454,24 +482,61 @@ func IsTransientReadError(err error) bool {
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.EINTR)
 }
 
-func (s *Store) liveRecords() []recordRef {
-	seen := map[recordRef]bool{}
+type liveCounts struct{ inputs, outputs int }
+
+func (s *Store) walkLiveRecords(visit func(recordRef, liveCounts) error) error {
+	type segmentKey struct {
+		channel string
+		id      uint64
+	}
+	type position struct {
+		offset   int64
+		sequence uint64
+		size     uint32
+	}
+	groups := make(map[segmentKey]map[position]liveCounts)
+	add := func(ref recordRef, inputs, outputs int) {
+		key := segmentKey{ref.Channel, ref.Segment}
+		group := groups[key]
+		if group == nil {
+			group = make(map[position]liveCounts)
+			groups[key] = group
+		}
+		pos := position{ref.Offset, ref.Sequence, ref.Size}
+		counts := group[pos]
+		counts.inputs += inputs
+		counts.outputs += outputs
+		group[pos] = counts
+	}
 	for _, v := range s.data.Inbox {
-		seen[v.Record] = true
+		add(v.Record, 1, 0)
 	}
 	for _, v := range s.data.Outbox {
-		seen[v.Ref.Record] = true
+		add(v.Ref.Record, 0, 1)
 	}
 	for _, rows := range s.data.History {
 		for _, v := range rows {
-			seen[v.Ref.Record] = true
+			add(v.Ref.Record, 0, 0)
 		}
 	}
-	refs := make([]recordRef, 0, len(seen))
-	for r := range seen {
-		refs = append(refs, r)
+	keys := slices.SortedFunc(maps.Keys(groups), func(a, b segmentKey) int {
+		if c := strings.Compare(a.channel, b.channel); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	for _, key := range keys {
+		group := groups[key]
+		delete(groups, key)
+		positions := slices.SortedFunc(maps.Keys(group), func(a, b position) int { return cmp.Compare(a.offset, b.offset) })
+		for _, p := range positions {
+			ref := recordRef{Channel: key.channel, Segment: key.id, Offset: p.offset, Size: p.size, Sequence: p.sequence}
+			if err := visit(ref, group[p]); err != nil {
+				return err
+			}
+		}
 	}
-	return refs
+	return nil
 }
 func (w *journalWriter) seal() error {
 	if w.journal == nil {
@@ -486,18 +551,24 @@ func (w *journalWriter) seal() error {
 	}
 	return nil
 }
-func (w *journalWriter) reclaim(live map[uint64]bool, through uint64, closeReader func(string)) error {
+func (s *Store) reclaim(w *journalWriter, live map[uint64]bool, through uint64) error {
 	ids, err := w.segments()
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
-		if !live[id] && id <= through {
-			path := filepath.Join(w.dir, segmentName(id))
-			closeReader(path)
-			if err := os.Remove(path); err != nil {
-				return err
-			}
+		if live[id] || id > through {
+			continue
+		}
+		path := filepath.Join(w.dir, segmentName(id))
+		s.readerLifetime.Lock()
+		if f := s.evictReader(path); f != nil {
+			f.Close()
+		}
+		err := os.Remove(path)
+		s.readerLifetime.Unlock()
+		if err != nil {
+			return err
 		}
 	}
 	return syncDir(w.dir)

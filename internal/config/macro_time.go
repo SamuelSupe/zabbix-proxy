@@ -4,14 +4,36 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var locations sync.Map
+
+// LoadLocation returns the configured server zone. An empty zone defaults to UTC.
+func LoadLocation(zone string) (*time.Location, error) {
+	switch zone {
+	case "", "UTC":
+		return time.UTC, nil
+	case "Local":
+		return time.Local, nil
+	}
+	if loc, ok := locations.Load(zone); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := locations.LoadOrStore(zone, loc)
+	return actual.(*time.Location), nil
+}
 
 func formatMacroTime(value string, args []string) (string, error) {
 	return formatMacroTimeIn(value, args, "UTC")
 }
 func formatMacroTimeIn(value string, args []string, zone string) (string, error) {
-	loc, err := time.LoadLocation(zone)
+	loc, err := LoadLocation(zone)
 	if err != nil {
 		return "", err
 	}
@@ -37,6 +59,9 @@ func formatMacroTimeIn(value string, args []string, zone string) (string, error)
 	}
 	return strftime(t, args[0])
 }
+
+var layouts = map[byte]string{'Y': "2006", 'y': "06", 'm': "01", 'd': "02", 'e': "_2", 'H': "15", 'I': "03", 'M': "04", 'S': "05", 'p': "PM", 'a': "Mon", 'A': "Monday", 'b': "Jan", 'h': "Jan", 'B': "January", 'z': "-0700", 'Z': "MST", 'F': "2006-01-02", 'T': "15:04:05", 'R': "15:04", 'D': "01/02/06", 'x': "01/02/06", 'X': "15:04:05", 'c': "Mon Jan _2 15:04:05 2006"}
+
 func strftime(t time.Time, format string) (string, error) {
 	var out strings.Builder
 	for i := 0; i < len(format); i++ {
@@ -50,7 +75,6 @@ func strftime(t time.Time, format string) (string, error) {
 		}
 		directive := format[i]
 		text := ""
-		layouts := map[byte]string{'Y': "2006", 'y': "06", 'm': "01", 'd': "02", 'e': "_2", 'H': "15", 'I': "03", 'M': "04", 'S': "05", 'p': "PM", 'a': "Mon", 'A': "Monday", 'b': "Jan", 'h': "Jan", 'B': "January", 'z': "-0700", 'Z': "MST", 'F': "2006-01-02", 'T': "15:04:05", 'R': "15:04", 'D': "01/02/06", 'x': "01/02/06", 'X': "15:04:05", 'c': "Mon Jan _2 15:04:05 2006"}
 		if layout, ok := layouts[directive]; ok {
 			text = t.Format(layout)
 		} else {

@@ -3,11 +3,14 @@ package snmp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gosnmp/gosnmp"
@@ -102,28 +105,29 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 		fail(err)
 		return out
 	}
+	// Bound the entire operation, including walks, retries and split requests.
+	ctx, cancel := context.WithTimeout(ctx, max(30*time.Second, min(x.Timeout, 12*time.Second)*10))
+	defer cancel()
+	x.Context = ctx
 	var identity [32]byte
 	if c != nil && x.Version == gosnmp.Version3 {
 		identity = sessionIdentity(x)
 		x = c.borrow(x, identity)
 	}
 	if x.Conn == nil {
-		if err := x.Connect(); err != nil {
+		if err := x.Connect(); err != nil || x.Conn == nil {
+			x.Close()
 			fail(fmt.Errorf("SNMP connection failed"))
 			return out
 		}
 	}
-	canceled := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { x.Conn.Close(); close(canceled) })
+	healthy := true
+	finish := watchSession(x)
 	defer func() {
-		if !stop() {
-			<-canceled
-			return
-		}
-		if c != nil && x.Version == gosnmp.Version3 && ctx.Err() == nil && out[0].Reachable {
+		if finish() && healthy && ctx.Err() == nil && x.Conn != nil && c != nil && x.Version == gosnmp.Version3 && out[0].Reachable {
 			c.release(x, identity)
 		} else {
-			x.Conn.Close()
+			x.Close()
 		}
 	}()
 	specs := make([]Spec, len(items))
@@ -141,16 +145,17 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 		oids = append(oids, specs[i].OIDs[0])
 	}
 	if len(items) > 1 {
-		getMany(x, oids, out, 0)
+		healthy = getMany(x, oids, out, 0)
 		return out
 	}
 	spec := specs[0]
 	switch spec.Kind {
 	case "scalar", "get":
-		getMany(x, spec.OIDs, out, 0)
+		healthy = getMany(x, spec.OIDs, out, 0)
 	case "index":
 		rows, e := walk(x, spec.IndexOID, maxBytes, config.Active(s.Combined))
 		if e != nil {
+			healthy = e != errWalkTransport
 			out[0].Err = e
 			return out
 		}
@@ -171,7 +176,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 			out[0].Err = fmt.Errorf("SNMP dynamic index value not found")
 			return out
 		}
-		getMany(x, []string{found}, out, 0)
+		healthy = getMany(x, []string{found}, out, 0)
 	case "walk":
 		var text strings.Builder
 		for _, oid := range spec.OIDs {
@@ -194,7 +199,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 				}
 			}
 			if err == nil {
-				_, _, err = walkPDUs(x, oid, oid, "", maxBytes-text.Len(), true, func(row gosnmp.SnmpPDU) (int, error) {
+				_, err = walkPDUs(x, oid, oid, "", maxBytes-text.Len(), true, func(row gosnmp.SnmpPDU) (int, error) {
 					line, err := FormatPDU(row, true)
 					if err != nil {
 						return 0, err
@@ -208,6 +213,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 				})
 			}
 			if err != nil {
+				healthy = err != errWalkTransport
 				out[0].Err = err
 				return out
 			}
@@ -218,7 +224,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 		objects := map[string]map[string]string{}
 		remaining := maxBytes
 		for i, oid := range spec.OIDs {
-			_, size, err := walkPDUs(x, oid, oid, "", remaining, config.Active(s.Combined), func(row gosnmp.SnmpPDU) (int, error) {
+			size, err := walkPDUs(x, oid, oid, "", remaining, config.Active(s.Combined), func(row gosnmp.SnmpPDU) (int, error) {
 				index := strings.TrimPrefix(strings.TrimPrefix(row.Name, oid), ".")
 				v, err := PlainValue(row)
 				if err != nil {
@@ -231,6 +237,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 				return len(index) + len(v) + len(spec.Fields[i]) + 1, nil
 			})
 			if err != nil {
+				healthy = err != errWalkTransport
 				out[0].Err = err
 				return out
 			}
@@ -256,10 +263,15 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 	return out
 }
 
+var (
+	errWalkTransport = errors.New("SNMP walk transport/authentication failed")
+	errGetTransport  = errors.New("SNMP request timed out or transport/authentication failed")
+)
+
 func readWalkScalar(x *gosnmp.GoSNMP, oid string) (*gosnmp.SnmpPDU, error) {
 	response, err := x.Get([]string{oid})
 	if err != nil {
-		return nil, fmt.Errorf("SNMP walk transport/authentication failed")
+		return nil, errWalkTransport
 	}
 	if response.Error == gosnmp.NoSuchName {
 		return nil, nil
@@ -276,35 +288,45 @@ func readWalkScalar(x *gosnmp.GoSNMP, oid string) (*gosnmp.SnmpPDU, error) {
 	return nil, nil
 }
 
-func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) {
+func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) bool {
+	transportFailure := func(skipped []Result) bool {
+		for i := range skipped {
+			skipped[i].Err = errGetTransport
+		}
+		return false
+	}
+	if x.Context.Err() != nil || x.Conn == nil {
+		return transportFailure(out)
+	}
 	response, err := x.Get(oids)
-	if err != nil || response.Error == gosnmp.TooBig {
-		if err == nil && len(oids) > 1 && depth < 8 {
+	if err != nil {
+		return transportFailure(out)
+	}
+	switch response.Error {
+	case gosnmp.TooBig:
+		if len(oids) > 1 && depth < 8 {
 			mid := len(oids) / 2
-			getMany(x, oids[:mid], out[:mid], depth+1)
-			getMany(x, oids[mid:], out[mid:], depth+1)
-			return
+			if !getMany(x, oids[:mid], out[:mid], depth+1) {
+				return transportFailure(out[mid:])
+			}
+			return getMany(x, oids[mid:], out[mid:], depth+1)
 		}
 		for i := range out {
-			if err != nil {
-				out[i].Err = fmt.Errorf("SNMP request timed out or transport/authentication failed")
-			} else {
-				out[i].Reachable = true
-				out[i].Err = fmt.Errorf("SNMP response too big")
-			}
+			out[i] = Result{Reachable: true, Err: errors.New("SNMP response too big")}
 		}
-		return
-	}
-	if response.Error == gosnmp.NoSuchName && len(oids) > 1 && int(response.ErrorIndex) > 0 && int(response.ErrorIndex) <= len(oids) {
+		return true
+	case gosnmp.NoSuchName:
 		bad := int(response.ErrorIndex) - 1
-		out[bad] = Result{Reachable: true, Err: fmt.Errorf("SNMP no such object or instance")}
-		if bad > 0 {
-			getMany(x, oids[:bad], out[:bad], depth+1)
+		if len(oids) > 1 && bad >= 0 && bad < len(oids) {
+			out[bad] = Result{Reachable: true, Err: errors.New("SNMP no such object or instance")}
+			if bad > 0 && !getMany(x, oids[:bad], out[:bad], depth+1) {
+				return transportFailure(out[bad+1:])
+			}
+			if bad+1 < len(oids) {
+				return getMany(x, oids[bad+1:], out[bad+1:], depth+1)
+			}
+			return true
 		}
-		if bad+1 < len(oids) {
-			getMany(x, oids[bad+1:], out[bad+1:], depth+1)
-		}
-		return
 	}
 	values := map[string]gosnmp.SnmpPDU{}
 	for _, v := range response.Variables {
@@ -323,6 +345,7 @@ func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) {
 		}
 		out[i].Value, out[i].Err = PlainValue(v)
 	}
+	return true
 }
 
 func PlainValue(p gosnmp.SnmpPDU) (string, error) {
@@ -362,17 +385,36 @@ func PlainValue(p gosnmp.SnmpPDU) (string, error) {
 }
 
 func walk(x *gosnmp.GoSNMP, root string, maxBytes int, bulk bool) ([]gosnmp.SnmpPDU, error) {
-	rows, _, err := walkPDUs(x, root, root, "", maxBytes, bulk, func(p gosnmp.SnmpPDU) (int, error) {
+	rows, _, err := collectWalk(x, root, root, "", maxBytes, bulk, func(p gosnmp.SnmpPDU) (int, error) {
 		line, err := FormatPDU(p, true)
 		return len(line) + 1, err
 	})
 	return rows, err
 }
 
+func collectWalk(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk bool, size func(gosnmp.SnmpPDU) (int, error)) ([]gosnmp.SnmpPDU, int, error) {
+	var rows []gosnmp.SnmpPDU
+	n, err := walkPDUs(x, root, cursor, end, maxBytes, bulk, func(p gosnmp.SnmpPDU) (int, error) {
+		n, err := size(p)
+		if err == nil {
+			// TCP response values can point into gosnmp's reusable receive buffer.
+			if data, ok := p.Value.([]byte); ok {
+				p.Value = slices.Clone(data)
+			}
+			rows = append(rows, p)
+		}
+		return n, err
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return rows, n, nil
+}
+
 // end bounds a table walk to the columns the caller uses. An empty end walks
 // the whole subtree, as required by Zabbix walk and discovery items.
-func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk bool, size func(gosnmp.SnmpPDU) (int, error)) ([]gosnmp.SnmpPDU, int, error) {
-	var out []gosnmp.SnmpPDU
+func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk bool, size func(gosnmp.SnmpPDU) (int, error)) (int, error) {
+	rows := 0
 	bytes := 0
 	reps := x.MaxRepetitions
 	bulk = bulk && x.Version != gosnmp.Version1
@@ -385,7 +427,7 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 			response, err = x.GetNext([]string{cursor})
 		}
 		if err != nil {
-			return nil, 0, fmt.Errorf("SNMP walk transport/authentication failed")
+			return 0, errWalkTransport
 		}
 		if response.Error == gosnmp.TooBig {
 			if bulk && reps > 1 {
@@ -396,40 +438,40 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 				bulk = false
 				continue
 			}
-			return nil, 0, fmt.Errorf("SNMP walk response too big")
+			return 0, fmt.Errorf("SNMP walk response too big")
 		}
 		if response.Error == gosnmp.NoSuchName {
-			return out, bytes, nil
+			return bytes, nil
 		}
 		if response.Error != gosnmp.NoError {
-			return nil, 0, fmt.Errorf("SNMP walk protocol error: %s", response.Error)
+			return 0, fmt.Errorf("SNMP walk protocol error: %s", response.Error)
 		}
 		if len(response.Variables) == 0 {
 			if bulk {
 				bulk = false
 				continue
 			}
-			return out, bytes, nil
+			return bytes, nil
 		}
 		for _, v := range response.Variables {
 			v.Name = "." + strings.TrimPrefix(v.Name, ".")
 			if v.Type == gosnmp.EndOfMibView || v.Type == gosnmp.NoSuchObject || v.Type == gosnmp.NoSuchInstance || !strings.HasPrefix(v.Name, root+".") ||
 				end != "" && compareOIDs(v.Name, end) >= 0 {
-				return out, bytes, nil
+				return bytes, nil
 			}
 			if compareOIDs(v.Name, cursor) <= 0 {
-				return nil, 0, fmt.Errorf("SNMP walk returned non-increasing OIDs")
+				return 0, fmt.Errorf("SNMP walk returned non-increasing OIDs")
 			}
 			cursor = v.Name
 			n, e := size(v)
 			if e != nil {
-				return nil, 0, e
+				return 0, e
 			}
 			bytes += n
-			if bytes > maxBytes || len(out) >= 100000 {
-				return nil, 0, fmt.Errorf("SNMP walk exceeds configured frame/row limit")
+			if bytes > maxBytes || rows >= 100000 {
+				return 0, fmt.Errorf("SNMP walk exceeds configured frame/row limit")
 			}
-			out = append(out, v)
+			rows++
 		}
 	}
 }

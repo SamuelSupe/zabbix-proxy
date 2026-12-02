@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 )
@@ -34,9 +36,17 @@ func originalKey(it Item) string {
 	return it.Key
 }
 func sameDefinition(a, b any) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return string(x) == string(y)
+	if reflect.DeepEqual(a, b) {
+		return true
+	}
+	// JSON omitempty treats empty and nil optional collections identically on
+	// restored snapshots. Preserve that equivalence for mismatched structures.
+	x, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	y, err := json.Marshal(b)
+	return err == nil && bytes.Equal(x, y)
 }
 func ruleDefinition(it Item) Item { it.ID = 0; it.DiscoverySeen = 0; it.DiscoveryParent = 0; return it }
 
@@ -44,10 +54,13 @@ func discoveryContextChanged(before, after Host, oldRule, newRule Item) bool {
 	if !sameDefinition(before.RegularExpressions, after.RegularExpressions) {
 		return true
 	}
-	if sameDefinition(before.Macros, after.Macros) && sameDefinition(before.MacroPriority, after.MacroPriority) {
+	if maps.Equal(before.Macros, after.Macros) && maps.Equal(before.MacroPriority, after.MacroPriority) {
 		return false
 	}
-	encoded, _ := json.Marshal([]Item{ruleDefinition(oldRule), ruleDefinition(newRule)})
+	encoded, err := json.Marshal([]Item{ruleDefinition(oldRule), ruleDefinition(newRule)})
+	if err != nil {
+		return true
+	}
 	definition := string(encoded)
 	keys := map[string]bool{}
 	for key := range before.Macros {
@@ -80,25 +93,24 @@ func discoveryContextChanged(before, after Host, oldRule, newRule Item) bool {
 // Deleted prototypes are removed immediately. Callers validate the complete graph.
 func ProjectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionImpact, error) {
 	impact := ProjectionImpact{}
-	b, err := json.Marshal(candidate)
-	if err != nil {
-		return nil, impact, err
+	if candidate == nil {
+		return nil, impact, fmt.Errorf("missing candidate snapshot")
 	}
-	var next Snapshot
-	if err = json.Unmarshal(b, &next); err != nil {
-		return nil, impact, err
+	walk := definitionWalk{}
+	for _, s := range []*Snapshot{candidate, current} {
+		if s != nil {
+			for i := range s.Hosts {
+				if err := walk.host(&s.Hosts[i]); err != nil {
+					return nil, impact, err
+				}
+			}
+		}
 	}
+	next := cloneSnapshot(*candidate)
 	if current == nil {
 		return &next, impact, nil
 	}
-	previousJSON, err := json.Marshal(current.Hosts)
-	if err != nil {
-		return nil, impact, err
-	}
-	var previous []Host
-	if err = json.Unmarshal(previousJSON, &previous); err != nil {
-		return nil, impact, err
-	}
+	previous := cloneSlice(current.Hosts, (hostClone{}).host)
 	if err := alignHostIdentities(previous, &next, current.Revision); err != nil {
 		return nil, impact, err
 	}
@@ -184,11 +196,18 @@ func ProjectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionIm
 		changes := map[int64]*DiscoveryChange{}
 		var order []int64
 		var projectionErr error
+		visiting := make(map[int64]bool)
 		var change func(int64) *DiscoveryChange
 		change = func(parent int64) *DiscoveryChange {
 			if c := changes[parent]; c != nil {
 				return c
 			}
+			if visiting[parent] {
+				projectionErr = fmt.Errorf("host %s: discovery parent cycle at item %d", old.Name, parent)
+				return &DiscoveryChange{Action: "reset"}
+			}
+			visiting[parent] = true
+			defer delete(visiting, parent)
 			previous, exists := oldRules[parent]
 			name := originalKey(previous)
 			if !exists {
@@ -343,17 +362,22 @@ func projectNestedRule(oldParent, newParent, previous Item) (*Item, error) {
 	return &previous, nil
 }
 
-func projectedDiscoveryRule(oldRules map[int64]Item, owner *Host, previous Item, cache map[int64]*Item) (*Item, error) {
+func projectedDiscoveryRule(oldRules map[int64]Item, owner *Host, previous Item, cache map[int64]*Item, visiting map[int64]bool) (*Item, error) {
 	if previous.Discovery == nil {
 		return nil, nil
 	}
 	if rule, ok := cache[previous.ID]; ok {
 		return rule, nil
 	}
+	if visiting[previous.ID] {
+		return nil, fmt.Errorf("host %s: discovery parent cycle at item %d", owner.Name, previous.ID)
+	}
+	visiting[previous.ID] = true
+	defer delete(visiting, previous.ID)
 	var next *Item
 	if previous.DiscoveryParent != 0 {
 		oldParent := oldRules[previous.DiscoveryParent]
-		parent, err := projectedDiscoveryRule(oldRules, owner, oldParent, cache)
+		parent, err := projectedDiscoveryRule(oldRules, owner, oldParent, cache, visiting)
 		if err != nil {
 			return nil, err
 		}
@@ -437,7 +461,7 @@ func projectDiscoveredHosts(previous []Host, next *Snapshot) error {
 			}
 			byID := oldRules[owner.Name]
 			oldRule := byID[child.DiscoveryParent]
-			newRule, err := projectedDiscoveryRule(byID, owner, oldRule, rules[owner.Name])
+			newRule, err := projectedDiscoveryRule(byID, owner, oldRule, rules[owner.Name], make(map[int64]bool))
 			if err != nil {
 				return err
 			}

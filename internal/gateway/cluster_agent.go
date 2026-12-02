@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+
 	"time"
 
 	"zabbix-proxy/internal/config"
@@ -41,14 +41,13 @@ type agentRelay struct {
 	IP, Transport             string
 	Identity, Subject, Issuer string
 	PSKDigest                 string
-	Request                   json.RawMessage
+	Request                   json.RawMessage `json:",omitempty"`
 }
 
 type agentIngress struct {
-	reading    chan struct{}
-	shared     chan struct{}
-	reserved   map[string]chan struct{}
-	frameBytes atomic.Int64
+	reading  chan struct{}
+	shared   chan struct{}
+	reserved map[string]chan struct{}
 }
 
 func (a *agentIngress) dispatch(domain string) chan struct{} {
@@ -83,11 +82,16 @@ func (c *clusterNode) acceptAgents(ctx context.Context, ln net.Listener) error {
 	admission.shared = make(chan struct{}, c.config.Workers-len(admission.reserved))
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if retryNetwork(ctx, err, &delay) {
+				continue
+			}
 			return err
 		}
+		delay = 0
 		select {
 		case admission.reading <- struct{}{}:
 			wg.Go(func() { c.acceptAgent(ctx, conn.(*net.TCPConn), &admission) })
@@ -142,7 +146,7 @@ func readProxySource(r io.Reader) (string, error) {
 	return "", fmt.Errorf("invalid PROXY v1 TCP header")
 }
 
-func agentTLSConfig(t config.TLS, routes map[string]agentRoute) (native.TLSConfig, map[string]string) {
+func agentTLSConfig(t config.TLS, routes map[string]agentRoute, cache *credentialFiles) (native.TLSConfig, map[string]string) {
 	tc := native.TLSConfig{CA: t.CA, CRL: t.CRL, Cert: t.Cert, Key: t.Key}
 	keys := map[string]string{}
 	files := map[string]string{}
@@ -152,12 +156,12 @@ func agentTLSConfig(t config.TLS, routes map[string]agentRoute) (native.TLSConfi
 			continue
 		}
 		key := r.PSKHex
-		if key == "" && r.PSKFile != "" {
+		if key == "" && r.PSKFile != "" && cache != nil {
 			var exists bool
 			if key, exists = files[r.PSKFile]; !exists {
-				data, err := config.ReadRegularFile(r.PSKFile, maxPSKFileBytes)
+				data, err := cache.read(r.PSKFile, maxPSKFileBytes)
 				if err == nil {
-					hexKey := strings.TrimSpace(string(data))
+					hexKey := strings.TrimSpace(data)
 					if raw, err := hex.DecodeString(hexKey); err == nil && len(raw) >= 16 && len(raw) <= 256 {
 						key = strings.ToLower(hexKey)
 					}
@@ -229,22 +233,31 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 			proof.PSKDigest = directory.pskDigests[tlsConn.Identity]
 		}
 	}
-	raw, releaseFrame, err := readAgentFrame(conn, c.config.MaxFrame, &admission.frameBytes)
-	defer releaseFrame()
+	raw, releaseFrame, err := readAgentFrame(conn, c.config.MaxFrame, &c.frameBytes)
 	if err != nil {
 		return
 	}
-	var req wire.Request
-	if err := json.Unmarshal(raw, &req); err != nil {
+	release := sync.OnceFunc(releaseFrame)
+	defer release()
+	var header struct {
+		Host string
+		Data [1]struct{ Host string }
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
 		return
 	}
-	route := directory.routes[agentRequestHost(req)]
+	if header.Host == "" {
+		header.Host = header.Data[0].Host
+	}
+	route := directory.routes[header.Host]
 	if route.Domain == "" {
+		release()
 		agentFailure(conn, "host route unavailable or ambiguous")
 		return
 	}
 	slot := admission.dispatch(route.Domain)
 	if slot == nil {
+		release()
 		agentFailure(conn, "domain ingress busy")
 		return
 	}
@@ -252,8 +265,16 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 	reading = false
 	defer func() { <-slot }()
 	d := c.config.Domains[route.Domain]
-	proof.Epoch, proof.FrameBytes, proof.Request = d.Epoch, len(raw), raw
+	proof.Epoch, proof.FrameBytes = d.Epoch, len(raw)
 	if d.Primary == c.config.Node {
+		var req wire.Request
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return
+		}
+		release()
+		local := c.local[route.Domain]
+		local.handlers.RLock()
+		defer local.handlers.RUnlock()
 		if g := c.primary(route.Domain); g != nil {
 			c.respondRelay(ctx, conn, g, req, proof)
 		} else {
@@ -261,14 +282,9 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 		}
 		return
 	}
-	var body bytes.Buffer
-	enc := json.NewEncoder(&body)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(proof); err != nil {
-		return
-	}
-	resp, err := c.call(ctx, d.Primary, http.MethodPost, "/domains/"+route.Domain+"/agent", body.Bytes())
+	resp, err := c.forwardAgent(ctx, d.Primary, route.Domain, proof, raw, release)
 	if err != nil {
+		release()
 		agentFailure(conn, "domain primary unavailable")
 		return
 	}
@@ -278,6 +294,44 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 		return
 	}
 	io.Copy(conn, resp.Body)
+}
+
+// The metadata and the validated JSON frame share a request body without
+// copying the frame. Hand its byte reservation back as the transport drains it.
+func (c *clusterNode) forwardAgent(ctx context.Context, node, domain string, proof agentRelay, raw []byte, release func()) (*http.Response, error) {
+	header, err := json.Marshal(proof)
+	if err != nil {
+		return nil, err
+	}
+	header = append(header[:len(header)-1], `,"Request":`...)
+	reader := io.MultiReader(bytes.NewReader(header), bytes.NewReader(raw), strings.NewReader("}"))
+	size := int64(len(header) + len(raw) + 1)
+	body := &relayBody{reader, size, release}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.config.Nodes[node]+"/domains/"+domain+"/agent", body)
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = size
+	return c.clients[node].Do(req)
+}
+
+type relayBody struct {
+	reader    io.Reader
+	remaining int64
+	release   func()
+}
+
+func (b *relayBody) Read(p []byte) (int, error) {
+	if b.reader == nil {
+		return 0, io.EOF
+	}
+	n, err := b.reader.Read(p)
+	b.remaining -= int64(n)
+	if b.remaining == 0 || err != nil {
+		b.reader = nil
+		b.release()
+	}
+	return n, err
 }
 
 func agentFailure(w io.Writer, message string) {
@@ -295,16 +349,44 @@ func (c *clusterNode) relayAgent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "domain primary unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(c.config.MaxFrame)+(64<<10)))
-	if err != nil {
-		http.Error(w, "invalid agent relay", http.StatusBadRequest)
+	select {
+	case c.relaySlots <- struct{}{}:
+		defer func() { <-c.relaySlots }()
+	default:
+		http.Error(w, "agent relay busy", 503)
+		return
+	}
+	limit := int64(c.config.MaxFrame) + (64 << 10)
+	if r.ContentLength > limit {
+		http.Error(w, "invalid agent relay", 400)
+		return
+	}
+	if r.ContentLength >= 0 {
+		limit = r.ContentLength
+	}
+	// The JSON envelope and its embedded RawMessage coexist during decoding.
+	size := 2 * limit
+	if !reserveBytes(&c.frameBytes, size, c.config.MaxFrame) {
+		http.Error(w, "agent relay busy", 503)
 		return
 	}
 	var proof agentRelay
 	var req wire.Request
-	if json.Unmarshal(raw, &proof) != nil || proof.Epoch != c.config.Domains[id].Epoch ||
-		proof.FrameBytes < 0 || max(proof.FrameBytes, len(proof.Request)) > c.config.MaxFrame || json.Unmarshal(proof.Request, &req) != nil {
-		http.Error(w, "invalid agent relay or epoch", http.StatusBadRequest)
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	valid := err == nil && json.Unmarshal(raw, &proof) == nil && proof.Epoch == c.config.Domains[id].Epoch &&
+		proof.FrameBytes >= 0 && max(proof.FrameBytes, len(proof.Request)) <= c.config.MaxFrame && json.Unmarshal(proof.Request, &req) == nil
+	c.frameBytes.Add(-size)
+	if !valid {
+		http.Error(w, "invalid agent relay or epoch", 400)
+		return
+	}
+	proof.FrameBytes = max(proof.FrameBytes, len(proof.Request))
+	proof.Request = nil
+	local := c.local[id]
+	local.handlers.RLock()
+	defer local.handlers.RUnlock()
+	if c.primary(id) != g {
+		http.Error(w, "domain primary unavailable", 503)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

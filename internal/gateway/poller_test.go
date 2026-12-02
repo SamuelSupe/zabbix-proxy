@@ -432,3 +432,92 @@ func TestICMPPartialLossAndLocalProbeFailures(t *testing.T) {
 		}
 	}
 }
+
+func passivePlanFixture(n int) *config.Snapshot {
+	h := config.Host{Name: "device", Address: "127.0.0.1:10050"}
+	for i := range n {
+		h.Items = append(h.Items, config.Item{ID: int64(i + 1), Key: fmt.Sprint(i), Mode: "passive", Delay: "60s"})
+	}
+	return &config.Snapshot{Revision: 1, Hosts: []config.Host{h}}
+}
+
+func TestPollPlanProbesAndInflightRevisionChange(t *testing.T) {
+	snap := passivePlanFixture(3)
+	g := &Gateway{}
+	busy := &pollBusy{ids: map[int64]bool{}, slots: map[string]int{}}
+	now := time.Unix(1700000000, 0)
+	p := newPollPlan(g, snap, nil, busy, now)
+	slot := p.byID[1].group.slot
+	states := map[string]store.PassiveAvailability{slot: {ErrorsFrom: 1, ProbeItem: 3, DisableUntil: now.Unix() + 1}}
+	p.refresh(states)
+	if p.next(now, 4, 8) != nil {
+		t.Fatal("probe started before recovery deadline")
+	}
+	now = now.Add(time.Second)
+	first := p.take(p.next(now, 4, 8), now, 128)
+	if len(first.items) != 1 || first.items[0].ID != 3 || p.next(now, 4, 8) != nil {
+		t.Fatal("failed interface ran multiple probes")
+	}
+	oldKey := legacyKey(snap.Hosts[0], snap.Hosts[0].Address)
+	g.rememberLegacy(oldKey)
+	next := passivePlanFixture(3)
+	next.Revision++
+	next.Hosts[0].Address = "127.0.0.2:10050"
+	p = newPollPlan(g, next, p, busy, now)
+	g.rememberLegacy(oldKey) // A late legacy probe from the old endpoint.
+	if _, ok := g.passiveLegacy.Load(oldKey); ok {
+		t.Fatal("removed endpoint survived reload")
+	}
+	p.refresh(map[string]store.PassiveAvailability{slot: {Available: 1}})
+	for i := int64(1); i <= 2; i++ {
+		group := p.next(now, 4, 8)
+		if group == nil {
+			t.Fatal("new revision lost ready work")
+		}
+		j := p.take(group, now, 128)
+		if len(j.items) != 1 || j.items[0].ID != i {
+			t.Fatal("poll fairness changed across reload", j.items)
+		}
+	}
+	if q := p.next(now.Add(time.Hour), 4, 8); q != nil {
+		t.Fatal("in-flight item was dispatched again")
+	}
+	p.complete(first)
+	if q := p.next(now.Add(time.Hour), 4, 8); q != p.byID[3].group {
+		t.Fatal("old revision completion did not release busy item")
+	}
+}
+
+func TestPollCommitReturnsOnPermanentStorageFailure(t *testing.T) {
+	db, err := store.Open(t.TempDir(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// This revision was never installed in the WAL.
+	snap := passivePlanFixture(1)
+	g := Gateway{Store: db}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	g.commitPoll(ctx, &pollJob{snap: snap, host: &snap.Hosts[0], items: snap.Hosts[0].Items}, nil, true, 1)
+	if time.Since(start) >= time.Second {
+		t.Fatal("permanent storage error entered retry delay")
+	}
+}
+
+func BenchmarkPollPlanCompletion(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			now := time.Unix(1700000000, 0)
+			p := newPollPlan(&Gateway{}, passivePlanFixture(n), nil, &pollBusy{ids: map[int64]bool{}, slots: map[string]int{}}, now)
+			p.refresh(map[string]store.PassiveAvailability{p.byID[1].group.slot: {Available: 1}})
+			b.ReportAllocs()
+			for b.Loop() {
+				now = now.Add(time.Minute)
+				j := p.take(p.next(now, 16, 16), now, 128)
+				p.complete(j)
+			}
+		})
+	}
+}

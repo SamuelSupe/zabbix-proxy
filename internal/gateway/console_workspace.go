@@ -24,10 +24,13 @@ type consoleDraft struct {
 	Conflict   bool           `json:"conflict"`
 }
 type consoleRelease struct {
+	consoleReleaseSummary
+	Before []byte `json:"before,omitempty"`
+}
+type consoleReleaseSummary struct {
 	ID        string `json:"id"`
 	At        string `json:"at"`
 	Revision  int64  `json:"revision"`
-	Before    []byte `json:"before,omitempty"`
 	Published bool   `json:"published"`
 }
 
@@ -160,7 +163,12 @@ func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessme
 		cleanup()
 		return nil, nil, err
 	}
-	return g.prepare(ctx, f.Name()), cleanup, nil
+	current, err := g.baseline(ctx)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return g.prepare(ctx, f.Name(), current), cleanup, nil
 }
 func (g *Gateway) consolePreview(ctx context.Context, d consoleDraft) (assessment.Preview, *assessment.Candidate, error) {
 	candidate, cleanup, err := g.prepareConsole(ctx, d)
@@ -242,10 +250,13 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 	if err != nil {
 		return p, err
 	}
-	release := consoleRelease{ID: fmt.Sprintf("%d", time.Now().UnixNano()), At: time.Now().UTC().Format(time.RFC3339), Before: before}
+	release := consoleRelease{consoleReleaseSummary: consoleReleaseSummary{ID: fmt.Sprintf("%d", time.Now().UnixNano()), At: time.Now().UTC().Format(time.RFC3339)}, Before: before}
 	historyPath := filepath.Join(g.consoleDir(), "releases", release.ID+".json")
 	record, _ := json.Marshal(release)
 	if err = consoleAtomic(historyPath, record, 0600); err != nil {
+		return p, err
+	}
+	if err := g.pruneConsoleReleases(); err != nil {
 		return p, err
 	}
 	currentSource, err := config.ReadSourceFile(g.Config.Path)
@@ -284,32 +295,99 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 	}
 	return p, nil
 }
-func (g *Gateway) consoleReleases() ([]consoleRelease, error) {
-	entries, err := os.ReadDir(filepath.Join(g.consoleDir(), "releases"))
+
+const retainedConsoleReleases = 100
+
+func (g *Gateway) releaseFiles() ([]string, error) {
+	dir := filepath.Join(g.consoleDir(), "releases")
+	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		return []consoleRelease{}, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	list := []consoleRelease{}
+	var names []string
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".json") {
-			continue
+		if entry.Type().IsRegular() && releaseID.MatchString(strings.TrimSuffix(entry.Name(), ".json")) && strings.HasSuffix(entry.Name(), ".json") {
+			names = append(names, entry.Name())
 		}
-		b, err := os.ReadFile(filepath.Join(g.consoleDir(), "releases", entry.Name()))
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if len(names[i]) != len(names[j]) {
+			return len(names[i]) > len(names[j])
+		}
+		return names[i] > names[j]
+	})
+	return names, nil
+}
+func (g *Gateway) pruneConsoleReleases() error {
+	names, err := g.releaseFiles()
+	if err != nil {
+		return err
+	}
+	for _, name := range names[min(len(names), retainedConsoleReleases):] {
+		if err := os.Remove(filepath.Join(g.consoleDir(), "releases", name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (g *Gateway) consoleReleases() ([]consoleReleaseSummary, error) {
+	names, err := g.releaseFiles()
+	if err != nil {
+		return nil, err
+	}
+	names = names[:min(len(names), retainedConsoleReleases)]
+	list := make([]consoleReleaseSummary, 0, len(names))
+	for _, name := range names {
+		summary, err := readReleaseSummary(filepath.Join(g.consoleDir(), "releases", name))
 		if err != nil {
 			return nil, err
 		}
-		var release consoleRelease
-		if err = json.Unmarshal(b, &release); err != nil {
-			return nil, err
-		}
-		release.Before = nil
-		list = append(list, release)
+		list = append(list, summary)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID > list[j].ID })
 	return list, nil
+}
+
+// New records put all four metadata fields before the restore payload. Read
+// only the prefix. Legacy records can put the publication flag after "before".
+func readReleaseSummary(path string) (consoleReleaseSummary, error) {
+	var summary consoleReleaseSummary
+	f, err := os.Open(path)
+	if err != nil {
+		return summary, err
+	}
+	defer f.Close()
+	d := json.NewDecoder(f)
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return summary, fmt.Errorf("invalid console release header")
+	}
+	fields := map[string]any{"id": &summary.ID, "at": &summary.At, "revision": &summary.Revision, "published": &summary.Published}
+	for d.More() {
+		field, err := d.Token()
+		if err != nil {
+			return summary, err
+		}
+		name, _ := field.(string)
+		dest, ok := fields[name]
+		if !ok {
+			if _, err := f.Seek(0, 0); err != nil {
+				return summary, err
+			}
+			err = json.NewDecoder(f).Decode(&summary)
+			return summary, err
+		}
+		if err := d.Decode(dest); err != nil {
+			return summary, err
+		}
+		delete(fields, name)
+		if len(fields) == 0 {
+			return summary, nil
+		}
+	}
+	_, err = d.Token()
+	return summary, err
 }
 func consoleEffective(candidate *assessment.Candidate) any {
 	if candidate == nil || candidate.Merged == nil {
@@ -318,7 +396,7 @@ func consoleEffective(candidate *assessment.Candidate) any {
 	c := candidate.Merged
 	hosts := []config.Host{}
 	for _, host := range c.Hosts {
-		expanded, err := c.ExpandHost(host)
+		expanded, err := c.ExpandHostRedacted(host)
 		if err != nil {
 			expanded = host
 		}

@@ -8,23 +8,18 @@ import (
 	"zabbix-proxy/internal/store"
 )
 
-func (e *Engine) closeProblem(ctx context.Context, snap *config.Snapshot, in *store.Input, r store.Result) (store.Result, error) {
+func (e *Engine) closeProblem(ctx context.Context, host *config.Host, in *store.Input, r store.Result) (store.Result, error) {
 	close := in.Close
 	if close == nil {
 		return r, nil
 	}
 	r.State[store.ManualCloseKey(in.Host, *close)] = ""
-	var host *config.Host
 	var trigger *config.Trigger
-	for i := range snap.Hosts {
-		h := &snap.Hosts[i]
-		if h.Name != in.Host {
-			continue
-		}
-		host = h
-		for j := range h.Triggers {
-			if h.Triggers[j].ID == close.TriggerID {
-				trigger = &h.Triggers[j]
+	if host != nil {
+		for j := range host.Triggers {
+			if host.Triggers[j].ID == close.TriggerID {
+				trigger = &host.Triggers[j]
+				break
 			}
 		}
 	}
@@ -72,7 +67,10 @@ func (e *Engine) closeProblem(ctx context.Context, snap *config.Snapshot, in *st
 	state.Faults = remaining
 	delete(state.FaultTags, close.Fault)
 	delete(state.FaultNames, close.Fault)
-	if len(remaining) == 0 {
+	if n := state.trimFaults(len(t.Expression) + len(host.Name) + 512); n > 0 {
+		e.warnEviction(t.ID, n)
+	}
+	if len(state.Faults) == 0 {
 		state.Problem = false
 		state.Unknown = false
 		state.Fault = ""

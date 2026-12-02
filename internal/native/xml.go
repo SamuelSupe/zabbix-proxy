@@ -13,7 +13,7 @@ import (
 type xmlValue struct {
 	Name       string
 	Attributes map[string]string
-	Text       string
+	Text       strings.Builder
 	Children   []*xmlValue
 }
 
@@ -27,20 +27,20 @@ func XMLToJSON(value string) (string, error) {
 	if len(value) > 32<<20 {
 		return "", fmt.Errorf("XML exceeds 32 MiB")
 	}
-	if _, err := XPath(value, "boolean(/*)"); err != nil {
-		return "", err
-	}
 	decoder := xml.NewDecoder(strings.NewReader(value))
 	var root *xmlValue
 	var stack []*xmlValue
 	nodes := 0
-	for {
+	for tokens := 0; ; tokens++ {
 		token, err := decoder.RawToken()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return "", err
+		}
+		if tokens >= 500000 {
+			return "", fmt.Errorf("XML complexity limit exceeded")
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
@@ -69,7 +69,7 @@ func XMLToJSON(value string) (string, error) {
 			stack = stack[:len(stack)-1]
 		case xml.CharData:
 			if len(stack) > 0 {
-				stack[len(stack)-1].Text += string(token)
+				stack[len(stack)-1].Text.Write(token)
 			}
 		case xml.Directive:
 			return "", fmt.Errorf("XML directives are not supported")
@@ -78,9 +78,14 @@ func XMLToJSON(value string) (string, error) {
 	if root == nil || len(stack) > 0 {
 		return "", fmt.Errorf("invalid XML document")
 	}
+	// RawToken preserves prefixes. Let libxml2 validate document semantics only
+	// after the streaming limits above have bounded the DOM.
+	if _, _, err := xpathDocument(value, "boolean(/*)", false); err != nil {
+		return "", err
+	}
 	var convert func(*xmlValue) any
 	convert = func(node *xmlValue) any {
-		text := node.Text
+		text := node.Text.String()
 		if len(node.Attributes) == 0 && len(node.Children) == 0 {
 			if text == "" {
 				return nil

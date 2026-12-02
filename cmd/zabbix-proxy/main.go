@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -235,22 +236,28 @@ func run() error {
 		if e != nil {
 			return e
 		}
-		defer closeControl()
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)
-		defer signal.Stop(hup)
-		go func() {
+		reloadCtx, cancelReload := context.WithCancel(ctx)
+		var reloads sync.WaitGroup
+		defer func() {
+			signal.Stop(hup)
+			cancelReload()
+			closeControl()
+			reloads.Wait()
+		}()
+		reloads.Go(func() {
 			for {
 				select {
-				case <-ctx.Done():
+				case <-reloadCtx.Done():
 					return
 				case <-hup:
-					if _, err := g.Reload(ctx, c.Path, ""); err != nil {
+					if _, err := g.Reload(reloadCtx, c.Path, ""); err != nil {
 						slog.Warn("SIGHUP reload rejected; inspect status diagnostics", "error", err)
 					}
 				}
 			}
-		}()
+		})
 		return g.Run(ctx)
 	default:
 		return fmt.Errorf("unknown command %s", command)

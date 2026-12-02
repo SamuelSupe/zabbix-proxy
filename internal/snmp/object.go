@@ -45,12 +45,15 @@ func CollectDevice(ctx context.Context, iface config.SNMPInterface, maxBytes int
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	x, err := Client(ctx, iface, "3s")
-	if err != nil || x.Connect() != nil {
+	if err != nil {
 		return nil
 	}
-	defer x.Conn.Close()
-	stop := context.AfterFunc(ctx, func() { x.Conn.Close() })
-	defer stop()
+	if x.Connect() != nil || x.Conn == nil {
+		x.Close()
+		return nil
+	}
+	defer x.Close()
+	defer watchSession(x)()
 	peer, _, err := net.SplitHostPort(x.Conn.RemoteAddr().String())
 	ip, parseErr := netip.ParseAddr(peer)
 	if err != nil || parseErr != nil {
@@ -91,11 +94,11 @@ func CollectDevice(ctx context.Context, iface config.SNMPInterface, maxBytes int
 	remaining := min(maxBytes, 512<<10)
 	bulk := config.Active(iface.Combined)
 	readColumns := func(table string, first, last int) []gosnmp.SnmpPDU {
-		if remaining <= 0 || ctx.Err() != nil {
+		if remaining <= 0 || ctx.Err() != nil || x.Conn == nil {
 			return nil
 		}
 		start, end := table+"."+strconv.Itoa(first), table+"."+strconv.Itoa(last+1)
-		rows, size, _ := walkPDUs(x, table, start, end, remaining, bulk, inventoryPDUSize)
+		rows, size, _ := collectWalk(x, table, start, end, remaining, bulk, inventoryPDUSize)
 		remaining -= size
 		return rows
 	}

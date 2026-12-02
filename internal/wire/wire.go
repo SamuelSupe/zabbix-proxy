@@ -7,14 +7,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 )
 
 func Read(r io.Reader, max int) ([]byte, error) {
 	return ReadAdmitted(r, max, nil)
 }
 
-// ReadAdmitted reserves the advertised frame bytes before allocating them.
-// The caller owns the reservation until it releases the decoded request.
+// ReadAdmitted asks for admission once, before reading the frame body. The
+// caller releases a granted reservation on read failure or after consuming the
+// returned payload. Compressed input is streamed within its declared length.
 func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) {
 	var header [5]byte
 	if _, e := io.ReadFull(r, header[:]); e != nil {
@@ -36,7 +38,7 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 		size = binary.LittleEndian.Uint64(length)
 		uncompressed = binary.LittleEndian.Uint64(length[8:])
 	}
-	if size > uint64(max) || (header[4]&2 != 0 && uncompressed > uint64(max)) {
+	if max < 0 || size > uint64(max) || (header[4]&2 != 0 && (uncompressed > uint64(max) || size > math.MaxInt64-uncompressed)) {
 		return nil, fmt.Errorf("frame exceeds %d bytes", max)
 	}
 	reserve := int64(size)
@@ -46,26 +48,46 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 	if admit != nil && !admit(reserve) {
 		return nil, fmt.Errorf("frame admission capacity reached")
 	}
-	b := make([]byte, int(size))
-	if _, e := io.ReadFull(r, b); e != nil {
-		return nil, e
+	if header[4]&2 == 0 {
+		return readPayload(r, int(size))
 	}
-	if header[4]&2 != 0 {
-		z, e := zlib.NewReader(bytes.NewReader(b))
-		if e != nil {
-			return nil, e
+	// Bound the inflater's input to this frame, even if it reads ahead.
+	frame := &io.LimitedReader{R: r, N: int64(size)}
+	z, err := zlib.NewReader(frame)
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	payload, err := readPayload(z, int(uncompressed))
+	if err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(z, extra[:]); n != 0 || err != io.EOF {
+		return nil, fmt.Errorf("invalid decompressed length or checksum")
+	}
+	if _, err := io.CopyN(io.Discard, frame, frame.N); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// Grow only after filling the existing allocation. The last growth is
+// clamped to the declared length, including for compressed output.
+func readPayload(r io.Reader, size int) ([]byte, error) {
+	const chunk = 64 << 10
+	b := make([]byte, min(chunk, size))
+	for offset := 0; offset < size; {
+		if offset == len(b) {
+			next := make([]byte, offset+min(size-offset, offset))
+			copy(next, b)
+			b = next
 		}
-		defer z.Close()
-		b, e = io.ReadAll(io.LimitReader(z, int64(uncompressed)+1))
-		if e != nil {
-			return nil, e
+		end := offset + min(len(b)-offset, chunk)
+		if _, err := io.ReadFull(r, b[offset:end]); err != nil {
+			return nil, err
 		}
-		if len(b) > max || uint64(len(b)) != uncompressed {
-			return nil, fmt.Errorf("invalid decompressed length")
-		}
-	} else {
-		// Agent 2 6.0 fills the reserved slot even without compression.
-		// Only the compression flag makes it an uncompressed-length field.
+		offset = end
 	}
 	return b, nil
 }

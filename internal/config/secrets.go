@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const secretMarker = "\x00zabbix-secret:"
@@ -47,13 +49,29 @@ func (c *Config) secretFile(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot read secret file (regular file, maximum 1 MiB)")
 	}
+	hash := digest(body)
+	dependencyMu.Lock()
+	defer dependencyMu.Unlock()
 	if c.Files == nil {
 		c.Files = map[string]string{}
 	}
-	c.Files[path] = digest(body)
+	c.Files[path] = hash
 	return strings.TrimRight(string(body), "\r\n"), nil
 }
-func (c *Config) resolveSecrets(h *Host, cache map[string]string) error {
+func (c *configPass) resolveSecrets(h *Host, inspect bool) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	if inspect {
+		for i := range h.SNMPInterfaces {
+			iface := &h.SNMPInterfaces[i]
+			for _, field := range []*string{&iface.Community, &iface.AuthPassphrase, &iface.PrivPassphrase} {
+				if *field != "" {
+					*field = "<redacted>"
+				}
+			}
+		}
+	}
 	type scopedReference struct {
 		ref  SecretReference
 		host bool
@@ -102,6 +120,10 @@ func (c *Config) resolveSecrets(h *Host, cache map[string]string) error {
 	for key, value := range h.Macros {
 		scoped, explicit := references[key]
 		reference := scoped.ref
+		if inspect && (explicit || strings.HasPrefix(value, secretMarker) || SensitiveMacroName(key)) {
+			h.Macros[key] = "<redacted>"
+			continue
+		}
 		if !explicit && !strings.HasPrefix(value, secretMarker) {
 			continue
 		}
@@ -111,8 +133,10 @@ func (c *Config) resolveSecrets(h *Host, cache map[string]string) error {
 			}
 			reference.Vault = strings.TrimPrefix(value, secretMarker+"vault:")
 		}
-		encoded, _ := json.Marshal(reference)
-		cached, ok := cache[string(encoded)]
+		if err := c.failures[reference]; err != nil {
+			return fmt.Errorf("host %s secret macro %s: %w", h.Name, key, err)
+		}
+		cached, ok := c.secrets[reference]
 		if !ok {
 			sources := 0
 			for _, source := range []string{reference.File, reference.Env, reference.Vault} {
@@ -137,17 +161,26 @@ func (c *Config) resolveSecrets(h *Host, cache map[string]string) error {
 				cached, err = c.vaultSecret(reference.Vault)
 			}
 			if err != nil {
+				if c.failures == nil {
+					c.failures = make(map[SecretReference]error)
+				}
+				c.failures[reference] = err
 				return fmt.Errorf("host %s secret macro %s: %w", h.Name, key, err)
 			}
-			cache[string(encoded)] = cached
+			c.secrets[reference] = cached
 		}
 		h.Macros[key] = cached
-		c.ResolvedSecrets = append(c.ResolvedSecrets, cached)
+		if !ok || !c.secretNames[key] {
+			dependencyMu.Lock()
+			c.ResolvedSecrets = append(c.ResolvedSecrets, cached)
+			dependencyMu.Unlock()
+		}
+		c.secretNames[key] = true
 	}
 
 	return nil
 }
-func (c *Config) vaultSecret(reference string) (string, error) {
+func (c *configPass) vaultSecret(reference string) (string, error) {
 	if c.Vault == nil {
 		return "", fmt.Errorf("vault is not configured")
 	}
@@ -161,39 +194,26 @@ func (c *Config) vaultSecret(reference string) (string, error) {
 		return "", fmt.Errorf("vault macro requires path-or-query:key")
 	}
 	path, field := reference[:index], reference[index+1:]
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	if v.CA != "" {
-		path := v.CA
-		resolve(c.Base, &path)
-		pem, err := os.ReadFile(path)
-		if err != nil {
-			return "", fmt.Errorf("cannot read vault CA")
-		}
-		pool, err := x509.SystemCertPool()
-		if err != nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return "", fmt.Errorf("invalid vault CA")
-		}
-		tlsConfig.RootCAs = pool
-	}
-	if v.Cert != "" || v.Key != "" {
-		resolve(c.Base, &v.Cert)
-		resolve(c.Base, &v.Key)
-		cert, err := tls.LoadX509KeyPair(v.Cert, v.Key)
-		if err != nil {
-			return "", fmt.Errorf("cannot load vault client certificate")
-		}
-		tlsConfig.Certificates = []tls.Certificate{cert}
-	}
 	prefix := v.Prefix
 	switch strings.ToLower(v.Provider) {
 	case "hashicorp", "":
 		if prefix == "" {
 			prefix = "/v1/secret/data/"
 		}
-		endpoint.Path = strings.TrimRight(endpoint.Path, "/") + prefix + path
+		base := pathpkg.Join("/", endpoint.Path, prefix)
+		if strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#\\%") || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+			return "", fmt.Errorf("invalid Vault secret path")
+		}
+		for _, segment := range strings.Split(path, "/") {
+			if segment == ".." {
+				return "", fmt.Errorf("invalid Vault secret path")
+			}
+		}
+		endpoint.Path = pathpkg.Join(base, path)
+		if endpoint.Path == base || !strings.HasPrefix(endpoint.Path, strings.TrimRight(base, "/")+"/") {
+			return "", fmt.Errorf("invalid Vault secret path")
+		}
+		endpoint.RawPath = ""
 	case "cyberark":
 		if prefix == "" {
 			prefix = "/AIMWebService/api/Accounts?"
@@ -207,36 +227,53 @@ func (c *Config) vaultSecret(reference string) (string, error) {
 	default:
 		return "", fmt.Errorf("vault provider must be hashicorp or cyberark")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if c.vaultFailure != nil {
+		return "", c.vaultFailure
+	}
+	if c.client == nil {
+		if err := c.openVaultClient(v); err != nil {
+			c.vaultFailure = err
+			return "", err
+		}
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("invalid vault request")
 	}
 	request.Header.Set("Content-Type", "application/json")
-	if v.TokenFile != "" {
-		token, err := c.secretFile(v.TokenFile)
-		if err != nil {
-			return "", err
-		}
-		request.Header.Set("X-Vault-Token", token)
+	if c.token != "" {
+		request.Header.Set("X-Vault-Token", c.token)
 	}
 	if v.Namespace != "" {
 		request.Header.Set("X-Vault-Namespace", v.Namespace)
 	}
-	transport := &http.Transport{TLSClientConfig: tlsConfig, Proxy: http.ProxyFromEnvironment}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(request)
+	response, err := c.client.Do(request)
 	if err != nil {
-		return "", fmt.Errorf("vault request failed")
+		if err := c.ctx.Err(); err != nil {
+			return "", err
+		}
+		c.vaultFailure = fmt.Errorf("vault request failed")
+		return "", c.vaultFailure
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return "", fmt.Errorf("vault returned HTTP %d", response.StatusCode)
+		err := fmt.Errorf("vault returned HTTP %d", response.StatusCode)
+		if response.StatusCode >= 500 || response.StatusCode == http.StatusTooManyRequests {
+			c.vaultFailure = err
+		}
+		return "", err
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
-	if err != nil || len(body) > 1<<20 {
+	if err != nil {
+		if c.ctx.Err() != nil {
+			return "", c.ctx.Err()
+		}
+		c.vaultFailure = fmt.Errorf("cannot read vault response")
+		return "", c.vaultFailure
+	}
+	if len(body) > 1<<20 {
 		return "", fmt.Errorf("invalid vault response size")
 	}
 	var data map[string]any
@@ -258,4 +295,61 @@ func (c *Config) vaultSecret(reference string) (string, error) {
 		return "", fmt.Errorf("vault field is missing or not text")
 	}
 	return value, nil
+}
+
+func (c *configPass) openVaultClient(v Vault) error {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if v.CA != "" {
+		path := v.CA
+		resolve(c.Base, &path)
+		pem, err := ReadRegularFile(path, 1<<20)
+		if err != nil {
+			return fmt.Errorf("cannot read vault CA")
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return fmt.Errorf("invalid vault CA")
+		}
+		tlsConfig.RootCAs = pool
+	}
+	if v.Cert != "" || v.Key != "" {
+		resolve(c.Base, &v.Cert)
+		resolve(c.Base, &v.Key)
+		certPEM, err := ReadRegularFile(v.Cert, 1<<20)
+		if err != nil {
+			return fmt.Errorf("cannot read vault client certificate")
+		}
+		keyPEM, err := ReadRegularFile(v.Key, 1<<20)
+		if err != nil {
+			return fmt.Errorf("cannot read vault client key")
+		}
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return fmt.Errorf("cannot load vault client certificate")
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+	if v.TokenFile != "" {
+		token, err := c.secretFile(v.TokenFile)
+		if err != nil {
+			return err
+		}
+		c.token = token
+	}
+	c.client = &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig, Proxy: http.ProxyFromEnvironment, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return nil
+}
+
+// SensitiveMacroName identifies common inline credential macros in inspection views.
+func SensitiveMacroName(name string) bool {
+	name = strings.ToUpper(name)
+	for _, part := range []string{"PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "PRIVATE_KEY", "COMMUNITY", "PSK"} {
+		if strings.Contains(name, part) {
+			return true
+		}
+	}
+	return false
 }

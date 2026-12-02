@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -224,5 +225,61 @@ func TestRediscoveredDatabaseKeepsIdentityAcrossUserMacroExpansion(t *testing.T)
 	fresh.DiscoveryMacros["{#DB}"] = "users"
 	if index, err := items.Match(fresh); err != nil || index != -1 {
 		t.Fatal(index, err)
+	}
+}
+
+func TestProjectionRejectsCyclicDiscoveryParents(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		old := &Snapshot{Hosts: []Host{{Name: "owner", Items: []Item{
+			{ID: 1, Key: "a", DiscoveryParent: 2, Discovery: &Discovery{}},
+			{ID: 2, Key: "b", DiscoveryParent: 1, Discovery: &Discovery{}},
+		}}}}
+		if child {
+			old.Hosts = append(old.Hosts, Host{Name: "child", DiscoveryOwner: "owner", DiscoveryParent: 1, DiscoveryPrototype: "p"})
+		}
+		next := &Snapshot{Hosts: []Host{{Name: "owner"}}}
+		if s, _, err := ProjectConfiguration(old, next); err == nil || s != nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatal(child, s, err)
+		}
+	}
+}
+
+func TestPrototypeValidationBudgetAcrossConfiguredHosts(t *testing.T) {
+	rule := Item{Key: "r", Discovery: &Discovery{Hosts: make([]HostPrototype, 501)}}
+	for i := range rule.Discovery.Hosts {
+		rule.Discovery.Hosts[i].Host.Name = "child" + strconv.Itoa(i)
+	}
+	c := Config{Hosts: []Host{{Name: "first", Allowed: []string{"127.0.0.1"}, Items: []Item{rule}}, {Name: "second", Allowed: []string{"127.0.0.1"}, Items: []Item{rule}}}}
+	if _, err := c.Compile(); err == nil || !strings.Contains(err.Error(), "validation limit") {
+		t.Fatal(err)
+	}
+	if rule.Discovery.Hosts[0].ID != "" {
+		t.Fatal("validation mutated the source")
+	}
+}
+
+func TestTemplateRebindingPreservesQuotedLiterals(t *testing.T) {
+	c := Config{Templates: []Template{{Name: "T"}}, Hosts: []Host{{Name: "h", Templates: []string{"T"}, Triggers: []Trigger{{Name: "t", Expression: `find(/T/key,,"like","/T/literal")=1`, Dependencies: []string{triggerReference("name /T/", `last(/T/key)`, "")}}}}}}
+	h, err := c.ExpandHost(c.Hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := h.Triggers[0]
+	if tr.Expression != `find(/h/key,,"like","/T/literal")=1` || tr.Dependencies[0] != triggerReference("name /T/", "last(/h/key)", "") {
+		t.Fatal(tr)
+	}
+}
+
+func TestStructuralCloneRejectsInMemoryDefinitionCycles(t *testing.T) {
+	h := Host{Name: "h"}
+	h.DiscoveryDefinition = &h
+	if _, _, err := ProjectConfiguration(nil, &Snapshot{Hosts: []Host{h}}); err == nil {
+		t.Fatal("accepted cyclic host definition")
+	}
+	d := &Discovery{}
+	d.Prototypes = []Item{{Key: "cycle", Discovery: d}}
+	c := Config{Hosts: []Host{{Name: "h", Items: []Item{{Key: "r", Discovery: d}}}}}
+	if _, err := c.Compile(); err == nil {
+		t.Fatal("accepted cyclic discovery definition")
 	}
 }

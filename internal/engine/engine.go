@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"crypto/sha256"
-
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -21,88 +21,18 @@ import (
 	"zabbix-proxy/internal/store"
 )
 
-type compiledVersion struct {
-	revision int64
-	hash     string
-	plan     *executionPlan
-	snapshot *config.Snapshot
-	jsKeys   []string
-}
 type Engine struct {
-	javascript [4]*native.JavaScriptRuntime
-	Store      *store.Store
-	eventClock func() time.Time
-	mu         sync.Mutex
-	versions   [2]compiledVersion
+	javascript   [4]*native.JavaScriptRuntime
+	Store        *store.Store
+	eventClock   func() time.Time
+	mu           sync.Mutex
+	versions     [16]compiledVersion
+	publishMu    sync.Mutex
+	lastEviction atomic.Int64
 }
 
 func Validate(s *config.Snapshot) error { _, err := buildPlan(s); return err }
-func (e *Engine) compiled(s *config.Snapshot) (*executionPlan, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.compileLocked(s)
-}
-func (e *Engine) compileLocked(s *config.Snapshot) (*executionPlan, error) {
-	for i, v := range e.versions {
-		if v.plan != nil && v.revision == s.Revision && v.hash == s.Hash {
-			if i == 1 {
-				e.versions[0], e.versions[1] = e.versions[1], e.versions[0]
-			}
-			return v.plan, nil
-		}
-	}
-	p, err := buildPlan(s)
-	if err != nil {
-		return nil, err
-	}
-	e.versions[1] = e.versions[0]
-	e.versions[0] = compiledVersion{revision: s.Revision, hash: s.Hash, plan: p}
-	var keys []string
-	for _, h := range s.Hosts {
-		for _, it := range h.Items {
-			for index, step := range it.Preprocessing {
-				if step.Type == "JAVASCRIPT" {
-					keys = append(keys, fmt.Sprintf("%d:%d", it.ID, index))
-				}
-			}
-		}
-	}
-	e.versions[0].jsKeys = keys
-	for _, worker := range e.javascript {
-		if worker != nil {
-			worker.Prune(append(append([]string(nil), keys...), e.versions[1].jsKeys...))
-		}
-	}
-	return p, nil
-}
 
-func (e *Engine) processingPlan(ctx context.Context, revision int64) (*config.Snapshot, *executionPlan, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for i, v := range e.versions {
-		if v.snapshot != nil && v.revision == revision {
-			if i == 1 {
-				e.versions[0], e.versions[1] = e.versions[1], e.versions[0]
-			}
-			return v.snapshot, v.plan, nil
-		}
-	}
-	snap, err := e.Store.Snapshot(ctx, revision)
-	if err != nil {
-		return nil, nil, err
-	}
-	plan, err := e.compileLocked(snap)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Cache only the private detached copy read from WAL, never a caller-owned
-	// snapshot passed to scheduling or validation. Published revisions are immutable.
-	e.versions[0].snapshot = snap
-	return snap, plan, nil
-}
 func (e *Engine) Schedule(ctx context.Context, snap *config.Snapshot, clock int64) error {
 	p, err := e.compiled(snap)
 	if err != nil {
@@ -162,10 +92,10 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 	ctx = context.WithValue(ctx, executionPlanKey{}, plan)
 	r := store.Result{State: map[string]string{}}
 	if in.Kind == "host-object" {
-		return e.hostObject(ctx, snap, in)
+		return e.hostObject(ctx, snap, in, plan.lookup.hosts[in.Host])
 	}
 	if in.Kind == "manual-close" {
-		return e.closeProblem(ctx, snap, in, r)
+		return e.closeProblem(ctx, plan.lookup.hosts[in.Host], in, r)
 	}
 	timer := in.Kind == "timer" || in.Kind == "" && in.Value.Key == "__proxy_timer__" && in.Value.Value == nil
 	target, ok := plan.targets[in.ItemID]
@@ -174,7 +104,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 	}
 	h := &snap.Hosts[target.host]
 	it := &h.Items[target.item]
-	if snap.HostObjects != nil && config.Active(snap.HostObjects.Enabled) && (it.Mode == "active" || it.Mode == "passive") {
+	if !timer && snap.HostObjects != nil && config.Active(snap.HostObjects.Enabled) && (it.Mode == "active" || it.Mode == "passive") {
 		if err := e.observeHost(ctx, in, *it, &r); err != nil {
 			return r, err
 		}
@@ -189,8 +119,8 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		return e.readState(ctx, k)
 	}
 	var discoveryGraph *config.Snapshot
-	var process func(config.Item, string, string) error
-	process = func(item config.Item, raw, problem string) error {
+	var process func(config.Item, string, string, *parsedPayload) error
+	process = func(item config.Item, raw, problem string, cache *parsedPayload) error {
 		if !config.Active(item.Enabled) {
 			return nil
 		}
@@ -207,7 +137,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		}
 		if problem == "" && !discard {
 			ranPreprocessing = true
-			value, discard, err = preprocessPipelineWithJS(ctx, item, value, in.Value.Clock, in.Value.NS, get, r.State, true, nil, e.scriptRuntime(item))
+			value, discard, err = preprocessPipelineWithJS(ctx, item, value, in.Value.Clock, in.Value.NS, get, r.State, true, nil, e.scriptRuntime(item), cache)
 			if err != nil {
 				problem = err.Error()
 			}
@@ -319,8 +249,15 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			return err
 		}
 		r.Outputs = append(r.Outputs, o)
-		for _, dep := range plan.dependents[item.ID] {
-			if err := process(dep, value, ""); err != nil {
+		deps := plan.dependents[item.ID]
+		if cache == nil || value != cache.raw {
+			cache = nil
+			if len(deps) > 1 {
+				cache = &parsedPayload{raw: value}
+			}
+		}
+		for _, dep := range deps {
+			if err := process(dep, value, "", cache); err != nil {
 				return err
 			}
 		}
@@ -339,7 +276,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		} else {
 			raw = valueString(value)
 		}
-		if err := process(*it, raw, problem); err != nil {
+		if err := process(*it, raw, problem, nil); err != nil {
 			return r, err
 		}
 	}
@@ -351,7 +288,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if in.Value.State != 0 {
 			problem = *in.Value.Value
 		}
-		if err := process(*it, *in.Value.Value, problem); err != nil {
+		if err := process(*it, *in.Value.Value, problem, nil); err != nil {
 			return r, err
 		}
 	}
@@ -364,13 +301,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if retired {
 			continue
 		}
-		var owner *config.Host
-		for i := range snap.Hosts {
-			if snap.Hosts[i].Name == tp.host {
-				owner = &snap.Hosts[i]
-				break
-			}
-		}
+		owner := &snap.Hosts[tp.ownerHostIdx]
 		if len(tp.trendWindows) > 0 {
 			if !timer {
 				continue
@@ -418,7 +349,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			return r, err
 		}
 	}
-	if err := e.correlate(ctx, snap, in, &r); err != nil {
+	if err := e.correlate(ctx, snap, in, &r, plan); err != nil {
 		return r, err
 	}
 	retained := r.History[:0]
@@ -514,16 +445,6 @@ func event(in *store.Input, h *config.Host, it config.Item, kind, status, messag
 	return out, err
 }
 
-type triggerState struct {
-	Unknown      bool
-	Problem      bool
-	ExpressionOK bool `json:",omitempty"`
-	Fault        string
-	Faults       []string               `json:",omitempty"`
-	FaultTags    map[string]config.Tags `json:",omitempty"`
-	FaultNames   map[string]string      `json:",omitempty"`
-}
-
 func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result) error {
 	t := tp.trigger
 	tree := tp.expression
@@ -542,6 +463,15 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		prev.ExpressionOK = true
 		prev.Problem = true
 	}
+	// Newly written states already meet both bounds. Migrate oversized
+	// states from older revisions even when the expression stays unchanged.
+	if len(prev.Faults) > maxOpenFaults || len(raw) > maxFaultBytes {
+		if n := prev.trimFaults(0); n > 0 {
+			e.warnEviction(t.ID, n)
+			b, _ := json.Marshal(prev)
+			r.State[key] = string(b)
+		}
+	}
 	markKnown := func() {
 		if prev.Unknown {
 			prev.Unknown = false
@@ -559,8 +489,11 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		}
 		return e.function(ctx, s, h, in, r, fn, args)
 	}
+	if len(tp.functionSlots[0])+len(tp.functionSlots[1]) != 0 {
+		call = memoizeExpressionCalls(call)
+	}
 	v := tree.eval(call)
-	if !v.known || v.str || math.IsNaN(v.n) || math.IsInf(v.n, 0) {
+	if !v.known || v.str || v.vector || !finiteFloat(v.n) {
 		prev.Unknown = true
 		b, _ := json.Marshal(prev)
 		r.State[key] = string(b)
@@ -593,15 +526,15 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		state.Faults = []string{prev.Fault}
 	}
 	id := stable(strconv.FormatInt(in.ID, 10), h.Name, t.ID, fmt.Sprint(problem))
-	values, err := e.eventValues(ctx, s, h, tp, in, r, id)
+	values, err := e.eventValues(ctx, s, h, tp, in, r, call)
 	if err != nil {
 		return err
 	}
-	t.Tags, err = e.eventTags(s, h, tp, values)
+	t.Tags, err = e.eventTags(h, tp, values)
 	if err != nil {
 		return err
 	}
-	t.EventName, err = e.eventName(ctx, s, h, tp, in, r, values)
+	t.EventName, err = e.eventName(h, tp, values, call)
 	if err != nil {
 		return err
 	}
@@ -617,6 +550,9 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		}
 		state.FaultNames[id] = t.EventName
 	}
+	if n := state.trimFaults(faultSize(t.EventName, t.Tags) + len(t.Expression) + len(h.Name)); n > 0 {
+		e.warnEviction(t.ID, n)
+	}
 	if problem {
 		o, err := triggerOutput(h, t, id, state.Fault, true, in.Value.Clock*1e9+in.Value.NS, "")
 		if err != nil {
@@ -624,19 +560,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		}
 		r.Outputs = append(r.Outputs, o)
 		if len(s.Correlations) > 0 {
-			groups := append([]string(nil), h.Groups...)
-			for _, ref := range tp.eventRefs {
-				owner, _, ok := strings.Cut(strings.TrimPrefix(ref, "/"), "/")
-				if !ok {
-					continue
-				}
-				for _, host := range s.Hosts {
-					if host.Name == owner {
-						groups = append(groups, host.Groups...)
-					}
-				}
-			}
-			r.ProblemEvents = append(r.ProblemEvents, store.ProblemEvent{Host: h.Name, Trigger: t, Fault: id, Groups: groups})
+			r.ProblemEvents = append(r.ProblemEvents, store.ProblemEvent{Host: h.Name, Trigger: t, Fault: id, Groups: tp.groups})
 		}
 	} else {
 		remaining := []string{}
@@ -705,6 +629,7 @@ func discoveryRecoveryOutputs(clock int64, triggers []store.RetiredTrigger) ([]s
 				return nil, err
 			}
 		}
+		state.trimFaults(len(retired.Trigger.Expression) + len(retired.Host.Name) + 512)
 		if state.Problem || len(state.Faults) > 0 {
 			faults := state.Faults
 			if len(faults) == 0 {

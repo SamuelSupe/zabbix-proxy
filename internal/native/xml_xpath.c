@@ -1,6 +1,7 @@
 #include "native.h"
 #include <libxml/parser.h>
 #include <libxml/xmlIO.h>
+#include <libxml/xmlreader.h>
 #include <libxml/xpath.h>
 #include <math.h>
 #include <pthread.h>
@@ -42,6 +43,28 @@ static char *xpath_nodes(xmlDocPtr document,xmlNodeSetPtr nodes) {
  char *out=failed?NULL:strdup(content?(const char*)content:"");
  xmlBufferFree(result);
  return out;
+}
+
+// Use libxml's streaming reader so XPath keeps the DOM parser's encoding support.
+const char *zxml_check(const char *value,int size) {
+ pthread_once(&xml_init,xmlInitParser);
+ xmlTextReaderPtr reader=xmlReaderForMemory(value,size,"input.xml",NULL,XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING);
+ if(!reader)return "invalid XML";
+ const char *error=NULL;
+ int nodes=0,tokens=0,status;
+ while((status=xmlTextReaderRead(reader))==1){
+  int type=xmlTextReaderNodeType(reader);
+  if(type==XML_READER_TYPE_DOCUMENT_TYPE){error="DTD is not permitted";break;}
+  if(type==XML_READER_TYPE_ELEMENT){
+   nodes++;
+   if(xmlTextReaderIsEmptyElement(reader))tokens++;
+   if(nodes>100000||xmlTextReaderDepth(reader)>=256){error="XML complexity limit exceeded";break;}
+  }
+  if(++tokens>500000){error="XML complexity limit exceeded";break;}
+ }
+ if(status<0)error="invalid XML";
+ xmlFreeTextReader(reader);
+ return error;
 }
 
 char *zxpath(const char *value,int size,const char *path,int *empty,char **error) {

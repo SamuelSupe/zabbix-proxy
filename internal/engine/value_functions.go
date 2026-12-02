@@ -42,6 +42,9 @@ func evaluateValueFunction(name string, values []val) val {
 		if len(values) == 0 || !values[0].vector {
 			return val{}
 		}
+		if len(values) == 1 {
+			return unum(uint64(len(values[0].vec)))
+		}
 		samples := make([]store.Sample, len(values[0].vec))
 		for i, v := range values[0].vec {
 			kind := "float"
@@ -63,9 +66,6 @@ func evaluateValueFunction(name string, values []val) val {
 		return unum(uint64(n))
 	}
 	if len(values) == 1 && values[0].vector {
-		if name == "count" {
-			return unum(uint64(len(values[0].vec)))
-		}
 		values = values[0].vec
 	}
 	if len(values) == 0 {

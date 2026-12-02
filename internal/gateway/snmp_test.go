@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,12 +49,21 @@ func snmpReceiver(t *testing.T, hosts []config.Host, max int) (*Gateway, func())
 	stop := startSNMPReceiver(t, g)
 	return g, stop
 }
+func runTrapFixture(parent context.Context, g *Gateway, run func(context.Context, *trapPeerCache) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	var peers trapPeerCache
+	var workers sync.WaitGroup
+	workers.Go(func() { g.resolveTrapPeers(ctx, &peers) })
+	defer func() { cancel(); workers.Wait() }()
+	return run(ctx, &peers)
+}
+
 func startSNMPReceiver(t *testing.T, g *Gateway) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	before, _ := g.Store.State(ctx, "snmp:engine:boots")
-	go func() { done <- g.receiveSNMPTraps(ctx) }()
+	go func() { done <- runTrapFixture(ctx, g, g.receiveSNMPTraps) }()
 	waitConfiguration(t, func() bool {
 		raw, e := g.Store.State(ctx, "snmp:engine:boots")
 		return e == nil && raw != "" && raw != before
@@ -254,14 +264,14 @@ func TestTrapFileCursorAndRenameRotation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
 	waitConfiguration(t, func() bool { status, _ := g.Store.Status(ctx); return status["inbox"] == 1 })
 	cancel()
 	if e := <-done; e != nil {
 		t.Fatal(e)
 	}
 	ctx, cancel = context.WithCancel(context.Background())
-	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
 	if e := os.Rename(path, path+".1"); e != nil {
 		t.Fatal(e)
 	}
@@ -284,7 +294,7 @@ func TestTrapFileDrainsRenamedHandleAndSkipsIncompleteTail(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -378,7 +388,7 @@ func TestNativeSNMPTrapComparison(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -407,7 +417,7 @@ func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
 	read := func(count int64) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
-		go func() { done <- g.readSNMPTrapFile(ctx) }()
+		go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
 		defer func() {
 			cancel()
 			if err := <-done; err != nil {
@@ -519,7 +529,7 @@ func TestTrapReaderResumesAtNextHeader(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- g.readSNMPTrapFile(ctx) }()
+	go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
 	waitConfiguration(t, func() bool { st, _ := g.Store.Status(ctx); return st["inbox"] == 1 })
 	cancel()
 	if err := <-done; err != nil {
@@ -528,5 +538,102 @@ func TestTrapReaderResumesAtNextHeader(t *testing.T) {
 	in, err := g.Store.Next(t.Context())
 	if err != nil || !strings.HasSuffix(*in.Value.Value, "valid") {
 		t.Fatal(in, err)
+	}
+}
+
+func TestTrapFileDateRotationSkipsHistoricalArchive(t *testing.T) {
+	g, stop := snmpReceiver(t, []config.Host{trapHost("file", config.SNMPInterface{Version: "2c", Community: "fixture"})}, 100)
+	stop()
+	path := filepath.Join(t.TempDir(), "snmptrapd.log")
+	g.Config.SNMPTraps.File = path
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte("ZBXTRAP 127.0.0.1\nlinkDown "+body+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(path+".20261201", "history")
+	write(path, "first")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- runTrapFixture(ctx, g, g.readSNMPTrapFile) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Second):
+			t.Error("trap reader did not stop")
+		}
+	}()
+	waitValue := func(want string) {
+		t.Helper()
+		waitConfiguration(t, func() bool {
+			in, err := g.Store.Next(ctx)
+			if err == store.ErrEmpty {
+				return false
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasSuffix(*in.Value.Value, want) {
+				t.Fatalf("received %q, want %q", *in.Value.Value, want)
+			}
+			if err := g.Store.Commit(ctx, in, store.Result{}); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		})
+	}
+	waitValue("first")
+	if err := os.Rename(path, path+".20261202"); err != nil {
+		t.Fatal(err)
+	}
+	write(path, "active")
+	waitValue("active")
+	for _, suffix := range []string{".00", ".01", ".1001", ".20261202", ".20261202153000"} {
+		next, err := nextTrapFile(ctx, path, path+suffix)
+		if err != nil || next != path {
+			t.Fatal(suffix, next, err)
+		}
+	}
+}
+
+func TestTrapPeerRetainsLastSuccessfulResolution(t *testing.T) {
+	var peers sync.Map
+	ip := net.IPv4(192, 0, 2, 1)
+	iface := config.SNMPInterface{Address: "router.example:161"}
+	for _, failure := range []bool{false, true} {
+		refreshTrapAddress(t.Context(), &peers, "router.example", func(context.Context, string, string) ([]net.IP, error) {
+			if failure {
+				return nil, context.DeadlineExceeded
+			}
+			return []net.IP{ip}, nil
+		})
+		if !trapFilePeer(iface, ip.String(), &peers) || !trapPeer(iface, ip, &peers) {
+			t.Fatal("lost cached trap route", failure)
+		}
+	}
+}
+
+func TestTrapHeaderScanAcrossLongPartialLine(t *testing.T) {
+	var scan trapHeaderScan
+	b := []byte("stamp ZBXTRAP 127.0.0.1\n")
+	for range 40 {
+		if h := scan.find(b); len(h) != 1 {
+			t.Fatal("lost first header", h)
+		}
+		b = append(b, strings.Repeat("x", 8192)...)
+	}
+	b = append(b, "\npartial ZBX"...)
+	if h := scan.find(b); len(h) != 1 {
+		t.Fatal(h)
+	}
+	b = append(b, "TRAP localhost\nbody\n"...)
+	h := scan.find(b)
+	if len(h) != 2 || string(b[h[1][2]:h[1][3]]) != "localhost" {
+		t.Fatal("split header not found", h)
 	}
 }

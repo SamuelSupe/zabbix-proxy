@@ -24,21 +24,33 @@ type jsonSelector struct {
 	wildcard, recursive, slice bool
 	start, end                 *int
 	filter                     *jsonFilter
+	function                   string
+	suffix                     bool
 }
 
 func jsonPath(value, path string) (string, error) {
 	if !strings.HasPrefix(path, "$") {
 		return "", fmt.Errorf("JSONPath must start with $")
 	}
+	root, err := decodeJSON(value)
+	if err != nil {
+		return "", err
+	}
+	return selectedJSONText(root, path)
+}
+func decodeJSON(value string) (any, error) {
 	var root any
 	d := json.NewDecoder(strings.NewReader(value))
 	d.UseNumber()
 	if err := d.Decode(&root); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
-		return "", fmt.Errorf("JSON contains trailing data")
+		return nil, fmt.Errorf("JSON contains trailing data")
 	}
+	return root, nil
+}
+func selectedJSONText(root any, path string) (string, error) {
 	v, found, err := selectJSON(root, root, path, false)
 	if err != nil {
 		return "", err
@@ -52,37 +64,40 @@ func jsonPath(value, path string) (string, error) {
 // Filter operands use definite paths. Missing properties remain missing instead
 // of becoming a JSON string that could accidentally compare as a scalar.
 func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, error) {
+	steps, err := parseJSONPath(path, definiteOnly)
+	if err != nil {
+		return nil, false, err
+	}
+	if path[0] == '@' {
+		return runJSONPath(root, current, steps)
+	}
+	return runJSONPath(root, root, steps)
+}
+func parseJSONPath(path string, definiteOnly bool) ([]jsonSelector, error) {
+	var steps []jsonSelector
 	if len(path) > 65536 {
-		return nil, false, fmt.Errorf("JSONPath length limit exceeded")
+		return nil, fmt.Errorf("JSONPath length limit exceeded")
 	}
 	if path == "" || path[0] != '$' && path[0] != '@' {
-		return nil, false, fmt.Errorf("JSONPath must start with $")
+		return nil, fmt.Errorf("JSONPath must start with $")
 	}
-	initial := root
-	if path[0] == '@' {
-		initial = current
-	}
-	matches := []jsonMatch{{value: initial}}
-	indefinite := false
 	path = path[1:]
 	segments := 0
 	functions := false
 	for path != "" {
 		segments++
 		if segments > 128 {
-			return nil, false, fmt.Errorf("JSONPath segment limit exceeded")
+			return nil, fmt.Errorf("JSONPath segment limit exceeded")
 		}
 		if path[0] == '~' {
-			if definiteOnly || functions || len(matches) == 0 {
-				return nil, false, fmt.Errorf("invalid JSONPath name suffix")
+			if definiteOnly || functions {
+				return nil, fmt.Errorf("invalid JSONPath name suffix")
 			}
-			for i := range matches {
-				matches[i].value = matches[i].name
-			}
+			steps = append(steps, jsonSelector{suffix: true})
 			path = path[1:]
 			functions = true
 			if path != "" && path[0] != '.' {
-				return nil, false, fmt.Errorf("only functions may follow JSONPath name suffix")
+				return nil, fmt.Errorf("only functions may follow JSONPath name suffix")
 			}
 			continue
 		}
@@ -95,34 +110,37 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 			}
 		}
 		if path == "" {
-			return nil, false, fmt.Errorf("empty JSONPath segment")
+			return nil, fmt.Errorf("empty JSONPath segment")
 		}
 		if path[0] == '[' {
 			end, err := jsonBracketEnd(path)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			part := strings.TrimSpace(path[1:end])
 			path = path[end+1:]
 			switch {
 			case strings.HasPrefix(part, "?(") && strings.HasSuffix(part, ")"):
+				if definiteOnly {
+					return nil, fmt.Errorf("JSONPath filter operands must be definite")
+				}
 				selector.filter, err = parseJSONFilter(part[2 : len(part)-1])
 				if err != nil {
-					return nil, false, err
+					return nil, err
 				}
 			case part == "*":
 				selector.wildcard = true
 			case strings.Contains(part, ":") && !strings.HasPrefix(part, "'") && !strings.HasPrefix(part, "\""):
 				parts := strings.Split(part, ":")
 				if len(parts) != 2 {
-					return nil, false, fmt.Errorf("JSONPath range requires start:end")
+					return nil, fmt.Errorf("JSONPath range requires start:end")
 				}
 				selector.slice = true
 				for i, p := range parts {
 					if p = strings.TrimSpace(p); p != "" {
 						n, e := strconv.Atoi(p)
 						if e != nil {
-							return nil, false, e
+							return nil, e
 						}
 						if i == 0 {
 							selector.start = &n
@@ -133,14 +151,14 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 				}
 			default:
 				if part == "" {
-					return nil, false, fmt.Errorf("empty JSONPath selector")
+					return nil, fmt.Errorf("empty JSONPath selector")
 				}
 				for part != "" {
 					part = strings.TrimSpace(part)
 					if part[0] == '\'' || part[0] == '"' {
 						name, n, e := jsonQuoted(part)
 						if e != nil {
-							return nil, false, e
+							return nil, e
 						}
 						selector.names = append(selector.names, name)
 						part = strings.TrimSpace(part[n:])
@@ -148,7 +166,7 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 						token, rest, found := strings.Cut(part, ",")
 						n, e := strconv.Atoi(strings.TrimSpace(token))
 						if e != nil {
-							return nil, false, fmt.Errorf("invalid JSONPath index %s", token)
+							return nil, fmt.Errorf("invalid JSONPath index %s", token)
 						}
 						selector.indexes = append(selector.indexes, n)
 						part = ""
@@ -158,16 +176,16 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 					}
 					if part != "" {
 						if part[0] != ',' {
-							return nil, false, fmt.Errorf("invalid JSONPath union")
+							return nil, fmt.Errorf("invalid JSONPath union")
 						}
 						part = strings.TrimSpace(part[1:])
 						if part == "" {
-							return nil, false, fmt.Errorf("empty JSONPath selector")
+							return nil, fmt.Errorf("empty JSONPath selector")
 						}
 					}
 				}
 				if len(selector.names) > 0 && len(selector.indexes) > 0 {
-					return nil, false, fmt.Errorf("mixed JSONPath union")
+					return nil, fmt.Errorf("mixed JSONPath union")
 				}
 			}
 		} else {
@@ -179,35 +197,29 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 			path = path[n:]
 			if open := strings.IndexByte(name, '('); open >= 0 {
 				if definiteOnly || selector.recursive || !strings.HasSuffix(name, ")") || strings.TrimSpace(name[open+1:len(name)-1]) != "" {
-					return nil, false, fmt.Errorf("invalid JSONPath function")
+					return nil, fmt.Errorf("invalid JSONPath function")
 				}
 				name = strings.TrimSpace(name[:open])
-				var values []any
-				for _, m := range matches {
-					values = append(values, m.value)
+				if name == "" {
+					return nil, fmt.Errorf("empty JSONPath function")
 				}
-				result, e := jsonPathFunction(name, values, indefinite)
-				if e != nil {
-					return nil, false, e
-				}
-				matches = []jsonMatch{{value: result}}
-				indefinite = false
+				steps = append(steps, jsonSelector{function: name})
 				functions = true
 				continue
 			}
 			if functions {
-				return nil, false, fmt.Errorf("only functions may follow JSONPath function")
+				return nil, fmt.Errorf("only functions may follow JSONPath function")
 			}
 			if name == "*" {
 				selector.wildcard = true
 			} else if name != "" {
 				selector.names = []string{name}
 			} else {
-				return nil, false, fmt.Errorf("empty JSONPath selector")
+				return nil, fmt.Errorf("empty JSONPath selector")
 			}
 		}
 		if functions {
-			return nil, false, fmt.Errorf("only functions may follow JSONPath function")
+			return nil, fmt.Errorf("only functions may follow JSONPath function")
 		}
 		slices.Sort(selector.names)
 		selector.names = slices.Compact(selector.names)
@@ -215,68 +227,155 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 		selector.indexes = slices.Compact(selector.indexes)
 		many := selector.wildcard || selector.recursive || selector.slice || selector.filter != nil || len(selector.names)+len(selector.indexes) > 1
 		if definiteOnly && many {
-			return nil, false, fmt.Errorf("JSONPath filter operands must be definite")
+			return nil, fmt.Errorf("JSONPath filter operands must be definite")
 		}
-		indefinite = indefinite || many
+		steps = append(steps, selector)
+	}
+	return steps, nil
+}
+
+const maxJSONPathMatches = 100000
+const maxJSONPathVisits = 1000000
+
+func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
+	matches := []jsonMatch{{value: current}}
+	visited, matched := 0, 0
+	indefinite := false
+	for _, sel := range steps {
+		if sel.suffix {
+			if len(matches) == 0 {
+				return nil, false, fmt.Errorf("invalid JSONPath name suffix")
+			}
+			for i := range matches {
+				matches[i].value = matches[i].name
+			}
+			continue
+		}
+		if sel.function != "" {
+			values := make([]any, len(matches))
+			for i, m := range matches {
+				values[i] = m.value
+			}
+			v, err := jsonPathFunction(sel.function, values, indefinite)
+			if err != nil {
+				return nil, false, err
+			}
+			matches = []jsonMatch{{value: v}}
+			indefinite = false
+			continue
+		}
+		indefinite = indefinite || sel.wildcard || sel.recursive || sel.filter != nil || sel.slice || len(sel.names)+len(sel.indexes) > 1
 		var next []jsonMatch
-		visited := 0
-		var apply func(jsonMatch, int) error
-		apply = func(m jsonMatch, depth int) error {
-			visited++
-			if visited > 1000000 || depth > 128 {
+		appendMatch := func(child jsonMatch) error {
+			matched++
+			if matched > maxJSONPathMatches {
+				return fmt.Errorf("JSONPath match limit exceeded")
+			}
+			next = append(next, child)
+			return nil
+		}
+		var apply func(any, int) error
+		apply = func(value any, depth int) error {
+			if depth > 128 {
+				return fmt.Errorf("JSONPath traversal depth exceeded")
+			}
+			var keys []string
+			object, isObject := value.(map[string]any)
+			array, _ := value.([]any)
+			iterate := sel.wildcard || sel.filter != nil || sel.recursive
+			n := len(sel.names) + len(sel.indexes)
+			start, end := 0, len(array)
+			if sel.slice {
+				if sel.start != nil {
+					start = boundedIndex(*sel.start, len(array))
+				}
+				if sel.end != nil {
+					end = boundedIndex(*sel.end, len(array))
+				}
+				n = max(0, end-start)
+			}
+			if iterate {
+				n += len(object) + len(array)
+			}
+			visited += max(1, n)
+			if visited > maxJSONPathVisits {
 				return fmt.Errorf("JSONPath traversal limit exceeded")
 			}
-			children := jsonChildren(m.value)
-			for _, child := range children {
-				match := selector.wildcard
-				for _, name := range selector.names {
-					if _, ok := m.value.(map[string]any); ok && child.name == name {
-						match = true
-					}
+			if sel.wildcard && len(object)+len(array) > maxJSONPathMatches-matched {
+				return fmt.Errorf("JSONPath match limit exceeded")
+			}
+			if iterate && isObject {
+				keys = make([]string, 0, len(object))
+				for k := range object {
+					keys = append(keys, k)
 				}
-				if a, ok := m.value.([]any); ok {
-					index, _ := strconv.Atoi(child.name)
-					for _, wanted := range selector.indexes {
-						if wanted < 0 {
-							wanted += len(a)
-						}
-						if wanted == index {
-							match = true
-						}
-					}
-					if selector.slice {
-						start, end := 0, len(a)
-						if selector.start != nil {
-							start = *selector.start
-						}
-						if selector.end != nil {
-							end = *selector.end
-						}
-						if start < 0 {
-							start += len(a)
-						}
-						if end < 0 {
-							end += len(a)
-						}
-						if index >= start && index < end {
-							match = true
+				sort.Strings(keys)
+			}
+			if sel.wildcard || sel.filter != nil {
+				accept := func(m jsonMatch) error {
+					if sel.filter != nil {
+						ok, err := sel.filter.matches(root, m.value, &visited)
+						if err != nil || !ok {
+							return err
 						}
 					}
+					return appendMatch(m)
 				}
-				if selector.filter != nil {
-					var err error
-					match, err = selector.filter.matches(root, child.value)
-					if err != nil {
+				for _, k := range keys {
+					if err := accept(jsonMatch{object[k], k}); err != nil {
 						return err
 					}
 				}
-				if match {
-					next = append(next, child)
+				for i, v := range array {
+					if err := accept(jsonMatch{v, strconv.Itoa(i)}); err != nil {
+						return err
+					}
+				}
+			} else if isObject {
+				for _, k := range sel.names {
+					if v, ok := object[k]; ok {
+						if err := appendMatch(jsonMatch{v, k}); err != nil {
+							return err
+						}
+					}
+				}
+			} else if sel.slice {
+				for i := start; i < end; i++ {
+					if err := appendMatch(jsonMatch{array[i], strconv.Itoa(i)}); err != nil {
+						return err
+					}
+				}
+			} else if len(array) > 0 {
+				indexes := sel.indexes
+				if len(indexes) > 1 && indexes[0] < 0 {
+					indexes = slices.Clone(indexes)
+					for i, k := range indexes {
+						if k < 0 {
+							indexes[i] += len(array)
+						}
+					}
+					slices.Sort(indexes)
+					indexes = slices.Compact(indexes)
+				}
+				for _, i := range indexes {
+					if len(sel.indexes) == 1 && i < 0 {
+						i += len(array)
+					}
+					if i >= 0 && i < len(array) {
+						if err := appendMatch(jsonMatch{array[i], strconv.Itoa(i)}); err != nil {
+							return err
+						}
+					}
 				}
 			}
-			if selector.recursive {
-				for _, child := range children {
-					if err := apply(child, depth+1); err != nil {
+			if sel.recursive {
+				for _, k := range keys {
+					if err := apply(object[k], depth+1); err != nil {
+						return err
+					}
+				}
+				for _, v := range array {
+					if err := apply(v, depth+1); err != nil {
 						return err
 					}
 				}
@@ -284,7 +383,7 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 			return nil
 		}
 		for _, m := range matches {
-			if err := apply(m, 0); err != nil {
+			if err := apply(m.value, 0); err != nil {
 				return nil, false, err
 			}
 		}
@@ -302,24 +401,11 @@ func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, e
 	}
 	return matches[0].value, true, nil
 }
-func jsonChildren(v any) []jsonMatch {
-	var children []jsonMatch
-	switch x := v.(type) {
-	case []any:
-		for i, v := range x {
-			children = append(children, jsonMatch{v, strconv.Itoa(i)})
-		}
-	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			children = append(children, jsonMatch{x[k], k})
-		}
+func boundedIndex(i, size int) int {
+	if i < 0 {
+		i += size
 	}
-	return children
+	return min(size, max(0, i))
 }
 func jsonBracketEnd(s string) (int, error) {
 	depth := 0
@@ -369,7 +455,13 @@ func jsonQuoted(s string) (string, int, error) {
 }
 func jsonText(v any) (string, error) {
 	if s, ok := v.(string); ok {
+		if len(s) > maxPreprocessBytes {
+			return "", fmt.Errorf("JSONPath output exceeds 32 MiB")
+		}
 		return s, nil
+	}
+	if jsonSize(v, maxPreprocessBytes) > maxPreprocessBytes {
+		return "", fmt.Errorf("JSONPath output exceeds 32 MiB")
 	}
 	b, err := json.Marshal(v)
 	return string(b), err

@@ -14,7 +14,7 @@ import (
 type Tags map[string][]string
 
 func (t Tags) Add(name, value string) {
-	if !t.Has(name, value) {
+	if name != "" && !t.Has(name, value) {
 		t[name] = append(t[name], value)
 		sort.Strings(t[name])
 	}
@@ -45,6 +45,9 @@ func (t Tags) Expand(expand func(string) (string, error)) (Tags, error) {
 		if err != nil {
 			return nil, err
 		}
+		if key == "" {
+			continue
+		}
 		for _, value := range values {
 			v, err := expand(value)
 			if err != nil {
@@ -66,8 +69,13 @@ func (t Tags) fields() map[string]any {
 	}
 	return out
 }
-func (t Tags) MarshalJSON() ([]byte, error) { return json.Marshal(t.fields()) }
-func (t Tags) MarshalYAML() (any, error)    { return t.fields(), nil }
+func (t Tags) MarshalJSON() ([]byte, error) {
+	if _, bad := t[""]; bad {
+		return nil, fmt.Errorf("tag name must not be empty")
+	}
+	return json.Marshal(t.fields())
+}
+func (t Tags) MarshalYAML() (any, error) { return t.fields(), nil }
 func (t *Tags) UnmarshalJSON(b []byte) error {
 	b = bytes.TrimSpace(b)
 	if bytes.Equal(b, []byte("null")) {
@@ -81,6 +89,9 @@ func (t *Tags) UnmarshalJSON(b []byte) error {
 			return err
 		}
 		for _, pair := range pairs {
+			if pair.Tag == "" {
+				return fmt.Errorf("tag name must not be empty")
+			}
 			out.Add(pair.Tag, pair.Value)
 		}
 	} else {
@@ -89,6 +100,9 @@ func (t *Tags) UnmarshalJSON(b []byte) error {
 			return err
 		}
 		for name, raw := range fields {
+			if name == "" {
+				return fmt.Errorf("tag name must not be empty")
+			}
 			var value string
 			if json.Unmarshal(raw, &value) == nil {
 				out.Add(name, value)
@@ -101,11 +115,6 @@ func (t *Tags) UnmarshalJSON(b []byte) error {
 			for _, value := range values {
 				out.Add(name, value)
 			}
-		}
-	}
-	for name := range out {
-		if name == "" {
-			return fmt.Errorf("tag name must not be empty")
 		}
 	}
 	*t = out
@@ -123,11 +132,17 @@ func (t *Tags) UnmarshalYAML(n *yaml.Node) error {
 			return err
 		}
 		for _, pair := range pairs {
+			if pair.Tag == "" {
+				return fmt.Errorf("tag name must not be empty")
+			}
 			out.Add(pair.Tag, pair.Value)
 		}
 	} else if n.Kind == yaml.MappingNode {
 		for i := 0; i < len(n.Content); i += 2 {
 			name, value := n.Content[i].Value, n.Content[i+1]
+			if name == "" {
+				return fmt.Errorf("tag name must not be empty")
+			}
 			if _, exists := out[name]; exists {
 				return fmt.Errorf("duplicate tag name in mapping; use a value array")
 			}
@@ -147,11 +162,6 @@ func (t *Tags) UnmarshalYAML(n *yaml.Node) error {
 		}
 	} else {
 		return fmt.Errorf("tags must be a mapping or name/value sequence")
-	}
-	for name := range out {
-		if name == "" {
-			return fmt.Errorf("tag name must not be empty")
-		}
 	}
 	*t = out
 	return nil

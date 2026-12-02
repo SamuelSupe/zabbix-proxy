@@ -6,7 +6,9 @@ import "fmt"
 // their discovered graph. First enrichment keeps the legacy name-based state.
 func alignHostIdentities(previous []Host, next *Snapshot, revision int64) error {
 	bySource, byName := map[string]int{}, map[string]int{}
+	identitiesInUse := make(map[string]bool, len(previous))
 	for i, h := range previous {
+		identitiesInUse[HostIdentity(h)] = true
 		if h.DiscoveryParent != 0 {
 			continue
 		}
@@ -61,13 +63,8 @@ func alignHostIdentities(previous []Host, next *Snapshot, revision int64) error 
 			}
 		}
 		if !found {
-			if h.StateIdentity == "" {
-				for _, old := range previous {
-					if HostIdentity(old) == h.Name {
-						h.StateIdentity = "host/" + digest([]byte(fmt.Sprintf("%d/%s/%s", revision, next.Hash, h.Name)))[:32]
-						break
-					}
-				}
+			if h.StateIdentity == "" && identitiesInUse[h.Name] {
+				h.StateIdentity = "host/" + digest([]byte(fmt.Sprintf("%d/%s/%s", revision, next.Hash, h.Name)))[:32]
 			}
 			continue
 		}
@@ -81,29 +78,7 @@ func alignHostIdentities(previous []Host, next *Snapshot, revision int64) error 
 			renames[old.Name] = h.Name
 		}
 		old.SourceID = h.SourceID
-		// Auto IDs are derived before the durable identity is restored. Preserve
-		// the same logical trigger's ID instead of opening replacement problems.
-		for j := range h.Triggers {
-			after := &h.Triggers[j]
-			for _, before := range old.Triggers {
-				nativeID := nativeObjectID(after.APISourceID, after.SourceID, "trigger")
-				priorID := nativeObjectID(before.APISourceID, before.SourceID, "trigger")
-				if nativeID != "" && priorID != "" {
-					if nativeID == priorID {
-						after.ID = before.ID
-						break
-					}
-					continue
-				}
-				sourceMatch := after.SourceID != "" && before.SourceID == after.SourceID
-				legacyID := before.AutoID || before.ID == digest([]byte(HostIdentity(*old) + "\x00" + before.Name))[:32]
-				legacyMatch := before.SourceID == "" && before.Name == after.Name && (after.AutoID && legacyID || before.ID == after.SourceID || legacyID && after.SourceID != "" && rebindReferences(before.Expression, map[string]string{old.Name: h.Name}) == after.Expression && rebindReferences(before.Recovery, map[string]string{old.Name: h.Name}) == after.Recovery)
-				if sourceMatch || legacyMatch {
-					after.ID = before.ID
-					break
-				}
-			}
-		}
+		alignTriggerIdentities(old, h)
 	}
 	if len(renames) > 0 {
 		for i := range previous {
@@ -122,4 +97,59 @@ func alignHostIdentities(previous []Host, next *Snapshot, revision int64) error 
 		identities[identity] = true
 	}
 	return nil
+}
+
+// Use the earliest matching prior declaration, including first enrichment of
+// legacy automatic IDs. Native IDs take precedence when present on both sides.
+func alignTriggerIdentities(old, next *Host) {
+	if len(old.Triggers) == 0 || len(next.Triggers) == 0 {
+		return
+	}
+	byNative := map[string]int{}
+	bySource, byLegacyName := map[string][]int{}, map[string][]int{}
+	for i, tr := range old.Triggers {
+		if id := nativeObjectID(tr.APISourceID, tr.SourceID, "trigger"); id != "" {
+			if _, exists := byNative[id]; !exists {
+				byNative[id] = i
+			}
+		}
+		if tr.SourceID != "" {
+			bySource[tr.SourceID] = append(bySource[tr.SourceID], i)
+		} else {
+			byLegacyName[tr.Name] = append(byLegacyName[tr.Name], i)
+		}
+	}
+	renames := map[string]string{old.Name: next.Name}
+	for i := range next.Triggers {
+		after := &next.Triggers[i]
+		native := nativeObjectID(after.APISourceID, after.SourceID, "trigger")
+		first, ok := byNative[native]
+		if !ok {
+			first = len(old.Triggers)
+		}
+		for _, j := range bySource[after.SourceID] {
+			before := old.Triggers[j]
+			if native == "" || nativeObjectID(before.APISourceID, before.SourceID, "trigger") == "" {
+				first = min(first, j)
+				break
+			}
+		}
+		for _, j := range byLegacyName[after.Name] {
+			if j >= first {
+				break
+			}
+			before := old.Triggers[j]
+			if native != "" && before.APISourceID != "" {
+				continue
+			}
+			legacy := before.AutoID || before.ID == digest([]byte(HostIdentity(*old) + "\x00" + before.Name))[:32]
+			if before.ID == after.SourceID || legacy && (after.AutoID || after.SourceID != "" && rebindReferences(before.Expression, renames) == after.Expression && rebindReferences(before.Recovery, renames) == after.Recovery) {
+				first = j
+				break
+			}
+		}
+		if first < len(old.Triggers) {
+			after.ID = old.Triggers[first].ID
+		}
+	}
 }

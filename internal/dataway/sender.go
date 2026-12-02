@@ -91,16 +91,23 @@ func ValidateToken(value string) (string, error) {
 	}
 	return token, nil
 }
+
+// CloseIdleConnections releases pooled HTTP connections after a sender or probe stops.
+func (s *Sender) CloseIdleConnections() { s.Client.CloseIdleConnections() }
+
 func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
+	defer s.CloseIdleConnections()
+	var ackErr error
 	defer func() {
 		// Cancellation can arrive inside a WAL operation as well as between
 		// batches. An interrupted commit leaves its data queued for restart.
-		if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
+		if ackErr == nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
 			runErr = nil
 		}
 	}()
 	current := s.target.Load()
 	maxBatch, limit := current.Batch, current.Batch
+	successes, rejections := 0, 0
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -111,6 +118,7 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			}
 			current = next
 			maxBatch, limit = current.Batch, current.Batch
+			successes, rejections = 0, 0
 		}
 		ready := s.Store.DeliveryChanged(category)
 		batch, err := s.Store.Batch(ctx, category, limit)
@@ -157,20 +165,36 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 		}
 		var pause time.Duration
 		splitLimit := 0
-		for _, response := range s.deliverBatches(ctx, current, category, batches) {
+		responses := s.deliverBatches(ctx, current, category, batches)
+		delivered := 0
+		// A canceled retry or quarantine must not skip a sibling's confirmed ACK.
+		for _, response := range responses {
+			if response.err == nil {
+				ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				err := s.Store.Delivered(ackCtx, response.batch.IDs)
+				cancel()
+				if err != nil {
+					ackErr = errors.Join(ackErr, err)
+				}
+				delivered++
+			}
+		}
+		if ackErr != nil {
+			return ackErr
+		}
+		rejected := false
+		for _, response := range responses {
+			if response.err == nil {
+				continue
+			}
 			batch, code, retry, err := response.batch, response.status, response.retry, response.err
 			if code == http.StatusUnauthorized || code == http.StatusForbidden {
 				current.invalidateToken()
 			}
-			if err == nil {
-				if err := s.Store.Delivered(ctx, batch.IDs); err != nil {
-					return err
-				}
-				continue
-			}
 			reason := err.Error()
 			slog.Warn("DataWay delivery deferred", "category", category, "status", code, "error", reason)
 			if code == 400 || code == 413 || code == 422 {
+				rejected = rejected || code == 400 || code == 422
 				if len(batch.IDs) > 1 {
 					reduced := (len(batch.IDs) + 1) / 2
 					if splitLimit == 0 || reduced < splitLimit {
@@ -196,9 +220,28 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			}
 			pause = max(pause, retry)
 		}
-		limit = maxBatch
-		if splitLimit > 0 {
-			limit = min(limit, splitLimit)
+		if delivered == len(responses) {
+			successes++
+			if successes >= 2 {
+				// Probe beyond a 413 ceiling after two clean rounds.
+				maxBatch += min(current.Batch-maxBatch, max(1, current.Batch/16))
+				successes = 0
+			}
+			limit += min(limit, maxBatch-limit)
+		} else {
+			successes = 0
+			if splitLimit > 0 {
+				limit = min(maxBatch, splitLimit)
+			}
+		}
+		if delivered == 0 && rejected {
+			rejections = min(6, rejections+1)
+			if rejections > 1 {
+				delay := (50 * time.Millisecond) << (rejections - 2)
+				pause = max(pause, min(500*time.Millisecond, delay))
+			}
+		} else {
+			rejections = 0
 		}
 		if pause != 0 {
 			timer := time.NewTimer(pause)
@@ -246,7 +289,7 @@ func (s *Sender) Send(ctx context.Context, category string, payload []byte) (int
 }
 
 func gzipBody(payload []byte) (*bytes.Buffer, error) {
-	body := new(bytes.Buffer)
+	body := bytes.NewBuffer(make([]byte, 0, min(len(payload), 64<<10)))
 	writer := gzipWriters.Get().(*gzip.Writer)
 	writer.Reset(body)
 	defer func() {

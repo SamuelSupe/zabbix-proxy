@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,7 +47,11 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 	seen := map[string]bool{}
 	claimedItems := map[int64]bool{}
 	seenTriggers := map[string]bool{}
-	hostRows := map[string]string{}
+	type nestedRow struct {
+		text string
+		size int
+	}
+	hostRows := map[string]nestedRow{}
 	var matchingHosts []config.Host
 	if len(rule.Discovery.Hosts) > 0 {
 		for _, prior := range existing {
@@ -60,7 +65,10 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		priorIDs[item.Key] = item.ID
 	}
 	priorTriggers := map[string]string{}
-	for _, tr := range h.Triggers {
+	triggersByID := map[string]*config.Trigger{}
+	for i := range h.Triggers {
+		tr := &h.Triggers[i]
+		triggersByID[tr.ID] = tr
 		if tr.DiscoveryParent != rule.ID {
 			continue
 		}
@@ -85,6 +93,23 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 	if len(rows) > 10000 {
 		return nil, fmt.Errorf("LLD row limit exceeded")
 	}
+	ordered := sortedOverrides(rule.Discovery)
+	paths := make(map[string]string, len(rule.Discovery.MacroPaths))
+	for macro, path := range rule.Discovery.MacroPaths {
+		var err error
+		paths[macro], err = config.ExpandLLD(path, rule.Discovery.Context, true, h.SemanticsVersion)
+		if err != nil {
+			return nil, err
+		}
+	}
+	appendNested := func(host, key, row string, rowBytes int) error {
+		expandedBytes += jsonSize(host, maxPreprocessBytes) + jsonSize(key, maxPreprocessBytes) + rowBytes + 64
+		if expandedBytes > maxPreprocessBytes {
+			return fmt.Errorf("LLD nested expansion resource limit exceeded")
+		}
+		d.Nested = append(d.Nested, store.NestedInput{Host: host, Key: key, Value: row, Clock: clock})
+		return nil
+	}
 	for _, row := range rows {
 		macros := map[string]string{}
 		for key, value := range rule.Discovery.Context {
@@ -107,21 +132,23 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			}
 		}
 		var rawRow string
-		rowJSON := func() string {
+		rawRowBytes := 0
+		rowJSON := func() (string, error) {
 			if rawRow == "" {
-				data, _ := json.Marshal(row)
-				rawRow = string(data)
+				v, err := jsonText(row)
+				if err != nil {
+					return "", err
+				}
+				rawRow = v
+				rawRowBytes = jsonSize(v, maxPreprocessBytes)
 			}
-			return rawRow
+			return rawRow, nil
 		}
-		for macro, path := range rule.Discovery.MacroPaths {
-			path, err := config.ExpandLLD(path, rule.Discovery.Context, true, h.SemanticsVersion)
-			if err != nil {
-				return nil, err
-			}
-			v, e := jsonPath(rowJSON(), path)
-			if e == nil {
-				macros[macro] = v
+		for macro, path := range paths {
+			if strings.HasPrefix(path, "$") {
+				if v, err := selectedJSONText(row, path); err == nil {
+					macros[macro] = v
+				}
 			}
 		}
 		for _, value := range macros {
@@ -141,7 +168,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		if !allowed {
 			continue
 		}
-		ops, warnings, err := rowOverrides(h, rule.Discovery, macros)
+		ops, warnings, err := rowOverrides(h, ordered, macros)
 		if err != nil {
 			return nil, err
 		}
@@ -160,15 +187,25 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 
 		suppressed := map[string]bool{}
 		rowStart := len(d.Items)
-		for _, prototype := range rule.Discovery.Prototypes {
-			b, _ := json.Marshal(prototype)
-			var it config.Item
-			json.Unmarshal(b, &it)
-
+		// A projection without a prior snapshot detaches the complete definition
+		// tree, including nested host prototypes and override operation slices.
+		definitions := config.Host{Items: rule.Discovery.Prototypes, Triggers: rule.Discovery.Triggers}
+		if len(definitions.Items)+len(definitions.Triggers) > 0 {
+			copy, _, err := config.ProjectConfiguration(nil, &config.Snapshot{Hosts: []config.Host{definitions}})
+			if err != nil {
+				return nil, err
+			}
+			definitions = copy.Hosts[0]
+		}
+		for i, it := range definitions.Items {
+			prototype := rule.Discovery.Prototypes[i]
 			it.DiscoveryKey = prototype.Key
 			it.DiscoveryMacros = macros
 			it.DiscoveryParent = rule.ID
 			it.Name = replace(it.Name)
+			if expansionError != nil {
+				return nil, expansionError
+			}
 			if err := overrideItem(&it, ops); err != nil {
 				return nil, err
 			}
@@ -243,20 +280,25 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if it.ValueType != "uint" && it.ValueType != "float" {
 				it.Trends = "0"
 			}
-			encoded, err := json.Marshal(it)
+			it.DiscoverySeen = clock
+			size, err := lldWireSize(&it)
 			if err != nil {
 				return nil, err
 			}
-			expandedBytes += len(encoded)
-			if len(encoded) > 1<<20 || expandedBytes > 32<<20 || len(d.Items) >= 10000 {
+			expandedBytes += size
+			if size > 1<<20 || expandedBytes > 32<<20 || len(d.Items) >= 10000 {
 				return nil, fmt.Errorf("LLD expansion resource limit exceeded")
 			}
-			it.DiscoveryParent = rule.ID
-			it.DiscoverySeen = clock
 			d.Items = append(d.Items, it)
 			discoveredIDs[it.Key] = it.ID
 			if it.Mode == "nested" && config.Active(it.Enabled) {
-				d.Nested = append(d.Nested, store.NestedInput{Host: h.Name, Key: it.Key, Value: rowJSON(), Clock: clock})
+				raw, err := rowJSON()
+				if err != nil {
+					return nil, err
+				}
+				if err = appendNested(h.Name, it.Key, raw, rawRowBytes); err != nil {
+					return nil, err
+				}
 			}
 		}
 		// Export order need not put masters before dependents. A colliding or
@@ -276,10 +318,8 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		}
 		var rowTriggers []config.Trigger
 		rowTriggerIDs := map[string]string{}
-		for _, proto := range rule.Discovery.Triggers {
-			b, _ := json.Marshal(proto)
-			var tr config.Trigger
-			json.Unmarshal(b, &tr)
+		for i, tr := range definitions.Triggers {
+			proto := rule.Discovery.Triggers[i]
 			tr.Name = replace(tr.Name)
 			tr.EventName = replace(tr.EventName)
 			if err := overrideTrigger(&tr, ops); err != nil {
@@ -291,7 +331,10 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if err := config.ExpandTriggerExpressions(&tr, func(text string) (string, error) { return config.ExpandLLD(text, macros, false, h.SemanticsVersion) }); err != nil {
 				return nil, err
 			}
-			tr.Tags, _ = tr.Tags.Expand(func(value string) (string, error) { return replace(value), expansionError })
+			tr.Tags, err = tr.Tags.Expand(func(value string) (string, error) { return replace(value), expansionError })
+			if err != nil {
+				return nil, err
+			}
 			if expansionError != nil {
 				return nil, expansionError
 			}
@@ -328,21 +371,20 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			binding := discoveryTriggerBindings(keys, h.Name, discoveredIDs)
 			if id := priorTriggers[config.TriggerPrototypeIdentity(proto)+"\x00"+binding]; id != "" {
 				tr.ID = id
-				for _, old := range h.Triggers {
-					if old.ID == id {
-						tr.Enabled = config.RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
-						tr.ManualEnabled = old.ManualEnabled
-						break
-					}
-				}
+				old := triggersByID[id]
+				tr.Enabled = config.RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
+				tr.ManualEnabled = old.ManualEnabled
 			}
 			if seenTriggers[tr.ID] {
 				return nil, fmt.Errorf("duplicate discovered trigger identity %s", tr.Name)
 			}
 			seenTriggers[tr.ID] = true
 			tr.DiscoveryParent = rule.ID
-			encoded, _ := json.Marshal(tr)
-			expandedBytes += len(encoded)
+			size, err := lldWireSize(&tr)
+			if err != nil {
+				return nil, err
+			}
+			expandedBytes += size
 			if len(rowTriggers)+len(d.Triggers) >= 10000 || expandedBytes > 32<<20 {
 				return nil, fmt.Errorf("LLD trigger expansion resource limit exceeded")
 			}
@@ -359,6 +401,9 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		d.Triggers = append(d.Triggers, rowTriggers...)
 		for _, prototype := range rule.Discovery.Hosts {
 			name := strings.TrimSpace(replace(prototype.Host.Name))
+			if expansionError != nil {
+				return nil, expansionError
+			}
 			if err := overrideHost(&prototype, ops, name); err != nil {
 				return nil, err
 			}
@@ -415,17 +460,43 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			for key, value := range macros {
 				child.DiscoveryMacros[key] = value
 			}
-			encoded, _ := json.Marshal(child)
-			expandedBytes += len(encoded)
+			size, err := lldWireSize(&child)
+			if err != nil {
+				return nil, err
+			}
+			expandedBytes += size
 			if len(d.Hosts) >= 10000 || expandedBytes > 32<<20 {
 				return nil, fmt.Errorf("LLD host expansion limit exceeded")
 			}
 			d.Hosts = append(d.Hosts, child)
-			hostRows[config.HostIdentity(child)] = rowJSON()
+			needsRow := func(it config.Item) bool { return it.Mode == "nested" && config.Active(it.Enabled) }
+			if slices.ContainsFunc(child.Items, needsRow) || slices.ContainsFunc(prior.Items, needsRow) {
+				raw, err := rowJSON()
+				if err != nil {
+					return nil, err
+				}
+				hostRows[config.HostIdentity(child)] = nestedRow{raw, rawRowBytes}
+			}
 		}
 
 	}
-	updates, errs := config.ReconcileDiscoveredHosts(existing, d.Hosts)
+	// Only same-rule identities and occupants of a requested name can
+	// participate in this rename set. Preserve their original relative order.
+	if len(d.Hosts) == 0 {
+		return d, nil
+	}
+	names := make(map[string]bool, len(d.Hosts))
+	for _, child := range d.Hosts {
+		names[child.Name] = true
+	}
+	var relevant []config.Host
+	for i := range existing {
+		old := &existing[i]
+		if names[old.Name] || old.DiscoveryOwner == h.Name && old.DiscoveryParent == rule.ID {
+			relevant = append(relevant, *old)
+		}
+	}
+	updates, errs := config.ReconcileDiscoveredHosts(relevant, d.Hosts)
 	for _, err := range errs {
 		d.Errors = append(d.Errors, err.Error())
 	}
@@ -435,7 +506,10 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		d.Hosts = append(d.Hosts, child)
 		for _, item := range child.Items {
 			if item.Mode == "nested" && config.Active(item.Enabled) && config.Active(child.Enabled) {
-				d.Nested = append(d.Nested, store.NestedInput{Host: child.Name, Key: item.Key, Value: hostRows[config.HostIdentity(child)], Clock: clock})
+				row := hostRows[config.HostIdentity(child)]
+				if err := appendNested(child.Name, item.Key, row.text, row.size); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -506,29 +580,30 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) (*confi
 			}
 		}
 	}
-	updates, errs := config.ReconcileDiscoveredHosts(candidate.Hosts, d.Hosts)
-	for _, err := range errs {
-		d.Errors = append(d.Errors, err.Error())
+	prior := map[string]int{}
+	if len(d.Hosts) > 0 {
+		for i, h := range snap.Hosts {
+			prior[config.HostIdentity(h)] = i
+		}
 	}
-	d.Hosts = nil
 	renames := map[string]string{}
 	updated := map[string]bool{}
-	for _, update := range updates {
-		updated[config.HostIdentity(update.Host)] = true
-		if update.Index < 0 {
-			candidate.Hosts = append(candidate.Hosts, update.Host)
+	for _, child := range d.Hosts {
+		index, found := prior[config.HostIdentity(child)]
+		updated[config.HostIdentity(child)] = true
+		if !found {
+			candidate.Hosts = append(candidate.Hosts, child)
 			changed = true
 		} else {
-			previous := candidate.Hosts[update.Index]
-			if previous.Name != update.Host.Name {
-				renames[previous.Name] = update.Host.Name
+			previous := candidate.Hosts[index]
+			if previous.Name != child.Name {
+				renames[previous.Name] = child.Name
 			}
-			if !reflect.DeepEqual(previous, update.Host) {
-				candidate.Hosts[update.Index] = update.Host
+			if !reflect.DeepEqual(previous, child) {
+				candidate.Hosts[index] = child
 				changed = true
 			}
 		}
-		d.Hosts = append(d.Hosts, update.Host)
 	}
 	if !changed {
 		return snap, nil
@@ -536,15 +611,11 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) (*confi
 	if len(renames) > 0 {
 		for i := range candidate.Hosts {
 			if !updated[config.HostIdentity(candidate.Hosts[i])] {
-				body, err := json.Marshal(candidate.Hosts[i])
+				copy, _, err := config.ProjectConfiguration(nil, &config.Snapshot{Hosts: candidate.Hosts[i : i+1]})
 				if err != nil {
 					return nil, err
 				}
-				var detached config.Host
-				if err := json.Unmarshal(body, &detached); err != nil {
-					return nil, err
-				}
-				candidate.Hosts[i] = detached
+				candidate.Hosts[i] = copy.Hosts[0]
 				config.RebindHostReferences(candidate.Hosts[i:i+1], renames)
 			}
 		}

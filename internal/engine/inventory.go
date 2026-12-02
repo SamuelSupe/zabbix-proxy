@@ -68,16 +68,16 @@ func (e *Engine) hostInventory(ctx context.Context, s *config.Snapshot, h *confi
 	if h.InventoryMode == "DISABLED" || h.InventoryMode == "" {
 		return out, nil
 	}
-	for _, field := range config.InventoryFields {
-		key := inventoryKey(s, h, field.Key)
-		stored, ok := r.State[key]
-		if !ok {
-			var err error
-			stored, err = e.readState(ctx, key)
-			if err != nil {
-				return nil, err
-			}
-		}
+	keys := make([]string, len(config.InventoryFields))
+	for i, field := range config.InventoryFields {
+		keys[i] = inventoryKey(s, h, field.Key)
+	}
+	values, err := e.stateValues(ctx, keys, r.State)
+	if err != nil {
+		return nil, err
+	}
+	for i, field := range config.InventoryFields {
+		stored := values[i]
 		value := h.Inventory[field.Key]
 		if stored != "" {
 			if err := json.Unmarshal([]byte(stored), &value); err != nil {

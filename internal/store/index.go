@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"sort"
 	"zabbix-proxy/internal/config"
 )
@@ -18,7 +19,9 @@ type admissionVersion struct {
 	snmpAvailability config.AgentAvailability
 	availability     config.AgentAvailability
 	revision         int64
-	hosts            map[string]admissionHost
+	hosts            map[string]*admissionHost
+	pollVersion      uint64
+	pollResult       map[string]PassiveAvailability
 	pollKeys         map[string]pollAvailabilityKey
 }
 
@@ -34,13 +37,8 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 	if _, ok := s.data.Snapshots[revision]; !ok {
 		return nil, ErrEmpty
 	}
-	for i, v := range s.admissions {
-		if v.hosts != nil && v.revision == revision {
-			if i == 1 {
-				s.admissions[0], s.admissions[1] = s.admissions[1], s.admissions[0]
-			}
-			return &s.admissions[0], nil
-		}
+	if view := s.admissions[revision]; view != nil {
+		return view, nil
 	}
 	var snap *config.Snapshot
 	var err error
@@ -52,9 +50,10 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := admissionVersion{snmpAvailability: snap.SNMPAvailability, availability: snap.AgentAvailability, revision: revision, hosts: map[string]admissionHost{}, pollKeys: map[string]pollAvailabilityKey{}}
+	v := admissionVersion{snmpAvailability: snap.SNMPAvailability, availability: snap.AgentAvailability, revision: revision, hosts: map[string]*admissionHost{}, pollKeys: map[string]pollAvailabilityKey{}}
 	for _, h := range snap.Hosts {
 		if !config.Active(h.Enabled) {
+			v.hosts[h.Name] = &admissionHost{agent: h}
 			continue
 		}
 		host := admissionHost{snmp: map[int64]config.SNMPInterface{}, snmpEpoch: map[string]int64{}, agent: h, agentEpoch: map[string]int64{}, passive: map[int64]config.AgentInterface{}, items: map[int64]string{}, keys: map[string]int64{}}
@@ -97,11 +96,21 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 				host.keys[it.OriginalKey] = it.ID
 			}
 		}
-		v.hosts[h.Name] = host
+		v.hosts[h.Name] = &host
 	}
-	s.admissions[1] = s.admissions[0]
-	s.admissions[0] = v
-	return &s.admissions[0], nil
+	if s.admissions == nil {
+		s.admissions = make(map[int64]*admissionVersion)
+	}
+	if revision == s.data.Revision || s.queuedRevisions[revision] > 0 || s.snapshotPins[revision] > 0 {
+		s.admissions[revision] = &v
+	}
+	return &v, nil
+}
+
+func (s *Store) evictAdmission(rev int64) {
+	if rev != s.data.Revision && s.queuedRevisions[rev] == 0 && s.snapshotPins[rev] == 0 {
+		delete(s.admissions, rev)
+	}
 }
 
 // These indexes are rebuilt from committed state, never a second persistence path.
@@ -109,9 +118,72 @@ type outputIndex struct {
 	pending, failed int64
 	ids             []int64
 	head, stale     int
+	failedStreams   map[string][]int64
+}
+
+func (q *outputIndex) addFailed(stream string, id int64) {
+	if stream == "" {
+		return
+	}
+	if q.failedStreams == nil {
+		q.failedStreams = make(map[string][]int64)
+	}
+	ids := q.failedStreams[stream]
+	i, _ := slices.BinarySearch(ids, id)
+	q.failedStreams[stream] = slices.Insert(ids, i, id)
+}
+
+func (q *outputIndex) removeFailed(stream string, id int64) {
+	ids := q.failedStreams[stream]
+	i, ok := slices.BinarySearch(ids, id)
+	if !ok {
+		return
+	}
+	if i == 0 {
+		ids = ids[1:]
+	} else {
+		ids = slices.Delete(ids, i, i+1)
+	}
+	if len(ids) == 0 {
+		delete(q.failedStreams, stream)
+	} else {
+		q.failedStreams[stream] = ids
+	}
+}
+
+// Change index membership once per delivery transaction, preserving ID order.
+func (s *Store) updateOutputIndex(category string, changed []int64) {
+	q := s.outboxOrder[category]
+	active := q.ids[q.head:]
+	restored := changed[:0]
+	for _, id := range changed {
+		if v, ok := s.data.Outbox[id]; ok && !v.Failed {
+			restored = append(restored, id)
+		}
+	}
+	active = slices.DeleteFunc(active, func(id int64) bool {
+		v, ok := s.data.Outbox[id]
+		return !ok || v.Failed
+	})
+	if len(restored) != 0 {
+		active = append(active, restored...)
+		slices.Sort(active)
+		active = slices.Compact(active)
+	}
+	q.ids, q.head, q.stale = active, 0, 0
 }
 
 func (s *Store) rebuildIndexes() {
+	s.rebuildAgentSessions()
+	s.snmpReceipts = nil
+	s.nonTrendState = nil
+	s.trendKeys = make(map[int64][]trendKey)
+	for k, v := range s.data.State {
+		s.indexState(k, "", &v, true)
+	}
+	for _, rows := range s.trendKeys {
+		slices.SortFunc(rows, compareTrend)
+	}
 	s.inboxOrder = nil
 	s.inboxHead = 0
 	for id := range s.data.Inbox {
@@ -121,6 +193,8 @@ func (s *Store) rebuildIndexes() {
 	s.outboxOrder = map[string]*outputIndex{}
 	s.failedCount = 0
 	s.historyCount = 0
+	s.historySegmentItems = make(map[uint64]map[int64]int)
+	s.historyPrefix = nil
 	s.historySegments = make(map[uint64]historySegmentUsage)
 	for id, v := range s.data.Outbox {
 		q := s.outboxOrder[v.Category]
@@ -128,21 +202,22 @@ func (s *Store) rebuildIndexes() {
 			q = &outputIndex{}
 			s.outboxOrder[v.Category] = q
 		}
-		q.ids = append(q.ids, id)
 		if v.Failed {
+			q.addFailed(v.Stream, id)
 			s.failedCount++
 			q.failed++
 		} else {
+			q.ids = append(q.ids, id)
 			q.pending++
 		}
 	}
 	for _, q := range s.outboxOrder {
 		sort.Slice(q.ids, func(i, j int) bool { return q.ids[i] < q.ids[j] })
 	}
-	for _, rows := range s.data.History {
+	for item, rows := range s.data.History {
 		s.historyCount += int64(len(rows))
 		for _, row := range rows {
-			s.trackHistorySegment(row, 1)
+			s.trackHistorySegment(item, row, 1)
 		}
 		less := func(i, j int) bool { return historyNewer(rows[j], rows[i]) }
 		if !sort.SliceIsSorted(rows, less) {
@@ -152,8 +227,11 @@ func (s *Store) rebuildIndexes() {
 }
 
 func (s *Store) addHistory(item int64, ref historyRef) {
-	s.trackHistorySegment(ref, 1)
+	s.trackHistorySegment(item, ref, 1)
 	rows := s.data.History[item]
+	if len(rows) == cap(rows) {
+		delete(s.historyPrefix, item)
+	}
 	if len(rows) == 0 || !historyNewer(rows[len(rows)-1], ref) {
 		s.data.History[item] = append(rows, ref)
 		return
@@ -187,7 +265,7 @@ func (s *Store) outputIDs(category string) []int64 {
 		q.stale = 0
 		return nil
 	}
-	// A quarantined problem can pin the first ID while later streams are delivered.
+	// An earlier blocked stream can remain pending while later streams deliver.
 	// Compact those holes as well as the normal consumed prefix, keeping index memory
 	// proportional to remaining records instead of the lifetime delivery count.
 	if q.stale >= 4096 && q.stale*2 >= len(q.ids)-q.head {

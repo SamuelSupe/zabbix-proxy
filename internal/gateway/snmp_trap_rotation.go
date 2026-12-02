@@ -1,16 +1,19 @@
 package gateway
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"zabbix-proxy/internal/config"
 )
 
 // Pin the active descriptor first so a rename during startup cannot make a
 // cursor for the old file appear to belong to the new one.
-func openTrapAtCursor(path string, cursor trapCursor) (*os.File, string, error) {
+func openTrapAtCursor(ctx context.Context, path string, cursor trapCursor) (*os.File, string, error) {
 	active, err := config.OpenRegularFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, path, err
@@ -25,7 +28,7 @@ func openTrapAtCursor(path string, cursor trapCursor) (*os.File, string, error) 
 			return active, path, nil
 		}
 	}
-	archive, name, err := trapArchive(path, cursor)
+	archive, name, err := trapArchive(ctx, path, cursor)
 	if archive != nil || err != nil {
 		if active != nil {
 			active.Close()
@@ -41,7 +44,7 @@ func openTrapAtCursor(path string, cursor trapCursor) (*os.File, string, error) 
 
 // Recover the descriptor named by the WAL, even when logrotate renamed it
 // while the gateway was stopped. Recheck the opened descriptor after Stat.
-func trapArchive(path string, cursor trapCursor) (*os.File, string, error) {
+func trapArchive(ctx context.Context, path string, cursor trapCursor) (*os.File, string, error) {
 	if cursor.Inode == 0 {
 		return nil, "", nil
 	}
@@ -50,6 +53,9 @@ func trapArchive(path string, cursor trapCursor) (*os.File, string, error) {
 		return nil, "", err
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		if !entry.Type().IsRegular() {
 			continue
 		}
@@ -83,4 +89,38 @@ func trapArchive(path string, cursor trapCursor) (*os.File, string, error) {
 		f.Close()
 	}
 	return nil, "", nil
+}
+
+func rotationNumber(name, base string) (int, bool) {
+	s, ok := strings.CutPrefix(name, base+".")
+	if !ok || len(s) > 4 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil && n >= 0 && n <= 1000 && strconv.Itoa(n) == s
+}
+
+func nextTrapFile(ctx context.Context, path, archive string) (string, error) {
+	n, ok := rotationNumber(archive, path)
+	if !ok || n == 0 {
+		return path, nil
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	best := -1
+	base := filepath.Base(path)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if k, ok := rotationNumber(entry.Name(), base); ok && entry.Type().IsRegular() && k < n && k > best {
+			best = k
+		}
+	}
+	if best >= 0 {
+		return path + "." + strconv.Itoa(best), nil
+	}
+	return path, nil
 }

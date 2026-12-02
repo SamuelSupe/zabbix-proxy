@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/wire"
@@ -185,6 +186,39 @@ func BenchmarkAgentSnapshotAcquire(b *testing.B) {
 				}
 				release()
 			}
+		})
+	}
+}
+
+func BenchmarkMaintenanceWithLiveTrends(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			s, snap := benchmarkStore(b)
+			ctx := b.Context()
+			tx := transaction{State: make(map[string]*string, n)}
+			val := "1"
+			hour := time.Now().Unix() / 3600 * 3600
+			for i := range n {
+				key := fmt.Sprintf("trend:%d:uint:%d", i%100+1, hour-int64(i/100)*3600)
+				tx.State[key] = &val
+			}
+			if err := appendFixture(s, ctx, tx); err != nil {
+				b.Fatal(err)
+			}
+			b.Run("ExpireSNMPReceipts", func(b *testing.B) {
+				for b.Loop() {
+					if err := s.ExpireSNMPReceipts(ctx, hour); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("Prune", func(b *testing.B) {
+				for b.Loop() {
+					if err := s.Prune(ctx, snap); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		})
 	}
 }

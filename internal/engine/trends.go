@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"strconv"
 	"strings"
 	"time"
@@ -64,23 +65,34 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 		return fmt.Errorf("trend count overflow")
 	}
 	if sample.Type == "uint" {
-		n, ok := new(big.Int).SetString(sample.Value, 10)
-		if !ok {
-			return fmt.Errorf("invalid trend uint")
+		n, err := strconv.ParseUint(sample.Value, 10, 64)
+		if err != nil {
+			return err
 		}
-		sum, ok := new(big.Int).SetString(t.Sum, 10)
-		if !ok {
-			return fmt.Errorf("invalid trend sum")
+		low, err := strconv.ParseUint(t.Min, 10, 64)
+		if err != nil {
+			return err
 		}
-		sum.Add(sum, n)
-		t.Sum = sum.String()
-		low, _ := new(big.Int).SetString(t.Min, 10)
-		high, _ := new(big.Int).SetString(t.Max, 10)
-		if n.Cmp(low) < 0 {
+		high, err := strconv.ParseUint(t.Max, 10, 64)
+		if err != nil {
+			return err
+		}
+		if n < low {
 			t.Min = sample.Value
 		}
-		if n.Cmp(high) > 0 {
+		if n > high {
 			t.Max = sample.Value
+		}
+		sum, err := strconv.ParseUint(t.Sum, 10, 64)
+		total, carry := bits.Add64(sum, n, 0)
+		if err == nil && carry == 0 {
+			t.Sum = strconv.FormatUint(total, 10)
+		} else {
+			wide, ok := new(big.Int).SetString(t.Sum, 10)
+			if !ok || wide.Sign() < 0 {
+				return fmt.Errorf("invalid trend sum")
+			}
+			t.Sum = wide.Add(wide, new(big.Int).SetUint64(n)).String()
 		}
 	} else {
 		n, err := strconv.ParseFloat(sample.Value, 64)
@@ -115,7 +127,7 @@ func trendWindow(argument string, clock int64, zone string) (int64, int64, error
 	loc := time.UTC
 	if zone != "" {
 		var err error
-		loc, err = time.LoadLocation(zone)
+		loc, err = config.LoadLocation(zone)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -176,30 +188,29 @@ func (e *Engine) trend(ctx context.Context, h *config.Host, item *config.Item, i
 // An empty range is Unknown without an error. Seasonal functions may skip it;
 // corrupt or unrepresentable data must not be treated as a missing season.
 func (e *Engine) trendRange(ctx context.Context, item *config.Item, r *store.Result, fn string, start, end int64) (val, error) {
-	count := uint64(0)
-	sum := new(big.Float).SetPrec(128)
-	minimum, maximum := math.Inf(1), math.Inf(-1)
-	keys := make([]string, 0, max(0, (end-start)/3600))
+	keys := appendTrendKeys(nil, item, start, end)
+	values, err := e.stateValues(ctx, keys, r.State)
+	if err != nil {
+		return val{}, err
+	}
+	return aggregateTrends(item.ValueType, fn, values)
+}
+func appendTrendKeys(keys []string, item *config.Item, start, end int64) []string {
 	for hour := start; hour < end; hour += 3600 {
 		keys = append(keys, trendKey(item.ID, hour, item.ValueType))
 	}
-	values := make([]string, len(keys))
-	read := e.Store.StateValues
-	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
-		read = batch.StateValues
-	}
-	if err := read(ctx, keys, values); err != nil {
-		return val{}, err
-	}
-	for i, raw := range values {
-		if value, ok := r.State[keys[i]]; ok {
-			raw = value
-		}
+	return keys
+}
+func aggregateTrends(kind, fn string, values []string) (val, error) {
+	count := uint64(0)
+	sum := new(big.Float).SetPrec(128)
+	minimum, maximum := math.Inf(1), math.Inf(-1)
+	for _, raw := range values {
 		if raw == "" {
 			continue
 		}
 		var t hourlyTrend
-		if json.Unmarshal([]byte(raw), &t) != nil || t.Count == 0 || t.Type != item.ValueType {
+		if json.Unmarshal([]byte(raw), &t) != nil || t.Count == 0 || t.Type != kind {
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
 		low, err := strconv.ParseFloat(t.Min, 64)
@@ -274,7 +285,7 @@ func onlyTrendWindows(expressions ...*expr) []string {
 		if timeFunctions[x.op] {
 			mixed = true
 		}
-		if x.args != nil {
+		if x.args != nil && x.op != "trigger_value" {
 			if (x.op == "trendstl" && len(x.args) >= 4) || (trendFunctions[x.op] && len(x.args) == 2) || (baselineFunctions[x.op] && len(x.args) == 4) {
 				windows = append(windows, x.args[1])
 			} else {

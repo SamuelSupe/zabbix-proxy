@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gosnmp/gosnmp"
@@ -20,7 +21,7 @@ import (
 	"zabbix-proxy/internal/wire"
 )
 
-func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
+func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) error {
 	address, err := net.ResolveUDPAddr("udp", g.Config.SNMPTraps.Listen)
 	if err != nil {
 		return err
@@ -37,17 +38,29 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 		return err
 	}
 	started := time.Now()
-	resolverContext, stopResolver := context.WithCancel(ctx)
-	peers := &sync.Map{}
-	resolved := make(chan struct{})
-	go func() {
-		defer close(resolved)
-		g.resolveTrapPeers(resolverContext, peers)
-	}()
-	defer func() { stopResolver(); <-resolved }()
+	_ = conn.SetReadBuffer(4 << 20)
+	packets := make(chan trapDatagram, 1024)
+	readerDone := make(chan struct{})
+	readCtx, stopReader := context.WithCancel(ctx)
+	go func() { defer close(readerDone); defer close(packets); readTrapPackets(readCtx, conn, packets) }()
+	defer func() { stopReader(); conn.Close(); <-readerDone }()
 	var codec *gosnmp.GoSNMP
-	var revision int64
+	var snapshot *config.Snapshot
 	var refreshed time.Time
+	refresh := time.NewTicker(250 * time.Millisecond)
+	defer refresh.Stop()
+	refreshTable := func() {
+		view, err := g.Store.ActiveSnapshotView(ctx)
+		if err != nil {
+			snapshot = nil
+			return
+		}
+		if snapshot != view || time.Since(refreshed) >= 5*time.Second {
+			codec = g.trapCodec(view)
+			snapshot, refreshed = view, time.Now()
+		}
+	}
+	refreshTable()
 	var salt uint64
 	var lastStorageError time.Time
 	var release func()
@@ -56,52 +69,35 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 			release()
 		}
 	}()
-	buffer := make([]byte, 65535)
 	for ctx.Err() == nil {
 		if release != nil {
 			release()
 			release = nil
 		}
-		n, peer, err := conn.ReadFromUDP(buffer)
-		if err != nil {
-			if ctx.Err() != nil {
+		var datagram trapDatagram
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-refresh.C:
+			refreshTable()
+			continue
+		case d, ok := <-packets:
+			if !ok {
 				return nil
 			}
-			return err
+			datagram = d
 		}
-		snapshot, unpin, err := g.Store.AcquireSnapshot(ctx)
+		if snapshot == nil {
+			continue
+		}
+		peer := datagram.peer
+		packet, err := decodeTrap(codec, datagram.data)
 		if err != nil {
 			continue
 		}
-		release = unpin
-		if codec == nil || snapshot.Revision != revision || time.Since(refreshed) > 5*time.Second {
-			table := gosnmp.NewSnmpV3SecurityParametersTable(gosnmp.Logger{})
-			for _, host := range snapshot.Hosts {
-				if !config.Active(host.Enabled) {
-					continue
-				}
-				for _, iface := range host.SNMPInterfaces {
-					if iface.Version == "3" {
-						sec, _, e := snmp.Security(iface)
-						if e != nil {
-							continue
-						}
-						if e = table.Add(iface.SecurityName, sec); e != nil {
-							continue
-						}
-					}
-				}
-			}
-			codec = &gosnmp.GoSNMP{Version: gosnmp.Version3, SecurityModel: gosnmp.UserSecurityModel}
-			codec.SetTrapSecurityParametersTable(table)
-			revision = snapshot.Revision
-			refreshed = time.Now()
-		}
-		packet, err := codec.UnmarshalTrap(append([]byte(nil), buffer[:n]...), true)
-		if err != nil {
-			probe := &gosnmp.GoSNMP{Version: gosnmp.Version3, SecurityModel: gosnmp.UserSecurityModel, SecurityParameters: &gosnmp.UsmSecurityParameters{}}
-			packet, err = probe.UnmarshalTrap(append([]byte(nil), buffer[:n]...), true)
-			if err != nil || packet.Version != gosnmp.Version3 || packet.PDUType != gosnmp.GetRequest || len(packet.Variables) != 0 || packet.MsgFlags&gosnmp.AuthPriv != gosnmp.NoAuthNoPriv {
+		if packet.PDUType == gosnmp.GetRequest {
+			u, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters)
+			if packet.Version != gosnmp.Version3 || !ok || u.UserName != "" || u.AuthoritativeEngineID != "" || packet.MsgFlags&gosnmp.Reportable == 0 || packet.MsgFlags&gosnmp.AuthPriv != gosnmp.NoAuthNoPriv || len(packet.Variables) != 0 {
 				continue
 			}
 			packet.PDUType = gosnmp.Report
@@ -116,6 +112,42 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 			continue
 		}
 		if packet.PDUType != gosnmp.SNMPv2Trap && packet.PDUType != gosnmp.Trap && packet.PDUType != gosnmp.InformRequest {
+			continue
+		}
+		type source struct {
+			host       *config.Host
+			interfaces []config.SNMPInterface
+		}
+		var matchedSources []source
+		for i := range snapshot.Hosts {
+			h := &snapshot.Hosts[i]
+			if !config.Active(h.Enabled) {
+				continue
+			}
+			var interfaces []config.SNMPInterface
+			for _, iface := range h.SNMPInterfaces {
+				if !trapPeer(iface, peer.IP, &peers.addresses) {
+					continue
+				}
+				credentials, err := g.trapInterface(iface)
+				if err == nil && trapCredentials(credentials, packet) {
+					interfaces = append(interfaces, iface)
+				}
+			}
+			if len(interfaces) > 0 {
+				matchedSources = append(matchedSources, source{h, interfaces})
+			}
+		}
+		if len(matchedSources) == 0 {
+			continue
+		}
+		active, unpin, err := g.Store.AcquireSnapshot(ctx)
+		if err != nil {
+			continue
+		}
+		release = unpin
+		if active.Revision != snapshot.Revision {
+			refreshTable()
 			continue
 		}
 		if packet.Version == gosnmp.Version3 && packet.PDUType == gosnmp.InformRequest {
@@ -151,16 +183,11 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 		valid := false
 		committed := true
 		now := time.Now()
-		for _, host := range snapshot.Hosts {
-			if !config.Active(host.Enabled) {
-				continue
-			}
+		for _, source := range matchedSources {
+			host := *source.host
 			var values []wire.Value
 			updates := map[string]string{}
-			for _, iface := range host.SNMPInterfaces {
-				if !trapPeer(ctx, iface, peer.IP, peers) || !trapCredentials(iface, packet) {
-					continue
-				}
+			for _, iface := range source.interfaces {
 				if sec, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok && packet.PDUType != gosnmp.InformRequest && packet.MsgFlags&gosnmp.AuthPriv >= gosnmp.AuthNoPriv {
 					identity := config.HostIdentity(host)
 					key := trapClockKey(identity, sec)
@@ -268,6 +295,90 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context) error {
 	return nil
 }
 
+type trapDatagram struct {
+	data []byte
+	peer *net.UDPAddr
+}
+
+func readTrapPackets(ctx context.Context, conn *net.UDPConn, packets chan<- trapDatagram) {
+	buffer := make([]byte, 65535)
+	var delay time.Duration
+	for ctx.Err() == nil {
+		n, peer, err := conn.ReadFromUDP(buffer)
+		if err != nil {
+			if retryNetwork(ctx, err, &delay) {
+				continue
+			}
+			return
+		}
+		delay = 0
+		select {
+		case packets <- trapDatagram{append([]byte(nil), buffer[:n]...), peer}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// The external BER decoder can panic on a truncated v3 security header.
+func decodeTrap(codec *gosnmp.GoSNMP, data []byte) (packet *gosnmp.SnmpPacket, err error) {
+	defer func() {
+		if recover() != nil {
+			packet = nil
+			err = fmt.Errorf("invalid SNMP notification")
+		}
+	}()
+	return codec.UnmarshalTrap(data, true)
+}
+
+func (g *Gateway) trapCodec(snapshot *config.Snapshot) *gosnmp.GoSNMP {
+	table := gosnmp.NewSnmpV3SecurityParametersTable(gosnmp.Logger{})
+	// Engine discovery uses an empty USM user. Route it through the same
+	// decoder so malformed notifications never cause a second decode.
+	table.Add("", &gosnmp.UsmSecurityParameters{})
+	for _, host := range snapshot.Hosts {
+		if !config.Active(host.Enabled) {
+			continue
+		}
+		for _, iface := range host.SNMPInterfaces {
+			if iface.Version != "3" {
+				continue
+			}
+			s, err := g.trapInterface(iface)
+			if err != nil {
+				continue
+			}
+			sec, _, err := snmp.Security(s)
+			if err == nil {
+				table.Add(s.SecurityName, sec)
+			}
+		}
+	}
+	codec := &gosnmp.GoSNMP{Version: gosnmp.Version3, SecurityModel: gosnmp.UserSecurityModel}
+	codec.SetTrapSecurityParametersTable(table)
+	return codec
+}
+
+func (g *Gateway) trapInterface(s config.SNMPInterface) (config.SNMPInterface, error) {
+	for _, f := range []struct{ path, value *string }{
+		{&s.CommunityFile, &s.Community}, {&s.AuthPassphraseFile, &s.AuthPassphrase}, {&s.PrivPassphraseFile, &s.PrivPassphrase},
+	} {
+		if *f.path == "" {
+			continue
+		}
+		data, err := g.files.read(*f.path, 65536)
+		if err != nil {
+			return s, err
+		}
+		value := strings.TrimRight(data, "\r\n")
+		if value == "" || strings.ContainsRune(value, 0) {
+			return s, fmt.Errorf("invalid SNMP credential file")
+		}
+		*f.path, *f.value = "", value
+	}
+	return s, nil
+}
+
 func trapClockKey(identity string, security *gosnmp.UsmSecurityParameters) string {
 	return fmt.Sprintf("snmp:usm-clock:%x", sha256.Sum256([]byte(identity+"\x00"+security.UserName+"\x00"+security.AuthoritativeEngineID)))
 }
@@ -290,7 +401,13 @@ func trapSources(s config.SNMPInterface) []string {
 	return s.TrapSources
 }
 
-func (g *Gateway) resolveTrapPeers(ctx context.Context, addresses *sync.Map) {
+type trapPeerCache struct {
+	addresses sync.Map
+	revision  atomic.Int64
+}
+
+func (g *Gateway) resolveTrapPeers(ctx context.Context, peers *trapPeerCache) {
+	addresses := &peers.addresses
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var revision int64 = -1
@@ -330,12 +447,12 @@ func (g *Gateway) resolveTrapPeers(ctx context.Context, addresses *sync.Map) {
 					defer func() { <-slots }()
 					lookup, cancel := context.WithTimeout(ctx, time.Second)
 					defer cancel()
-					ips, _ := net.DefaultResolver.LookupIP(lookup, "ip", source)
-					addresses.Store(source, ips)
+					refreshTrapAddress(lookup, addresses, source, net.DefaultResolver.LookupIP)
 				})
 			}
 			work.Wait()
 			revision, refreshed = snapshot.Revision, time.Now()
+			peers.revision.Store(revision)
 		}
 		select {
 		case <-ctx.Done():
@@ -345,7 +462,13 @@ func (g *Gateway) resolveTrapPeers(ctx context.Context, addresses *sync.Map) {
 	}
 }
 
-func trapPeer(ctx context.Context, s config.SNMPInterface, ip net.IP, resolved ...*sync.Map) bool {
+func refreshTrapAddress(ctx context.Context, addresses *sync.Map, source string, lookup func(context.Context, string, string) ([]net.IP, error)) {
+	if ips, err := lookup(ctx, "ip", source); err == nil {
+		addresses.Store(source, ips)
+	}
+}
+
+func trapPeer(s config.SNMPInterface, ip net.IP, resolved *sync.Map) bool {
 	for _, source := range trapSources(s) {
 		if prefix, err := netip.ParsePrefix(source); err == nil {
 			addr, ok := netip.AddrFromSlice(ip)
@@ -360,16 +483,11 @@ func trapPeer(ctx context.Context, s config.SNMPInterface, ip net.IP, resolved .
 			}
 			continue
 		}
-		var addresses []net.IP
-		if len(resolved) != 0 {
-			if value, ok := resolved[0].Load(source); ok {
-				addresses = value.([]net.IP)
-			}
-		} else {
-			lookup, cancel := context.WithTimeout(ctx, time.Second)
-			addresses, _ = net.DefaultResolver.LookupIP(lookup, "ip", source)
-			cancel()
+		value, ok := resolved.Load(source)
+		if !ok {
+			continue
 		}
+		addresses := value.([]net.IP)
 		for _, addr := range addresses {
 			if addr.Equal(ip) {
 				return true

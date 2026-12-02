@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -10,6 +11,14 @@ import (
 	"unicode/utf8"
 	"zabbix-proxy/internal/native"
 )
+
+const (
+	maxMacroExpansionBytes  = 4 << 20
+	maxRegexOutputBytes     = 32 << 20
+	maxTransliterationRunes = 65_536
+)
+
+var errMacroLimit = errors.New("macro expansion exceeds resource limit")
 
 // resolve may leave an LLD macro unresolved during the host compilation phase.
 // Functions consume replacement text once, never recursively expand its content.
@@ -21,14 +30,23 @@ func expandMacroTextFormatted(s string, resolve func(string) (string, bool, erro
 	for len(s) > 0 {
 		start := strings.IndexByte(s, '{')
 		if start < 0 {
+			if len(s) > maxMacroExpansionBytes-out.Len() {
+				return "", errMacroLimit
+			}
 			out.WriteString(s)
 			break
+		}
+		if start > maxMacroExpansionBytes-out.Len() {
+			return "", errMacroLimit
 		}
 		out.WriteString(s[:start])
 		s = s[start:]
 		function := strings.HasPrefix(s, "{{INVENTORY.") || strings.HasPrefix(s, "{{$") || strings.HasPrefix(s, "{{#") || strings.HasPrefix(s, "{{HOST.") || strings.HasPrefix(s, "{{ITEM.") || strings.HasPrefix(s, "{{EVENT.") || strings.HasPrefix(s, "{{TRIGGER.") || strings.HasPrefix(s, "{{FUNCTION.") || strings.HasPrefix(s, "{{TIME}") || strings.HasPrefix(s, "{{TIMESTAMP}")
 		raw := strings.HasPrefix(s, "{INVENTORY.") || strings.HasPrefix(s, "{$") || strings.HasPrefix(s, "{HOST.") || strings.HasPrefix(s, "{ITEM.") || strings.HasPrefix(s, "{EVENT.") || strings.HasPrefix(s, "{TRIGGER.") || strings.HasPrefix(s, "{FUNCTION.") || strings.HasPrefix(s, "{TIME}") || strings.HasPrefix(s, "{TIMESTAMP}") || lld && strings.HasPrefix(s, "{#")
 		if !function && !raw {
+			if out.Len() == maxMacroExpansionBytes {
+				return "", errMacroLimit
+			}
 			out.WriteByte(s[0])
 			s = s[1:]
 			continue
@@ -102,6 +120,9 @@ func expandMacroTextFormatted(s string, resolve func(string) (string, bool, erro
 					value, err = applyMacroFunction(name, value, args)
 				}
 				if err != nil {
+					if errors.Is(err, errMacroLimit) {
+						return "", err
+					}
 					if strings.HasPrefix(token, "{#") {
 						found = false
 					} else {
@@ -114,13 +135,16 @@ func expandMacroTextFormatted(s string, resolve func(string) (string, bool, erro
 			if transform != nil {
 				value = transform(value)
 			}
-			out.WriteString(value)
 		} else {
-			out.WriteString(s[:innerStart] + token + s[inner:consumed])
+			if innerStart+len(token)+consumed-inner > maxMacroExpansionBytes-out.Len() {
+				return "", errMacroLimit
+			}
+			value = s[:innerStart] + token + s[inner:consumed]
 		}
-		if out.Len() > 4<<20 {
-			return "", fmt.Errorf("macro expansion exceeds 4 MiB")
+		if len(value) > maxMacroExpansionBytes-out.Len() {
+			return "", errMacroLimit
 		}
+		out.WriteString(value)
 		s = s[consumed:]
 	}
 	return out.String(), nil
@@ -176,29 +200,54 @@ func macroArguments(s string) ([]string, error) {
 	return args, nil
 }
 
-// RegexOutput expands Zabbix capture references once, preserving literal backslashes.
+// RegexOutput preserves the legacy string API and returns *UNKNOWN* on overflow.
+// Call RegexOutputChecked when the caller can propagate a preprocessing error.
 func RegexOutput(template string, groups []string) string {
+	value, err := RegexOutputChecked(template, groups)
+	if err != nil {
+		return "*UNKNOWN*"
+	}
+	return value
+}
+
+// RegexOutputChecked expands capture references once, with a 32 MiB result limit.
+func RegexOutputChecked(template string, groups []string) (string, error) {
 	var out strings.Builder
-	for i := 0; i < len(template); i++ {
-		if template[i] == '\\' && i+1 < len(template) {
-			c := template[i+1]
-			if c >= '0' && c <= '9' {
-				index := int(c - '0')
-				if index < len(groups) {
-					out.WriteString(groups[index])
+	if err := appendRegexOutput(&out, template, groups, maxRegexOutputBytes); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+func appendRegexOutput(out *strings.Builder, template string, groups []string, limit int) error {
+	for len(template) > 0 {
+		n := strings.IndexByte(template, '\\')
+		if n < 0 {
+			n = len(template)
+		}
+		part := template[:n]
+		template = template[n:]
+		if n == 0 {
+			part, template = template[:1], template[1:]
+			if len(template) > 0 {
+				c := template[0]
+				if c >= '0' && c <= '9' {
+					part = ""
+					if i := int(c - '0'); i < len(groups) {
+						part = groups[i]
+					}
+					template = template[1:]
+				} else if c == '\\' {
+					template = template[1:]
 				}
-				i++
-				continue
-			}
-			if c == '\\' {
-				out.WriteByte(c)
-				i++
-				continue
 			}
 		}
-		out.WriteByte(template[i])
+		if len(part) > limit-out.Len() {
+			return fmt.Errorf("%w: regex output exceeds %d bytes", errMacroLimit, limit)
+		}
+		out.WriteString(part)
 	}
-	return out.String()
+	return nil
 }
 func applyMacroFunction(name, value string, args []string) (string, error) {
 	arity := map[string][2]int{"btoa": {0, 0}, "lowercase": {0, 0}, "uppercase": {0, 0}, "htmlencode": {0, 0}, "htmldecode": {0, 0}, "urlencode": {0, 0}, "urldecode": {0, 0}, "fmtnum": {1, 1}, "fmttime": {1, 2}, "regsub": {2, 2}, "iregsub": {2, 2}, "regrepl": {2, 64}, "tr": {2, 2}}
@@ -251,11 +300,16 @@ func applyMacroFunction(name, value string, args []string) (string, error) {
 		if len(groups) == 0 {
 			return "", nil
 		}
-		return RegexOutput(args[1], groups), nil
+		var out strings.Builder
+		if err := appendRegexOutput(&out, args[1], groups, maxMacroExpansionBytes); err != nil {
+			return "", err
+		}
+		return out.String(), nil
 	case "regrepl":
 		if len(args)%2 != 0 {
 			return "", fmt.Errorf("regrepl requires pattern/replacement pairs")
 		}
+		matches, work := 0, 0
 		for i := 0; i < len(args); i += 2 {
 			var out strings.Builder
 			offset, copied := 0, 0
@@ -267,8 +321,15 @@ func applyMacroFunction(name, value string, args []string) (string, error) {
 				if groups == nil {
 					break
 				}
+				matches++
+				if matches > 65_536 || len(args[i])+len(args[i+1]) > maxRegexOutputBytes-work || begin-copied > maxMacroExpansionBytes-out.Len() {
+					return "", errMacroLimit
+				}
+				work += len(args[i]) + len(args[i+1])
 				out.WriteString(value[copied:begin])
-				out.WriteString(RegexOutput(args[i+1], groups))
+				if err := appendRegexOutput(&out, args[i+1], groups, maxMacroExpansionBytes); err != nil {
+					return "", err
+				}
 				copied = end
 				offset = end
 				if begin == end {
@@ -278,9 +339,9 @@ func applyMacroFunction(name, value string, args []string) (string, error) {
 					_, width := utf8.DecodeRuneInString(value[end:])
 					offset += width
 				}
-				if out.Len() > 4<<20 {
-					return "", fmt.Errorf("replacement exceeds 4 MiB")
-				}
+			}
+			if len(value)-copied > maxMacroExpansionBytes-out.Len() {
+				return "", errMacroLimit
 			}
 			out.WriteString(value[copied:])
 			value = out.String()
@@ -292,23 +353,29 @@ func applyMacroFunction(name, value string, args []string) (string, error) {
 			return "", err
 		}
 		to, err := transliterationSet(args[1])
-		if err != nil || len(to) == 0 {
+		if err != nil {
+			return "", err
+		}
+		if len(to) == 0 {
 			return "", fmt.Errorf("invalid transliteration replacement")
 		}
-		text := []rune(value)
-		for i, c := range text {
-			for j, source := range from {
-				if c == source {
-					index := j
-					if index >= len(to) {
-						index = len(to) - 1
-					}
-					text[i] = to[index]
-					break
-				}
+		mapping := make(map[rune]rune, len(from))
+		for i, source := range from {
+			if _, exists := mapping[source]; !exists {
+				mapping[source] = to[min(i, len(to)-1)]
 			}
 		}
-		return string(text), nil
+		var out strings.Builder
+		for _, c := range value {
+			if mapped, ok := mapping[c]; ok {
+				c = mapped
+			}
+			if utf8.RuneLen(c) > maxMacroExpansionBytes-out.Len() {
+				return "", errMacroLimit
+			}
+			out.WriteRune(c)
+		}
+		return out.String(), nil
 	case "fmttime":
 		return formatMacroTime(value, args)
 	}
@@ -326,6 +393,9 @@ func transliterationSet(s string) ([]rune, error) {
 				c = mapped
 			}
 		}
+		if len(chars) >= 3*maxTransliterationRunes {
+			return nil, errMacroLimit
+		}
 		chars = append(chars, c)
 	}
 	var out []rune
@@ -334,11 +404,17 @@ func transliterationSet(s string) ([]rune, error) {
 			if chars[i] > chars[i+2] || chars[i+2]-chars[i] > 4096 {
 				return nil, fmt.Errorf("invalid transliteration range")
 			}
+			if int(chars[i+2]-chars[i])+1 > maxTransliterationRunes-len(out) {
+				return nil, errMacroLimit
+			}
 			for c := chars[i]; c <= chars[i+2]; c++ {
 				out = append(out, c)
 			}
 			i += 2
 		} else {
+			if len(out) == maxTransliterationRunes {
+				return nil, errMacroLimit
+			}
 			out = append(out, chars[i])
 		}
 	}

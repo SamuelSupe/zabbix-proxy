@@ -40,7 +40,7 @@ func parseHistoryWindowIn(fn string, args []string, clock, ns int64, zone string
 		loc := time.UTC
 		if zone != "" {
 			var err error
-			loc, err = time.LoadLocation(zone)
+			loc, err = config.LoadLocation(zone)
 			if err != nil {
 				return w, err
 			}

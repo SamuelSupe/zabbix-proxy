@@ -10,17 +10,27 @@ import (
 func ReviewImport(path string) []Diagnostic {
 	b, err := ReadSourceFile(path)
 	if err != nil {
-		return []Diagnostic{{Severity: "error", Code: "source_read", Location: &Location{Source: Source{Kind: "import", Name: path}}, Message: "Cannot read import file: " + err.Error(), Action: "Check the path and service account permissions."}}
+		return importReadIssue(path, err)
 	}
+	return ReviewImportBytes(path, b)
+}
+
+func importReadIssue(path string, err error) []Diagnostic {
+	return []Diagnostic{{Severity: "error", Code: "source_read", Location: &Location{Source: Source{Kind: "import", Name: path}}, Message: "Cannot read import file: " + err.Error(), Action: "Check the path and service account permissions."}}
+}
+
+// ReviewImportBytes reviews the same bytes used to identify the import source.
+func ReviewImportBytes(path string, b []byte) []Diagnostic {
 	x, err := decodeExport(b)
 	if err != nil {
 		var audit *importAuditError
 		if errors.As(err, &audit) {
+			source := Source{Kind: "import", Name: path, Version: x.Version, Format: exportFormat(b), Digest: digest(b)}
 			for i := range audit.Issues {
-				if exportFormat(b) == "xml" {
+				if source.Format == "xml" {
 					audit.Issues[i].Location.Line = 0
 				}
-				audit.Issues[i].Location.Source = Source{Kind: "import", Name: path, Version: x.Version, Format: exportFormat(b), Digest: digest(b)}
+				audit.Issues[i].Location.Source = source
 			}
 			return audit.Issues
 		}
@@ -99,4 +109,27 @@ func ReviewImport(path string) []Diagnostic {
 		add("", tr.Name, "expression", tr.Meta, err)
 	}
 	return issues
+}
+
+func readImportForReview(path string) (*Config, error) {
+	source := Source{Kind: "import", Name: path}
+	data, err := ReadSourceFile(path)
+	if err != nil {
+		return &Config{Files: map[string]string{path: ""}, Sources: []Source{source}, Diagnostics: importReadIssue(path, err)}, fmt.Errorf("configuration source unavailable during preparation: %w", err)
+	}
+	source.Digest = digest(data)
+	files := map[string]string{path: source.Digest}
+	part := &Config{Files: files}
+	if err := part.importBytes(data, source); err != nil {
+		issues := ReviewImportBytes(path, data)
+		if len(issues) == 0 {
+			issues = []Diagnostic{{Severity: "error", Code: "import_failed", Location: &Location{Source: source}, Message: err.Error(), Action: "Correct the import or remove it from imports."}}
+		}
+		if issues[0].Location != nil {
+			source = issues[0].Location.Source
+		}
+		// Discard partially converted objects from a rejected export.
+		return &Config{Files: files, Sources: []Source{source}, Diagnostics: issues}, nil
+	}
+	return part, nil
 }

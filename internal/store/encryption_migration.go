@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 )
 
 // EncryptState rewrites the live state through the existing checkpoint commit
@@ -22,7 +21,7 @@ func EncryptState(ctx context.Context, path string) error {
 		if err := json.Unmarshal(raw, &assignment); err != nil {
 			return err
 		}
-		replica = &ReplicaOptions{ReplicaAssignment: assignment, Node: assignment.Standby}
+		replica = &ReplicaOptions{ReplicaAssignment: assignment, Node: assignment.Primary}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -37,16 +36,8 @@ func EncryptState(ctx context.Context, path string) error {
 	if err := s.sealCheckpoint(); err != nil {
 		return err
 	}
-	refs := s.liveRecords()
-	sort.Slice(refs, func(i, j int) bool {
-		a, b := refs[i], refs[j]
-		if a.Channel != b.Channel {
-			return a.Channel < b.Channel
-		}
-		return a.Sequence < b.Sequence
-	})
-	moved := make(map[recordRef]recordRef, len(refs))
-	for _, ref := range refs {
+	moved := make(map[recordRef]recordRef)
+	err = s.walkLiveRecords(func(ref recordRef, _ liveCounts) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -67,6 +58,10 @@ func EncryptState(ctx context.Context, path string) error {
 		}
 		next.Channel = ref.Channel
 		moved[ref] = next
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	for id, ref := range s.data.Inbox {
 		ref.Record = moved[ref.Record]

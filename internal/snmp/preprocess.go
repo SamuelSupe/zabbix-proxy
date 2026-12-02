@@ -13,6 +13,38 @@ import (
 
 type WalkValue struct{ OID, Type, Value string }
 
+// Unquoted walk values can span lines and contain '='. Only a plausible OID
+// starts another row. Net-SNMP also supports quoted octet-string indexes.
+func walkOID(token string) (string, error) {
+	token = strings.TrimSpace(token)
+	if len(token) == 0 || len(token) > 4096 {
+		return "", fmt.Errorf("invalid SNMP walk OID")
+	}
+	var quote byte
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			} else if c == '\\' {
+				i++
+			}
+			continue
+		}
+		switch {
+		case (c == '"' || c == '\'') && i > 0 && token[i-1] == '.':
+			quote = c
+		case c >= '0' && c <= '9', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '.', c == ':', c == '-', c == '_':
+		default:
+			return "", fmt.Errorf("invalid SNMP walk OID")
+		}
+	}
+	if quote != 0 {
+		return "", fmt.Errorf("invalid SNMP walk OID")
+	}
+	return ResolveOID(token)
+}
+
 func ParseWalk(text string) ([]WalkValue, error) {
 	var values []WalkValue
 	for text != "" {
@@ -24,7 +56,7 @@ func ParseWalk(text string) ([]WalkValue, error) {
 		if at < 1 {
 			return nil, fmt.Errorf("invalid SNMP walk OID/value separator")
 		}
-		oid, err := ResolveOID(strings.TrimSpace(text[:at]))
+		oid, err := walkOID(text[:at])
 		if err != nil {
 			return nil, err
 		}
@@ -83,7 +115,7 @@ func ParseWalk(text string) ([]WalkValue, error) {
 				if text[i] == '\n' {
 					next, _, _ := strings.Cut(text[i+1:], "\n")
 					if oid, _, ok := strings.Cut(next, "="); ok {
-						if _, err := ResolveOID(strings.TrimSpace(oid)); err == nil {
+						if _, err := walkOID(oid); err == nil {
 							end = i
 							break
 						}

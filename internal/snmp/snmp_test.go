@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -146,6 +148,68 @@ func TestNetSNMPCollectionSecurityAndDiscovery(t *testing.T) {
 		got := Collect(context.Background(), h, []config.Item{item}, 1<<20)
 		if got[0].Err != nil || got[0].Value != "FixtureDevice" {
 			t.Fatal(got)
+		}
+	})
+	t.Run("retained TCP rows match UDP across packets", func(t *testing.T) {
+		var udp []string
+		for _, transport := range []string{"udp", "tcp"} {
+			iface := host.SNMPInterfaces[0]
+			iface.Transport = transport
+			x, err := Client(t.Context(), iface, "1s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := x.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			defer x.Close()
+			rows, err := walk(x, ".1.3.6.1.2.1.1.9.1.3", 1<<20, false)
+			if err != nil || len(rows) < 2 {
+				t.Fatal(len(rows), err)
+			}
+			var values []string
+			for _, row := range rows {
+				values = append(values, string(row.Value.([]byte)))
+			}
+			if transport == "udp" {
+				udp = values
+			} else if !slices.Equal(values, udp) {
+				t.Fatalf("TCP retained values %q, expected %q", values, udp)
+			}
+		}
+	})
+	t.Run("v3 partial walk discards session", func(t *testing.T) {
+		iface := cases[2]
+		iface.Retries = &zero
+		h := config.Host{SNMPInterfaces: []config.SNMPInterface{iface}}
+		if err := config.ExpandSNMP(&h, dir); err != nil {
+			t.Fatal(err)
+		}
+		var c Collector
+		defer c.Close()
+		if r := c.Collect(t.Context(), h, []config.Item{item}, 1<<20)[0]; r.Err != nil {
+			t.Fatal(r)
+		}
+		if len(c.idle) != 1 {
+			t.Fatal("healthy v3 session was not retained")
+		}
+		for _, idle := range c.idle {
+			idle.client.Conn = &failSecondWrite{Conn: idle.client.Conn}
+			idle.client.PreSend = func(x *gosnmp.GoSNMP) {
+				deadline, ok := x.Context.Deadline()
+				if !ok || time.Until(deadline) > 30*time.Second {
+					t.Error("missing overall deadline")
+				}
+			}
+		}
+		w := item
+		w.SNMPOID = "walk[sysName.0,sysLocation.0]"
+		r := c.Collect(t.Context(), h, []config.Item{w}, 1<<20)[0]
+		if !r.Reachable || r.Err == nil || len(c.idle) != 0 {
+			t.Fatalf("partial walk %+v, idle sessions %d", r, len(c.idle))
+		}
+		if r := c.Collect(t.Context(), h, []config.Item{item}, 1<<20)[0]; r.Err != nil || r.Value != "FixtureDevice" {
+			t.Fatal(r)
 		}
 	})
 	for _, kind := range []string{"community", "authentication", "privacy", "context"} {
@@ -331,6 +395,18 @@ END
 	if err != nil || oid != ".1.3.6.1.4.1.55555.1.0" {
 		t.Fatal(oid, err)
 	}
+	// A frequently polled instance must survive a table larger than the cache.
+	for i := 1; i <= 4100; i++ {
+		if !hasDisplayHint(oid) || !hasDisplayHint(".1.3.6.1.4.1.55555.1."+strconv.Itoa(i)) {
+			t.Fatal("lost display hint", i)
+		}
+	}
+	if _, ok := displayHints.get(oid); !ok || displayHints.order.Len() > 4096 {
+		t.Fatal("unbounded cache or hot hint evicted")
+	}
+	if cached, ok := symbolicOIDs.get("UCD-SNMP-MIB::deviceMac.0"); !ok || cached != oid {
+		t.Fatal("resolved vendor symbol not cached")
+	}
 	pdu := gosnmp.SnmpPDU{Name: oid, Type: gosnmp.OctetString, Value: []byte("abcdef")}
 	value, err := PlainValue(pdu)
 	if err != nil || value != "61:62:63:64:65:66" {
@@ -339,5 +415,146 @@ END
 	line, err := FormatPDU(pdu, true)
 	if err != nil || line != oid+` = STRING: "61:62:63:64:65:66"` {
 		t.Fatal(line, err)
+	}
+}
+
+type failSecondWrite struct {
+	net.Conn
+	sent bool
+}
+
+func (c *failSecondWrite) Write(p []byte) (int, error) {
+	if c.sent {
+		return 0, io.ErrClosedPipe
+	}
+	c.sent = true
+	return c.Conn.Write(p)
+}
+
+func TestSplitGetStopsAfterFirstTransportFailure(t *testing.T) {
+	for _, status := range []gosnmp.SNMPError{gosnmp.TooBig, gosnmp.NoSuchName} {
+		t.Run(status.String(), func(t *testing.T) {
+			socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			x, err := Client(t.Context(), config.SNMPInterface{Address: socket.LocalAddr().String(), Community: "test"}, "100ms")
+			if err != nil {
+				t.Fatal(err)
+			}
+			x.Retries = 0
+			if err := x.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			defer x.Close()
+			done := make(chan error, 1)
+			go func() {
+				buf := make([]byte, 1024)
+				n, peer, err := socket.ReadFrom(buf)
+				if err == nil {
+					var decoder gosnmp.GoSNMP
+					var req *gosnmp.SnmpPacket
+					req, err = decoder.SnmpDecodePacket(buf[:n])
+					if err == nil {
+						req.PDUType, req.Error = gosnmp.GetResponse, status
+						if status == gosnmp.NoSuchName {
+							req.ErrorIndex = 2
+						}
+						var body []byte
+						body, err = req.MarshalMsg()
+						if err == nil {
+							_, err = socket.WriteTo(body, peer)
+						}
+					}
+				}
+				done <- err
+			}()
+			sent := 0
+			x.PreSend = func(*gosnmp.GoSNMP) { sent++ }
+			oids := []string{".1.3.1", ".1.3.2", ".1.3.3", ".1.3.4"}
+			results := make([]Result, len(oids))
+			ok := getMany(x, oids, results, 0)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if ok || sent != 2 {
+				t.Fatalf("transport health %v, sent %d requests", ok, sent)
+			}
+			for i, r := range results {
+				if r.Err == nil || r.Reachable != (status == gosnmp.NoSuchName && i == 1) {
+					t.Fatal(results)
+				}
+			}
+		})
+	}
+}
+
+func TestTCPReconnectAndCancellation(t *testing.T) {
+	for _, inventory := range []bool{false, true} {
+		for _, redial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("inventory=%t/redial=%t", inventory, redial), func(t *testing.T) {
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				retries := 1
+				iface := config.SNMPInterface{Address: listener.Addr().String(), Transport: "tcp", Community: "test", Retries: &retries}
+				done := make(chan bool, 1)
+				go func() {
+					if inventory {
+						done <- CollectDevice(ctx, iface, 1<<20) == nil
+						return
+					}
+					h := config.Host{SNMPInterfaces: []config.SNMPInterface{iface}}
+					r := Collect(ctx, h, []config.Item{{SNMPOID: "sysName.0", Timeout: "5s"}}, 1<<20)
+					done <- r[0].Err != nil
+				}()
+				accept := func() net.Conn {
+					c, err := listener.Accept()
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { c.Close() })
+					c.SetReadDeadline(time.Now().Add(2 * time.Second))
+					var b [4096]byte
+					if _, err := c.Read(b[:]); err != nil {
+						t.Fatal(err)
+					}
+					return c
+				}
+				first := accept()
+				if !redial {
+					listener.Close()
+				}
+				first.Close()
+				if redial {
+					accept()
+					cancel()
+				}
+				select {
+				case failed := <-done:
+					if !failed {
+						t.Fatal("collection unexpectedly succeeded")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("collection did not promptly stop")
+				}
+			})
+		}
+	}
+}
+
+func TestParseWalkMultilineEquals(t *testing.T) {
+	const value = "one\nnot an OID = more\nnot/an/oid = still more"
+	rows, err := ParseWalk("sysDescr.0 = STRING: " + value + "\nIF-MIB::ifDescr.1 = STRING: port")
+	if err != nil || len(rows) != 2 || rows[0].Value != value || rows[1].OID != ".1.3.6.1.2.1.2.2.1.2.1" {
+		t.Fatal(rows, err)
 	}
 }

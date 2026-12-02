@@ -15,6 +15,8 @@ import (
 	"zabbix-proxy/internal/snmp"
 )
 
+const maxPreprocessBytes = 32 << 20
+
 var supportedSteps = map[string]bool{}
 
 func init() {
@@ -43,16 +45,16 @@ func preprocessSample(ctx context.Context, it config.Item, value string, clock f
 	if len(runtimes) > 0 {
 		js = runtimes[0]
 	}
-	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, js)
+	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, js, nil)
 }
 
 func preprocessAt(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string) (string, bool, error) {
 	return preprocessPipelineAt(ctx, it, value, seconds, ns, get, updates, true, nil)
 }
 func preprocessPipelineAt(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error)) (out string, dropped bool, pipelineErr error) {
-	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, nil)
+	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, nil, nil)
 }
-func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error), js *native.JavaScriptRuntime) (out string, dropped bool, pipelineErr error) {
+func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error), js *native.JavaScriptRuntime, cache *parsedPayload) (out string, dropped bool, pipelineErr error) {
 	clock := float64(seconds) + float64(ns)/1e9
 	prefix := preprocessingPrefix(it)
 	pending := map[string]string{}
@@ -78,13 +80,20 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 		}
 		var err error
 		discard := false
+		if cache != nil && cache.raw != value {
+			cache = nil
+		}
 		switch s.Type {
 		case "PROMETHEUS_PATTERN", "PROMETHEUS_TO_JSON":
-			value, err = prometheusPreprocess(value, p(0), p(1), p(2), s.Type == "PROMETHEUS_TO_JSON")
+			value, err = prometheusPreprocess(value, p(0), p(1), p(2), s.Type == "PROMETHEUS_TO_JSON", cache)
 		case "XML_TO_JSON":
 			value, err = native.XMLToJSON(value)
 		case "SNMP_WALK_VALUE", "SNMP_WALK_TO_JSON", "SNMP_GET_VALUE":
-			value, err = snmp.Preprocess(s.Type, value, s.Params)
+			if cache != nil && s.Type != "SNMP_GET_VALUE" {
+				value, err = cache.walkValue(s.Type, s.Params)
+			} else {
+				value, err = snmp.Preprocess(s.Type, value, s.Params)
+			}
 		case "MULTIPLIER":
 			input := strings.Trim(value, " \t\r\n")
 			integer, integerError := strconv.ParseUint(input, 10, 64)
@@ -119,7 +128,11 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				a, err = strconv.ParseFloat(input, 64)
 				if err == nil {
 					b, err = strconv.ParseFloat(p(0), 64)
-					value = strconv.FormatFloat(a*b, 'g', -1, 64)
+					if err == nil && !finiteFloat(a*b) {
+						err = fmt.Errorf("multiplier requires a finite result")
+					} else if err == nil {
+						value = strconv.FormatFloat(a*b, 'g', -1, 64)
+					}
 				}
 			}
 
@@ -130,7 +143,13 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 		case "RTRIM":
 			value = strings.TrimRight(value, p(0))
 		case "REPLACE", "STR_REPLACE":
-			value = strings.ReplaceAll(value, p(0), p(1))
+			old, replacement := p(0), p(1)
+			n, growth := strings.Count(value, old), len(replacement)-len(old)
+			if growth > 0 && (len(value) > maxPreprocessBytes || n > (maxPreprocessBytes-len(value))/growth) || growth <= 0 && len(value)+n*growth > maxPreprocessBytes {
+				err = fmt.Errorf("replacement exceeds 32 MiB")
+			} else {
+				value = strings.ReplaceAll(value, old, replacement)
+			}
 		case "BOOL_TO_DECIMAL":
 			switch strings.ToLower(value) {
 			case "true", "t", "yes", "y", "on", "up", "running", "enabled", "available", "ok", "master":
@@ -184,7 +203,10 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 							break
 						}
 						if p(1) != "" {
-							out = config.RegexOutput(p(1), groups)
+							out, err = config.RegexOutputChecked(p(1), groups)
+							if err != nil {
+								break
+							}
 						}
 						if s.Type == "ERROR_FIELD_REGEX" {
 							if reason := strings.Trim(out, " \t\r\n"); reason != "" {
@@ -198,7 +220,11 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 			}
 		case "JSONPATH", "ERROR_FIELD_JSON":
 			var out string
-			out, err = jsonPath(value, p(0))
+			if cache != nil {
+				out, err = cache.jsonPath(p(0))
+			} else {
+				out, err = jsonPath(value, p(0))
+			}
 			if s.Type == "ERROR_FIELD_JSON" {
 				if err == nil {
 					if out == "" {
@@ -264,10 +290,7 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				}
 				switch s.Type {
 				case "SIMPLE_CHANGE", "CHANGE_PER_SECOND":
-					if raw != "" && (elapsed < 0 || s.Type == "CHANGE_PER_SECOND" && elapsed == 0) {
-						discard = true
-						break
-					}
+					noRate := s.Type == "CHANGE_PER_SECOND" && elapsed <= 0
 					if it.ValueType == "uint" {
 						var current, before uint64
 						current, err = unsignedValue(value)
@@ -275,7 +298,7 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 							discard = true
 						} else if err == nil {
 							before, err = unsignedValue(prev.Value)
-							if current < before {
+							if current < before || noRate {
 								discard = true
 							} else if err == nil {
 								difference := current - before
@@ -290,18 +313,25 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 					}
 					var a, b float64
 					a, err = strconv.ParseFloat(value, 64)
+					if err == nil && !finiteFloat(a) {
+						err = fmt.Errorf("change requires a finite value")
+					}
 					if raw == "" && err == nil {
 						discard = true
 					} else if err == nil {
 						b, err = strconv.ParseFloat(prev.Value, 64)
-						if a < b && s.Type == "CHANGE_PER_SECOND" {
+						if a < b || noRate {
 							discard = true
 						} else {
 							n := a - b
 							if s.Type == "CHANGE_PER_SECOND" {
 								n /= elapsed
 							}
-							value = strconv.FormatFloat(n, 'g', -1, 64)
+							if err == nil && !finiteFloat(n) {
+								err = fmt.Errorf("change requires a finite result")
+							} else if err == nil {
+								value = strconv.FormatFloat(n, 'g', -1, 64)
+							}
 						}
 					}
 				case "DISCARD_UNCHANGED":
@@ -316,8 +346,9 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 					discard = raw != "" && value == prev.Value && elapsed < d
 				}
 				change := s.Type == "SIMPLE_CHANGE" || s.Type == "CHANGE_PER_SECOND"
-				advance := raw == "" || elapsed > 0 || elapsed == 0 && s.Type == "SIMPLE_CHANGE"
-				if err == nil && (!discard || change && advance) {
+				// A valid counter observation becomes the next baseline even when
+				// a reset or nonpositive rate interval suppresses this output.
+				if err == nil && (!discard || change) {
 					b, _ := json.Marshal(previous{Value: cur, Time: clock, Clock: seconds, NS: ns})
 					pending[key] = string(b)
 				} else if err == nil {

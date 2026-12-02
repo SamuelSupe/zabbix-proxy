@@ -58,23 +58,17 @@ func (s *Store) ExpireSNMPReceipts(ctx context.Context, clock int64) error {
 	if err := s.ready(ctx); err != nil {
 		return err
 	}
-	t := transaction{State: map[string]*string{}}
-	for key, value := range s.data.State {
-		if strings.HasPrefix(key, "snmp:receipt:") {
-			until, _ := strconv.ParseInt(value, 10, 64)
-			if until <= clock {
-				t.State[key] = nil
-			}
-			if len(t.State) >= 4096 {
-				if err := s.append(ctx, t); err != nil {
-					return err
-				}
-				t.State = make(map[string]*string)
-			}
-		}
-	}
-	if len(t.State) == 0 {
+	if len(s.snmpReceipts) == 0 {
 		return nil
 	}
-	return s.append(ctx, t)
+	b := pruneBatch{s: s, ctx: ctx}
+	for key, until := range s.snmpReceipts {
+		if until <= clock {
+			if err := b.reserve(len(key)); err != nil {
+				return err
+			}
+			b.tx.State[key] = nil
+		}
+	}
+	return b.flush()
 }

@@ -2,9 +2,9 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,7 +25,8 @@ func init() {
 type itemFilter struct {
 	host, key string
 	params    []string
-	condition string
+	condition *expr
+	atoms     []filterPredicate
 }
 
 var filterAtom = regexp.MustCompile(`\b(group|tag)\s*(=|<>)\s*("(?:[^"\\]|\\.)*")`)
@@ -37,7 +38,7 @@ func parseItemFilter(reference, host string) (itemFilter, error) {
 		if !strings.HasSuffix(condition, "]") {
 			return f, fmt.Errorf("unclosed foreach condition")
 		}
-		f.condition = condition[:len(condition)-1]
+		condition = condition[:len(condition)-1]
 	}
 	if !strings.HasPrefix(base, "/") {
 		return f, fmt.Errorf("foreach requires item filter")
@@ -66,60 +67,64 @@ func parseItemFilter(reference, host string) (itemFilter, error) {
 	if !has && !strings.Contains(base, "*") {
 		return f, fmt.Errorf("foreach does not support a single item query")
 	}
-	if _, err = f.matchesCondition(config.Host{}, config.Item{}); err != nil {
-		return f, err
+	if condition != "" {
+		err = f.compileCondition(condition)
 	}
-	return f, nil
+	return f, err
 }
-func (f itemFilter) matchesCondition(h config.Host, it config.Item) (bool, error) {
-	if f.condition == "" {
-		return true, nil
+
+type filterPredicate struct {
+	group, negative, withValue bool
+	name, value                string
+}
+
+func (f *itemFilter) compileCondition(condition string) error {
+	syntax := filterAtom.ReplaceAllString(condition, "")
+	if strings.NewReplacer("and", "", "or", "", "not", "", "(", "", ")", "", " ", "", "\t", "", "\n", "").Replace(syntax) != "" {
+		return fmt.Errorf("invalid foreach condition operands")
 	}
-	syntax := filterAtom.ReplaceAllString(f.condition, "")
-	rest := strings.NewReplacer("and", "", "or", "", "not", "", "(", "", ")", "", " ", "", "\t", "", "\n", "").Replace(syntax)
-	if rest != "" {
-		return false, fmt.Errorf("invalid foreach condition operands")
-	}
-	invalid := false
-	expression := filterAtom.ReplaceAllStringFunc(f.condition, func(atom string) string {
+	var parseErr error
+	source := filterAtom.ReplaceAllStringFunc(condition, func(atom string) string {
 		p := filterAtom.FindStringSubmatch(atom)
-		value, e := strconv.Unquote(p[3])
-		if e != nil {
-			invalid = true
-			return "0"
+		value, err := strconv.Unquote(p[3])
+		if err != nil {
+			parseErr = err
 		}
-		exists := false
-		if p[1] == "group" {
-			for _, g := range h.Groups {
-				exists = exists || g == value
-			}
-		} else {
-			name, want, withValue := strings.Cut(value, ":")
-			actual, ok := it.Tags[name]
-			exists = ok && (len(actual) > 0) && (!withValue || it.Tags.Has(name, want))
+		predicate := filterPredicate{group: p[1] == "group", negative: p[2] == "<>", name: value}
+		if !predicate.group {
+			predicate.name, predicate.value, predicate.withValue = strings.Cut(value, ":")
 		}
-		if p[2] == "<>" {
-			exists = !exists
-		}
-		if exists {
-			return "1"
-		}
-		return "0"
+		f.atoms = append(f.atoms, predicate)
+		return "(" + strconv.Itoa(len(f.atoms)-1) + ")"
 	})
-	if invalid {
-		return false, fmt.Errorf("invalid item-filter string")
+	if parseErr != nil {
+		return parseErr
 	}
-	remaining := strings.NewReplacer("and", "", "or", "", "not", "", "(", "", ")", "", " ", "", "\t", "", "\n", "", "0", "", "1", "").Replace(expression)
-	if remaining != "" {
-		return false, fmt.Errorf("invalid foreach condition")
+	tree, err := parseExpression(source)
+	if err != nil {
+		return err
 	}
-	expression = strings.ReplaceAll(expression, "not(", "not (")
-	tree, e := parseExpression(expression)
-	if e != nil {
-		return false, e
+	f.condition = tree
+	return nil
+}
+
+func (f itemFilter) test(x *expr, h config.Host, it config.Item) bool {
+	switch x.op {
+	case "and":
+		return f.test(x.left, h, it) && f.test(x.right, h, it)
+	case "or":
+		return f.test(x.left, h, it) || f.test(x.right, h, it)
+	case "not":
+		return !f.test(x.left, h, it)
 	}
-	v := tree.eval(func(string, []string) val { return val{} })
-	return v.known && v.n != 0, nil
+	p := f.atoms[x.literal.u]
+	match := false
+	if p.group {
+		match = slices.Contains(h.Groups, p.name)
+	} else {
+		match = len(it.Tags[p.name]) > 0 && (!p.withValue || it.Tags.Has(p.name, p.value))
+	}
+	return match != p.negative
 }
 func (f itemFilter) matches(h config.Host, it config.Item) bool {
 	if !config.Active(h.Enabled) || !config.Active(it.Enabled) || f.host != "*" && h.Name != f.host {
@@ -134,8 +139,7 @@ func (f itemFilter) matches(h config.Host, it config.Item) bool {
 			return false
 		}
 	}
-	yes, err := f.matchesCondition(h, it)
-	return err == nil && yes
+	return f.condition == nil || f.test(f.condition, h, it)
 }
 func validateForeach(fn string, args []string, host string, profile string) (itemFilter, error) {
 	if len(args) == 0 {
@@ -202,11 +206,19 @@ func validateForeach(fn string, args []string, host string, profile string) (ite
 	return filter, nil
 }
 func (e *Engine) foreach(ctx context.Context, s *config.Snapshot, h *config.Host, in *store.Input, r *store.Result, fn string, args []string) val {
-	plan, err := e.compiled(s)
-	if err != nil {
+	plan, _ := ctx.Value(executionPlanKey{}).(*executionPlan)
+	var err error
+	if plan == nil {
+		plan, err = e.compiled(s)
+		if err != nil {
+			return val{}
+		}
+		ctx = context.WithValue(ctx, executionPlanKey{}, plan)
+	}
+	if len(args) == 0 {
 		return val{}
 	}
-	selected, ok := plan.foreach[foreachKey(fn, args, h.Name)]
+	selected, ok := plan.lookup.foreach[filterKey{h.Name, args[0]}]
 	if !ok {
 		filter, err := validateForeach(fn, args, h.Name, h.SemanticsVersion)
 		if err != nil {
@@ -283,10 +295,8 @@ func (e *Engine) foreach(ctx context.Context, s *config.Snapshot, h *config.Host
 
 type itemSelection struct{ host, item int }
 
-func foreachKey(fn string, args []string, host string) string {
-	body, _ := json.Marshal(args)
-	return host + "\x00" + fn + "\x00" + string(body)
-}
+type filterKey struct{ host, reference string }
+
 func selectItems(s *config.Snapshot, filter itemFilter) []itemSelection {
 	selected := []itemSelection{}
 	for hi, h := range s.Hosts {

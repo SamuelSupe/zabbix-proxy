@@ -32,9 +32,13 @@ func (e *Engine) processBatch(ctx context.Context) error {
 	// continue to use the committed store while the batch is computed.
 	view := context.WithValue(ctx, computationKey{}, batch)
 	var processErr error
+	var snap *config.Snapshot
+	var plan *executionPlan
 	for i := range batch.Inputs {
 		in := &batch.Inputs[i]
-		snap, plan, err := e.processingPlan(view, in.Revision)
+		if snap == nil || snap.Revision != in.Revision {
+			snap, plan, err = e.processingPlan(view, in.Revision)
+		}
 		if err != nil {
 			processErr = err
 			break
@@ -71,9 +75,10 @@ func (e *Engine) processIndependent(ctx context.Context, inputs []store.Input) (
 	if err != nil {
 		return false, err
 	}
-	if len(plan.always) != 0 || snap.HostObjects != nil && config.Active(snap.HostObjects.Enabled) {
+	if len(plan.always) != 0 {
 		return false, nil
 	}
+	var occupied [4]bool
 	count, scripts := 0, false
 	seen := make(map[int64]bool, len(e.javascript))
 	for i := range inputs[:min(len(inputs), len(e.javascript))] {
@@ -91,7 +96,14 @@ func (e *Engine) processIndependent(ctx context.Context, inputs []store.Input) (
 			break
 		}
 		seen[in.ItemID] = true
-		scripts = scripts || plan.singleCommit[in.ItemID]
+		if plan.singleCommit[in.ItemID] {
+			slot := uint64(in.ItemID) % uint64(len(e.javascript))
+			if occupied[slot] {
+				break
+			}
+			occupied[slot] = true
+			scripts = true
+		}
 		count++
 	}
 	if count < 2 || !scripts {
@@ -141,9 +153,47 @@ func (e *Engine) readHistory(ctx context.Context, item, since, until, ns int64, 
 	return e.Store.HistoryAt(ctx, item, since, until, ns, limit)
 }
 
-func (e *Engine) readTriggerStates(ctx context.Context, snap *config.Snapshot) (map[string]string, error) {
+func (e *Engine) stateValues(ctx context.Context, keys []string, pending map[string]string) ([]string, error) {
+	values := make([]string, len(keys))
+	read := e.Store.StateValues
 	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
-		return batch.TriggerStates(ctx, snap)
+		read = batch.StateValues
 	}
-	return e.Store.TriggerStates(ctx, snap)
+	if len(pending) == 0 {
+		return values, read(ctx, keys, values)
+	}
+	first := 0
+	for first < len(keys) {
+		if _, ok := pending[keys[first]]; ok {
+			break
+		}
+		first++
+	}
+	if first == len(keys) {
+		return values, read(ctx, keys, values)
+	}
+	missing := make([]string, first, len(keys))
+	copy(missing, keys[:first])
+	for _, key := range keys[first:] {
+		if _, ok := pending[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	stored := make([]string, len(missing))
+	if len(missing) > 0 {
+		if err := read(ctx, missing, stored); err != nil {
+			return nil, err
+		}
+	} else if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i, key := range keys {
+		if v, ok := pending[key]; ok {
+			values[i] = v
+		} else {
+			values[i] = stored[0]
+			stored = stored[1:]
+		}
+	}
+	return values, nil
 }

@@ -142,11 +142,12 @@ func (c *Config) Import(path string) error {
 	if e != nil {
 		return e
 	}
+	hash := digest(b)
 	part := &Config{}
-	if e := part.importBytes(b, Source{Kind: "import", Name: path, Digest: digest(b)}); e != nil {
+	if e := part.importBytes(b, Source{Kind: "import", Name: path, Digest: hash}); e != nil {
 		return e
 	}
-	part.Files = map[string]string{path: digest(b)}
+	part.Files = map[string]string{path: hash}
 	merged := Merge(c, part)
 	c.Hosts = merged.Hosts
 	c.Templates = merged.Templates
@@ -166,6 +167,10 @@ func (c *Config) importBytes(b []byte, source Source) error {
 	if e != nil {
 		return e
 	}
+	return c.importExport(x, source)
+}
+
+func (c *Config) importExport(x export, source Source) error {
 	source.Version = x.Version
 	c.Sources = append(c.Sources, source)
 	if x.Version != "6.0" && x.Version != "7.0" && x.Version != "7.4" {
@@ -243,7 +248,12 @@ func hostInventoryExportDefaults(h *exportHost) {
 	}
 }
 func convertHost(t exportHost) (Host, error) {
-	h := Host{Tags: tagMap(t.Tags), Meta: mappedMeta(t.Meta, map[string]string{"host": "host", "template": "name", "interfaces": "snmp_interfaces", "discovery_rules": "items"}), InventoryMode: t.InventoryMode, Name: t.Host, VisibleName: t.Name, Macros: map[string]string{}}
+	h := Host{Meta: mappedMeta(t.Meta, map[string]string{"host": "host", "template": "name", "interfaces": "snmp_interfaces", "discovery_rules": "items"}), InventoryMode: t.InventoryMode, Name: t.Host, VisibleName: t.Name, Macros: map[string]string{}}
+	tags, tagErr := tagMap(t.Tags)
+	if tagErr != nil {
+		return h, tagErr
+	}
+	h.Tags = tags
 	h.Inventory = t.Inventory
 	if err := bindValueMaps(&t); err != nil {
 		return h, err
@@ -429,7 +439,12 @@ func convertDiscovery(v exportItem) (Item, error) {
 }
 
 func convertItem(v exportItem) (Item, error) {
-	it := Item{LogTimeFormat: v.LogTimeFormat, SNMPOID: v.SNMPOID, Meta: mappedMeta(v.Meta, map[string]string{"type": "mode", "params": "formula", "master_item": "master", "status": "enabled", "uuid": "source_id", "interface_ref": "snmp_interface", "logtimefmt": "log_time_format", "valuemap": "value_map"}), SourceID: v.UUID, Name: v.Name, Key: v.Key, Delay: v.Delay, Timeout: v.Timeout, History: v.History, Trends: v.Trends, Tags: tagMap(v.Tags), Formula: v.Params, Master: v.Master.Key}
+	it := Item{LogTimeFormat: v.LogTimeFormat, SNMPOID: v.SNMPOID, Meta: mappedMeta(v.Meta, map[string]string{"type": "mode", "params": "formula", "master_item": "master", "status": "enabled", "uuid": "source_id", "interface_ref": "snmp_interface", "logtimefmt": "log_time_format", "valuemap": "value_map"}), SourceID: v.UUID, Name: v.Name, Key: v.Key, Delay: v.Delay, Timeout: v.Timeout, History: v.History, Trends: v.Trends, Formula: v.Params, Master: v.Master.Key}
+	tags, tagErr := tagMap(v.Tags)
+	if tagErr != nil {
+		return it, tagErr
+	}
+	it.Tags = tags
 	it.InventoryLink, it.Units, it.ValueMap = v.InventoryLink, v.Units, v.resolvedValueMap
 	if v.Discover == "NO_DISCOVER" || v.Discover == "1" {
 		off := false
@@ -509,7 +524,12 @@ func convertItem(v exportItem) (Item, error) {
 	return it, nil
 }
 func convertTrigger(v exportTrigger) (Trigger, error) {
-	t := Trigger{CorrelationMode: v.CorrelationMode, CorrelationTag: v.CorrelationTag, ManualClose: v.ManualClose == "YES" || v.ManualClose == "1", Tags: tagMap(v.Tags), Meta: mappedMeta(v.Meta, map[string]string{"uuid": "id", "priority": "severity", "status": "enabled", "type": "event_mode"}), ID: v.UUID, SourceID: v.UUID, Name: v.Name, EventName: v.EventName, Expression: v.Expression, Recovery: v.Recovery, RecoveryMode: v.RecoveryMode}
+	t := Trigger{CorrelationMode: v.CorrelationMode, CorrelationTag: v.CorrelationTag, ManualClose: v.ManualClose == "YES" || v.ManualClose == "1", Meta: mappedMeta(v.Meta, map[string]string{"uuid": "id", "priority": "severity", "status": "enabled", "type": "event_mode"}), ID: v.UUID, SourceID: v.UUID, Name: v.Name, EventName: v.EventName, Expression: v.Expression, Recovery: v.Recovery, RecoveryMode: v.RecoveryMode}
+	tags, tagErr := tagMap(v.Tags)
+	if tagErr != nil {
+		return t, tagErr
+	}
+	t.Tags = tags
 	if v.Discover == "NO_DISCOVER" || v.Discover == "1" {
 		off := false
 		t.Discover = &off
@@ -538,11 +558,18 @@ func convertTrigger(v exportTrigger) (Trigger, error) {
 	return t, nil
 }
 
+var xmlContainerElement = map[string]string{"valuemaps": "valuemap", "mappings": "mapping", "groups": "group", "tags": "tag", "host_prototypes": "host_prototype", "group_links": "group_link", "group_prototypes": "group_prototype", "hosts": "host", "templates": "template", "items": "item", "macros": "macro", "parameters": "parameter", "preprocessing": "step", "discovery_rules": "discovery_rule", "item_prototypes": "item_prototype", "triggers": "trigger", "interfaces": "interface", "conditions": "condition", "lld_macro_paths": "lld_macro_path", "dependencies": "dependency", "trigger_prototypes": "trigger_prototype", "overrides": "override", "operations": "operation"}
+
 // XML exports encode plural containers as nested singular elements.
 func xmlMap(b []byte) (map[string]any, error) {
 	d := xml.NewDecoder(bytes.NewReader(b))
-	var read func(xml.StartElement) (any, error)
-	read = func(start xml.StartElement) (any, error) {
+	nodes := 0
+	var read func(xml.StartElement, int) (any, error)
+	read = func(start xml.StartElement, depth int) (any, error) {
+		nodes++
+		if depth > 64 || nodes > 200_000 {
+			return nil, fmt.Errorf("XML export exceeds 64 levels or 200000 elements")
+		}
 		m := map[string]any{}
 		var txt strings.Builder
 		for {
@@ -554,7 +581,7 @@ func xmlMap(b []byte) (map[string]any, error) {
 			case xml.CharData:
 				txt.Write(t)
 			case xml.StartElement:
-				v, e := read(t)
+				v, e := read(t, depth+1)
 				if e != nil {
 					return nil, e
 				}
@@ -571,8 +598,7 @@ func xmlMap(b []byte) (map[string]any, error) {
 				if len(m) == 0 {
 					return strings.TrimSpace(txt.String()), nil
 				}
-				singular := map[string]string{"valuemaps": "valuemap", "mappings": "mapping", "groups": "group", "tags": "tag", "host_prototypes": "host_prototype", "group_links": "group_link", "group_prototypes": "group_prototype", "hosts": "host", "templates": "template", "items": "item", "macros": "macro", "parameters": "parameter", "preprocessing": "step", "discovery_rules": "discovery_rule", "item_prototypes": "item_prototype", "triggers": "trigger", "interfaces": "interface", "conditions": "condition", "lld_macro_paths": "lld_macro_path", "dependencies": "dependency", "trigger_prototypes": "trigger_prototype", "overrides": "override", "operations": "operation"}
-				if k, ok := singular[start.Name.Local]; ok {
+				if k, ok := xmlContainerElement[start.Name.Local]; ok {
 					v, exists := m[k]
 					if !exists {
 						return []any{}, nil
@@ -595,8 +621,11 @@ func xmlMap(b []byte) (map[string]any, error) {
 			return nil, e
 		}
 		if start, ok := tok.(xml.StartElement); ok {
-			v, e := read(start)
-			return map[string]any{start.Name.Local: v}, e
+			v, e := read(start, 1)
+			if e != nil {
+				return nil, e
+			}
+			return map[string]any{start.Name.Local: v}, nil
 		}
 	}
 }
@@ -668,12 +697,12 @@ func decodeExport(b []byte) (export, error) {
 	var doc struct {
 		Export export `yaml:"zabbix_export"`
 	}
-	if e := yaml.Unmarshal(b, &doc); e != nil {
-		return export{}, e
-	}
 
 	var node yaml.Node
 	if err := yaml.Unmarshal(b, &node); err != nil {
+		return export{}, err
+	}
+	if err := node.Decode(&doc); err != nil {
 		return export{}, err
 	}
 	if issues := auditExport(&node, reflect.TypeOf(doc), "", "", "", 0); len(issues) > 0 {
@@ -693,13 +722,16 @@ func exportFormat(b []byte) string {
 	return "yaml"
 }
 
-func tagMap(tags []Tag) Tags {
+func tagMap(tags []Tag) (Tags, error) {
 	if tags == nil {
-		return nil
+		return nil, nil
 	}
 	result := Tags{}
 	for _, tag := range tags {
+		if tag.Tag == "" {
+			return nil, fmt.Errorf("tag name must not be empty")
+		}
 		result.Add(tag.Tag, tag.Value)
 	}
-	return result
+	return result, nil
 }

@@ -127,7 +127,7 @@ func bindAPIItemIDs(ctx context.Context, base *Config, client *apiClient, hostID
 
 // Exported host definitions omit direct prototype UUIDs and the host policy
 // for inherited rules. Read both from the same selected discovery-rule set.
-func bindAPIPrototypeIDs(ctx context.Context, base *Config, client *apiClient, hostIDs map[string]string, effective []Host, endpoint string) error {
+func bindAPIPrototypeIDs(ctx context.Context, base *Config, client *apiClient, hostIDs, idToHost map[string]string, effective []Host, endpoint string) error {
 	type expectedRule struct {
 		item      *Item
 		host      *Host
@@ -247,7 +247,7 @@ func bindAPIPrototypeIDs(ctx context.Context, base *Config, client *apiClient, h
 			return err
 		}
 	}
-	return readAPIPrototypes(ctx, client, hostIDs, ids, targets, scope)
+	return readAPIPrototypes(ctx, client, idToHost, ids, targets, scope)
 }
 
 type apiTriggerIdentity struct {
@@ -275,7 +275,7 @@ type apiTriggerIdentity struct {
 	} `json:"hosts"`
 }
 
-func bindAPITriggers(ctx context.Context, base *Config, client *apiClient, hostIDs map[string]string, effective []Host, endpoint string) error {
+func bindAPITriggers(ctx context.Context, base *Config, client *apiClient, hostIDs, idToHost map[string]string, effective []Host, endpoint string) error {
 	wanted := map[string]Trigger{}
 	owners := map[string]*Host{}
 	for hi := range base.Hosts {
@@ -304,7 +304,7 @@ func bindAPITriggers(ctx context.Context, base *Config, client *apiClient, hostI
 	seen := map[string]bool{}
 	scope := "api:" + digest([]byte(endpoint))[:16] + ":trigger:"
 	for _, value := range values {
-		if err := value.expand(hostIDs); err != nil {
+		if err := value.expand(idToHost); err != nil {
 			return err
 		}
 		ref := triggerReference(value.Name, value.Expression, value.Recovery)
@@ -469,14 +469,10 @@ func bindLocalItemMigrations(it *Item) {
 
 // expandExpression also expands user macros on some Server versions. Rebuild
 // only the function-ID placeholders so exported macro definitions stay intact.
-func (t *apiTriggerIdentity) expand(hostIDs map[string]string) error {
-	hosts := map[string]string{}
-	for name, id := range hostIDs {
-		hosts[id] = name
-	}
+func (t *apiTriggerIdentity) expand(idToHost map[string]string) error {
 	items := map[string]string{}
 	for _, item := range t.Items {
-		if host := hosts[item.HostID]; host != "" {
+		if host := idToHost[item.HostID]; host != "" {
 			items[item.ID] = "/" + host + "/" + item.Key
 		}
 	}

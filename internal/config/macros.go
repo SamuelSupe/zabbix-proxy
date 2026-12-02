@@ -56,62 +56,79 @@ func resolveUserMacroContext(token string, macros map[string]string, deferLLD bo
 	if err != nil {
 		return "", false, err
 	}
+	if !hasContext {
+		if v, ok := macros[token]; ok {
+			return v, true, nil
+		}
+		return "", false, fmt.Errorf("unresolved macro %s", token)
+	}
 	if deferLLD && strings.Contains(ctx, "{#") {
 		return token, false, nil
 	}
-	if hasContext {
-		var keys []string
-		for key := range macros {
-			if strings.HasPrefix(key, "{$"+name+":") {
-				keys = append(keys, key)
-			}
+	var levels map[string]int
+	if len(priorities) != 0 {
+		levels = priorities[0]
+	}
+	// Rank zero is the nearest scope. Its exact context wins over every regex.
+	if !isRegexDefinition(token) && levels[token] == 0 {
+		if v, ok := macros[token]; ok {
+			return v, true, nil
 		}
-		var levels map[string]int
-		if len(priorities) != 0 {
-			levels = priorities[0]
+	}
+	prefix := "{$" + name + ":"
+	if ctx == "" {
+		key := prefix + `""}`
+		if v, ok := macros[key]; ok && levels[key] == 0 {
+			return v, true, nil
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			a, b := keys[i], keys[j]
-			if levels[a] != levels[b] {
-				return levels[a] < levels[b]
-			}
-			if isRegexDefinition(a) != isRegexDefinition(b) {
-				return !isRegexDefinition(a)
-			}
-			return a < b
-		})
-		var match string
-		rank, matched := 0, false
-		for _, key := range keys {
-			if matched && rank != levels[key] {
-				return match, true, nil
-			}
-			_, candidate, _, err := macroParts(key)
+	}
+	var keys []string
+	for key := range macros {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if levels[a] != levels[b] {
+			return levels[a] < levels[b]
+		}
+		if isRegexDefinition(a) != isRegexDefinition(b) {
+			return !isRegexDefinition(a)
+		}
+		return a < b
+	})
+	var match string
+	rank, matched := 0, false
+	for _, key := range keys {
+		if matched && rank != levels[key] {
+			return match, true, nil
+		}
+		_, candidate, _, err := macroParts(key)
+		if err != nil {
+			return "", false, err
+		}
+		if isRegexDefinition(key) {
+			pattern, err := unquoteContext(strings.TrimPrefix(candidate, "regex:"))
 			if err != nil {
 				return "", false, err
 			}
-			if isRegexDefinition(key) {
-				pattern, err := unquoteContext(strings.TrimPrefix(candidate, "regex:"))
-				if err != nil {
-					return "", false, err
-				}
-				groups, err := native.Regex(pattern, ctx)
-				if err != nil {
-					return "", false, fmt.Errorf("macro %s: invalid context regex: %w", name, err)
-				}
-				if len(groups) != 0 {
-					if matched && match != macros[key] {
-						return "", false, fmt.Errorf("macro %s: ambiguous matching contexts", name)
-					}
-					match, rank, matched = macros[key], levels[key], true
-				}
-			} else if candidate == ctx {
-				return macros[key], true, nil
+			groups, err := native.Regex(pattern, ctx)
+			if err != nil {
+				return "", false, fmt.Errorf("macro %s: invalid context regex: %w", name, err)
 			}
+			if len(groups) != 0 {
+				if matched && match != macros[key] {
+					return "", false, fmt.Errorf("macro %s: ambiguous matching contexts", name)
+				}
+				match, rank, matched = macros[key], levels[key], true
+			}
+		} else if candidate == ctx {
+			return macros[key], true, nil
 		}
-		if matched {
-			return match, true, nil
-		}
+	}
+	if matched {
+		return match, true, nil
 	}
 	if replacement, ok := macros["{$"+name+"}"]; ok {
 		return replacement, true, nil
@@ -338,13 +355,16 @@ func expandFormula(s string, m map[string]string, host, profile string, prioriti
 		if e != nil {
 			return "", e
 		}
+		if len(v) > maxMacroExpansionBytes-out.Len() {
+			return "", errMacroLimit
+		}
 		out.WriteString(v)
 		depth := 0
 		quoted := false
 		k := j
 		for ; k < len(s); k++ {
 			c := s[k]
-			if c == '\\' && quoted {
+			if c == '\\' && quoted && k+1 < len(s) {
 				k++
 				continue
 			}
@@ -364,6 +384,12 @@ func expandFormula(s string, m map[string]string, host, profile string, prioriti
 				break
 			}
 		}
+		if quoted {
+			return "", fmt.Errorf("unclosed quoted item reference")
+		}
+		if k-j > maxMacroExpansionBytes-out.Len() {
+			return "", errMacroLimit
+		}
 		out.WriteString(s[j:k])
 		start = k
 		i = k - 1
@@ -371,6 +397,9 @@ func expandFormula(s string, m map[string]string, host, profile string, prioriti
 	v, e := ExpandProfile(s[start:], m, host, profile, priorities...)
 	if e != nil {
 		return "", e
+	}
+	if len(v) > maxMacroExpansionBytes-out.Len() {
+		return "", errMacroLimit
 	}
 	out.WriteString(v)
 	return out.String(), nil

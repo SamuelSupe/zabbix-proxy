@@ -35,12 +35,19 @@ func ReadRegularFile(path string, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		return io.ReadAll(f)
 	}
+	if st, err := f.Stat(); err != nil {
+		return nil, err
+	} else if st.Size() > limit {
+		return nil, fmt.Errorf("file exceeds %d bytes", limit)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err == nil && int64(len(data)) > limit {
 		return nil, fmt.Errorf("file exceeds %d bytes", limit)
 	}
 	return data, err
 }
+
+const maxSourceFileBytes = 64 << 20
 
 // ReadSourceFile reads fresh configuration bytes, allowing up to 100ms for a
 // transient missing file during replacement. Other errors return immediately.
@@ -49,7 +56,7 @@ func ReadSourceFile(path string) ([]byte, error) {
 	// mount. A source that reappears may also be visible before its first write.
 	missing := false
 	for attempt := 0; ; attempt++ {
-		data, err := ReadRegularFile(path, 0)
+		data, err := ReadRegularFile(path, maxSourceFileBytes)
 		absent := os.IsNotExist(err)
 		if attempt == 10 || !absent && !(missing && err == nil && len(data) == 0) {
 			return data, err

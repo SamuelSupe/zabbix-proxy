@@ -184,6 +184,7 @@ func mergeTriggers(base, over []Trigger) []Trigger {
 }
 func Merge(base, local *Config) *Config {
 	out := *local
+	out.pass = nil
 	out.Correlations = mergeCorrelations(base.Correlations, local.Correlations)
 	if local.Meta != nil {
 		if _, explicit := local.Meta.Fields["correlations"]; explicit && len(local.Correlations) == 0 {
@@ -270,41 +271,50 @@ func Merge(base, local *Config) *Config {
 	out.Diagnostics = append(append([]Diagnostic(nil), base.Diagnostics...), local.Diagnostics...)
 	return &out
 }
-func restoreItemMeta(dst *Item, src Item) {
-	dst.Meta = src.Meta
-	if dst.Discovery != nil && src.Discovery != nil {
-		dst.Discovery.Meta = src.Discovery.Meta
-		for i := range dst.Discovery.Prototypes {
-			restoreItemMeta(&dst.Discovery.Prototypes[i], src.Discovery.Prototypes[i])
-		}
-		for i := range dst.Discovery.Triggers {
-			dst.Discovery.Triggers[i].Meta = src.Discovery.Triggers[i].Meta
-		}
-		for i := range dst.Discovery.Hosts {
-			dst.Discovery.Hosts[i].Host.Meta = src.Discovery.Hosts[i].Host.Meta
-		}
-	}
-}
-func hostOrigins(h Host) []ObjectOrigin {
+func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 	var out []ObjectOrigin
-	add := func(kind, key string, m *Metadata) {
-		if m != nil {
-			out = append(out, ObjectOrigin{Kind: kind, Host: h.Name, Key: key, Fields: m.Fields})
+	add := func(kind, key string, m *Metadata, mask ...string) {
+		if m != nil || len(mask) != 0 {
+			origin := ObjectOrigin{Kind: kind, Host: h.Name, Key: key, RedactedFields: mask}
+			if m != nil {
+				origin.Fields = m.Fields
+			}
+			out = append(out, origin)
 		}
 	}
 	add("host", h.Name, h.Meta)
+	main, _ := AgentForItem(h, Item{})
 	for _, a := range h.AgentInterfaces {
-		add("agent_interface", a.ID, a.Meta)
+		address := a.Address
+		if a.ID == main.ID && h.Address != "" {
+			address = h.Address
+		}
+		add("agent_interface", a.ID, a.Meta, secrets.endpointFields(address, a.IP, a.DNS)...)
 	}
 	for _, s := range h.SNMPInterfaces {
-		add("snmp_interface", s.ID, s.Meta)
+		id := s.ID
+		if id == "" && len(h.SNMPInterfaces) == 1 {
+			id = "snmp1"
+		}
+		mask := secrets.endpointFields(s.Address, s.IP, s.DNS)
+		mask = append(mask, secrets.fields("security_name", s.SecurityName, "security_level", s.SecurityLevel, "auth_protocol", s.AuthProtocol, "priv_protocol", s.PrivProtocol)...)
+		add("snmp_interface", id, s.Meta, mask...)
 	}
 	var item func(Item, string)
 	item = func(it Item, key string) {
-		add("item", key, it.Meta)
+		add("item", key, it.Meta, secrets.fields("delay", it.Delay, "timeout", it.Timeout, "history", it.History, "snmp_interface", it.SNMPInterface, "snmp_oid", it.SNMPOID, "icmp_interface", it.ICMPInterface)...)
 		if d := it.Discovery; d != nil {
 			add("discovery", key, d.Meta)
 			for _, p := range d.Prototypes {
+				if p.Delay == "" {
+					p.Delay = it.Delay
+				}
+				if p.Timeout == "" {
+					p.Timeout = it.Timeout
+				}
+				if p.History == "" {
+					p.History = it.History
+				}
 				item(p, key+"/prototype/"+p.Key)
 			}
 			for _, t := range d.Triggers {

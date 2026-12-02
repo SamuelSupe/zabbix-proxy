@@ -12,20 +12,8 @@ import (
 	"zabbix-proxy/internal/store"
 )
 
-func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result, id string) (map[string]string, error) {
+func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.Host, tp *triggerPlan, in *store.Input, r *store.Result, evaluate func(string, []string) val) (map[string]string, error) {
 	values := map[string]string{"{HOST.HOST}": h.Name, "{TRIGGER.ID}": tp.trigger.ID}
-	needsInventory := false
-	needsFunctions := false
-	for name, entries := range tp.tags {
-		needsInventory = needsInventory || strings.Contains(name, "{INVENTORY.")
-		for _, text := range entries {
-			needsInventory = needsInventory || strings.Contains(text, "{INVENTORY.")
-			needsFunctions = needsFunctions || strings.Contains(text, "{FUNCTION.")
-		}
-	}
-	for _, part := range tp.eventName {
-		needsFunctions = needsFunctions || strings.Contains(part.text, "{FUNCTION.")
-	}
 	inventories := map[string]map[string]string{}
 
 	for i, reference := range tp.eventRefs {
@@ -55,24 +43,19 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 		if i >= len(tp.eventItems) {
 			continue
 		}
-		for j := range s.Hosts {
-			if !needsInventory {
-				break
-			}
-			if s.Hosts[j].Name != owner {
-				continue
-			}
+		if tp.needsInventory {
+			refHost := ctx.Value(executionPlanKey{}).(*executionPlan).lookup.hosts[owner]
 			inventory, cached := inventories[owner]
 			if !cached {
 				var err error
-				inventory, err = e.hostInventory(ctx, s, &s.Hosts[j], r)
+				inventory, err = e.hostInventory(ctx, s, refHost, r)
 				if err != nil {
 					return nil, err
 				}
 				// Native history synchronization exposes the current formatted value
 				// to event macros before the database inventory column truncates it.
-				if s.Hosts[j].InventoryMode == "AUTOMATIC" {
-					for _, item := range s.Hosts[j].Items {
+				if refHost.InventoryMode == "AUTOMATIC" {
+					for _, item := range refHost.Items {
 						if item.InventoryLink == "" {
 							continue
 						}
@@ -80,7 +63,7 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 							if sample.ItemID != item.ID {
 								continue
 							}
-							value, err := formatItemValue(item, inventoryBuffer(sample.Value), s.Hosts[j].Timezone)
+							value, err := formatItemValue(item, inventoryBuffer(sample.Value), refHost.Timezone)
 							if err != nil {
 								return nil, err
 							}
@@ -92,7 +75,7 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 			}
 			for _, field := range config.InventoryFields {
 				value := inventory[field.Key]
-				if s.Hosts[j].InventoryMode == "DISABLED" || s.Hosts[j].InventoryMode == "" {
+				if refHost.InventoryMode == "DISABLED" || refHost.InventoryMode == "" {
 					value = "*UNKNOWN*"
 				}
 				values[fmt.Sprintf("{%s%d}", field.Macro, i+1)] = value
@@ -100,10 +83,9 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 					values["{"+field.Macro+"}"] = value
 				}
 			}
-			break
 		}
 		item := &tp.eventItems[i]
-		zone, _ := time.LoadLocation(h.Timezone)
+		zone, _ := config.LoadLocation(h.Timezone)
 		if zone == nil {
 			zone = time.UTC
 		}
@@ -113,11 +95,15 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 				values["{"+name+"}"] = value
 			}
 		}
+		current, hasCurrent := e.eventSample(ctx, item.ID, in, r, false)
 		for _, prefix := range []string{"ITEM.VALUE", "ITEM.LASTVALUE"} {
 			for _, suffix := range []string{"", ".TIMESTAMP", ".DATE", ".TIME"} {
 				put(prefix+suffix, "*UNKNOWN*")
 			}
-			sample, found := e.eventSample(ctx, item.ID, in, r, prefix == "ITEM.LASTVALUE")
+			sample, found := current, hasCurrent
+			if prefix == "ITEM.LASTVALUE" {
+				sample, found = e.eventSample(ctx, item.ID, in, r, true)
+			}
 			if !found {
 				put(prefix, "*UNKNOWN*")
 				continue
@@ -131,9 +117,8 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 		for _, name := range []string{"ITEM.LOG.SOURCE", "ITEM.LOG.EVENTID", "ITEM.LOG.NSEVERITY", "ITEM.LOG.SEVERITY", "ITEM.LOG.TIMESTAMP", "ITEM.LOG.DATE", "ITEM.LOG.TIME"} {
 			put(name, "*UNKNOWN*")
 		}
-		sample, found := e.eventSample(ctx, item.ID, in, r, false)
-		if item.ValueType == "log" && found && sample.Log != nil {
-			log := sample.Log
+		if item.ValueType == "log" && hasCurrent && current.Log != nil {
+			log := current.Log
 			if strings.HasPrefix(item.Key, "eventlog[") {
 				put("ITEM.LOG.SOURCE", log.Source)
 				put("ITEM.LOG.EVENTID", strconv.FormatInt(log.EventID, 10))
@@ -159,30 +144,23 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 			}
 		}
 	}
-	if !needsFunctions {
-		return values, nil
-	}
-	for _, set := range []struct {
-		prefix string
-		tree   *expr
-	}{{"FUNCTION.VALUE", tp.expression}, {"FUNCTION.RECOVERY.VALUE", tp.recovery}} {
-		for i, call := range expressionFunctions(set.tree) {
-			v := call.eval(func(fn string, args []string) val { return e.function(ctx, s, h, in, r, fn, args) })
+	for set, prefix := range []string{"FUNCTION.VALUE", "FUNCTION.RECOVERY.VALUE"} {
+		for i, call := range tp.functionSlots[set] {
+			v := call.eval(evaluate)
 			text := "*UNKNOWN*"
 			if v.known && !v.vector {
 				text = valueString(v)
 			}
-			values[fmt.Sprintf("{%s%d}", set.prefix, i+1)] = text
+			values[fmt.Sprintf("{%s%d}", prefix, i+1)] = text
 			if i == 0 {
-				values["{"+set.prefix+"}"] = text
+				values["{"+prefix+"}"] = text
 			}
 		}
 	}
 	return values, nil
 }
-func (e *Engine) eventTags(s *config.Snapshot, h *config.Host, tp *triggerPlan, values map[string]string) (config.Tags, error) {
+func (e *Engine) eventTags(h *config.Host, tp *triggerPlan, values map[string]string) (config.Tags, error) {
 	tags := config.Tags{}
-	sets := tp.tags
 
 	keyValues := map[string]string{}
 	tagValues := map[string]string{}
@@ -203,25 +181,34 @@ func (e *Engine) eventTags(s *config.Snapshot, h *config.Host, tp *triggerPlan, 
 			keyValues[token] = "*UNKNOWN*"
 		}
 	}
-	for name, entries := range sets {
-		for _, value := range entries {
-			key, err := config.ExpandEventMacrosIn(name, keyValues, h.SemanticsVersion, h.Timezone)
+	// Leave room in even a single retained fault for its title, identity and recovery.
+	const tagBudget = maxFaultBytes / 2
+	used := 0
+	for _, name := range tp.tagNames {
+		key, err := expandEventField(name, keyValues, h, 255)
+		if err != nil {
+			return nil, err
+		}
+		if key == "" {
+			continue
+		}
+		for _, value := range tp.tags[name] {
+			text, err := expandEventField(value, tagValues, h, 255)
 			if err != nil {
 				return nil, err
 			}
-			text, err := config.ExpandEventMacrosIn(value, tagValues, h.SemanticsVersion, h.Timezone)
-			if err != nil {
-				return nil, err
+			if tags.Has(key, text) {
+				continue
 			}
-			if len([]rune(key)) > 255 {
-				key = string([]rune(key)[:255])
+			if len(tags[key]) == 0 {
+				used += len(key) + 8
 			}
-			if len([]rune(text)) > 255 {
-				text = string([]rune(text)[:255])
+			used += len(text) + 8
+			if used > tagBudget {
+				e.warnRetention(tp.trigger.ID, "event tag byte limit reached", used)
+				return tags, nil
 			}
-			if key != "" {
-				tags.Add(key, text)
-			}
+			tags.Add(key, text)
 		}
 	}
 	return tags, nil

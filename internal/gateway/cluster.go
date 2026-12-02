@@ -49,18 +49,22 @@ type domainPlacement struct {
 }
 
 type clusterDomain struct {
-	config *config.Config
-	store  atomic.Pointer[store.Store]
-	active atomic.Pointer[Gateway]
+	handlers sync.RWMutex
+	config   *config.Config
+	store    atomic.Pointer[store.Store]
+	active   atomic.Pointer[Gateway]
 }
 
 type clusterNode struct {
-	config  clusterConfig
-	proxies []netip.Prefix
-	clients map[string]*http.Client
-	local   map[string]*clusterDomain
-	agents  atomic.Pointer[agentDirectory]
-	control func(*Gateway, string) (func(), error)
+	config     clusterConfig
+	proxies    []netip.Prefix
+	clients    map[string]*http.Client
+	walClients map[string]*http.Client
+	relaySlots chan struct{}
+	frameBytes atomic.Int64
+	local      map[string]*clusterDomain
+	agents     atomic.Pointer[agentDirectory]
+	control    func(*Gateway, string) (func(), error)
 }
 
 var clusterName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -158,13 +162,14 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 		return fmt.Errorf("invalid cluster CA")
 	}
 	c := &clusterNode{config: cfg, proxies: proxies, local: map[string]*clusterDomain{}, clients: map[string]*http.Client{}, control: control}
+	c.walClients = make(map[string]*http.Client)
+	c.relaySlots = make(chan struct{}, cfg.Workers)
 	for id := range cfg.Nodes {
-		transport := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{
-			RootCAs: roots, Certificates: []tls.Certificate{pair}, ServerName: id, MinVersion: tls.VersionTLS12,
-		}}
-		defer transport.CloseIdleConnections()
-		c.clients[id] = &http.Client{Transport: transport, Timeout: 8 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		tc := &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}, ServerName: id, MinVersion: tls.VersionTLS12}
+		c.clients[id] = peerClient(tc)
+		c.walClients[id] = peerClient(tc)
+		defer c.clients[id].CloseIdleConnections()
+		defer c.walClients[id].CloseIdleConnections()
 	}
 	for id, d := range cfg.Domains {
 		if cfg.Node == d.Primary || cfg.Node == d.Standby {
@@ -188,7 +193,16 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 	mux.HandleFunc("POST /domains/{id}/wal", c.receiveWAL)
 	mux.HandleFunc("GET /domains/{id}/agents", c.listAgents)
 	mux.HandleFunc("POST /domains/{id}/agent", c.relayAgent)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 12 * time.Second,
+	var handlers sync.RWMutex
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.RLock()
+		defer handlers.RUnlock()
+		if ctx.Err() != nil {
+			http.Error(w, "shutting down", 503)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 12 * time.Second,
 		WriteTimeout: 12 * time.Second, IdleTimeout: time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: roots,
@@ -198,9 +212,11 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 	wg.Go(func() { errs <- server.ServeTLS(internal, "", "") })
 	wg.Go(func() { errs <- c.acceptAgents(ctx, ingress) })
 	wg.Go(func() { c.refreshAgentRoutes(ctx) })
+	domains, stopDomains := context.WithCancel(context.WithoutCancel(parent))
+	var domainWG sync.WaitGroup
 	for id, local := range c.local {
-		wg.Go(func() {
-			if err := c.runDomain(ctx, id, local); err != nil {
+		domainWG.Go(func() {
+			if err := c.runDomain(domains, id, local); err != nil {
 				errs <- err
 			}
 		})
@@ -218,7 +234,23 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 	}
 	stop()
 	wg.Wait()
+	handlers.Lock()
+	stopDomains()
+	handlers.Unlock()
+	domainWG.Wait()
 	return result
+}
+
+func peerClient(tc *tls.Config) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil // Peers are reached directly, independent of HTTP_PROXY.
+	tr.ForceAttemptHTTP2 = true
+	tr.TLSClientConfig = tc.Clone()
+	tr.DialContext = (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 15 * time.Second}).DialContext
+	tr.TLSHandshakeTimeout = 3 * time.Second
+	tr.IdleConnTimeout = 30 * time.Second
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
+	return &http.Client{Transport: tr, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func (c *clusterNode) runDomain(ctx context.Context, id string, local *clusterDomain) error {
@@ -234,7 +266,11 @@ func (c *clusterNode) runDomain(ctx context.Context, id string, local *clusterDo
 		options.Send = func(ctx context.Context, body []byte) error {
 			ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
-			resp, err := c.call(ctx, d.Standby, http.MethodPost, "/domains/"+id+"/wal", body)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.config.Nodes[d.Standby]+"/domains/"+id+"/wal", bytes.NewReader(body))
+			if err != nil {
+				return err
+			}
+			resp, err := c.walClients[d.Standby].Do(req)
 			if err != nil {
 				return err
 			}
@@ -280,7 +316,9 @@ func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterD
 				if err == nil {
 					local.active.Store(g)
 					err = g.run(ctx, false)
+					local.handlers.Lock()
 					local.active.Store(nil)
+					local.handlers.Unlock()
 					stop()
 					local.config = g.source.Load()
 				}
@@ -294,17 +332,6 @@ func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterD
 		case <-time.After(time.Second):
 		}
 	}
-}
-
-func (c *clusterNode) call(ctx context.Context, node, method, path string, data []byte, etags ...string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.config.Nodes[node]+path, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	if len(etags) != 0 && etags[0] != "" {
-		req.Header.Set("If-None-Match", etags[0])
-	}
-	return c.clients[node].Do(req)
 }
 
 func (c *clusterNode) peer(r *http.Request) string {
@@ -361,17 +388,12 @@ func (c *clusterNode) listAgents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "domain primary unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	routes, err := c.domainAgents(r.Context(), g, id)
+	directory, err := c.domainAgents(r.Context(), g, id, false)
 	if err != nil {
-		http.Error(w, "domain snapshot unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "domain directory unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	body, err := json.Marshal(routes)
-	if err != nil || len(body) > 16<<20 {
-		http.Error(w, "domain directory exceeds limit", http.StatusServiceUnavailable)
-		return
-	}
-	digest := fmt.Sprintf("\"%x\"", sha256.Sum256(body))
+	digest := directory.etag
 	w.Header().Set("ETag", digest)
 	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Header.Get("If-None-Match") == digest {
@@ -379,16 +401,39 @@ func (c *clusterNode) listAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(body)
+	_, _ = w.Write(directory.body)
 }
 
-func (c *clusterNode) domainAgents(ctx context.Context, g *Gateway, id string) ([]agentRoute, error) {
+type domainDirectory struct {
+	revision   int64
+	keyVersion uint64
+	routes     []agentRoute
+	body       []byte
+	etag       string
+}
+
+func (c *clusterNode) domainAgents(ctx context.Context, g *Gateway, id string, refreshKeys bool) (*domainDirectory, error) {
 	snap, err := g.Store.ActiveSnapshotView(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// The local route-sync worker refreshes file-backed keys every second.
+	// Peer GETs can reuse the bytes it published for this revision.
+	if !refreshKeys {
+		g.directoryMu.Lock()
+		d := g.directory
+		g.directoryMu.Unlock()
+		if d != nil && d.revision == snap.Revision {
+			return d, nil
+		}
+	}
+	tls, _, version := g.tlsDirectory(snap)
+	g.directoryMu.Lock()
+	defer g.directoryMu.Unlock()
+	if d := g.directory; d != nil && d.revision == snap.Revision && d.keyVersion == version {
+		return d, nil
+	}
 	routes := make([]agentRoute, 0, len(snap.Hosts))
-	tls, _ := g.tlsConfig(snap)
 	for _, h := range snap.Hosts {
 		if !config.Active(h.Enabled) || len(h.Allowed) == 0 && !config.AgentAccepts(h, "psk") && !config.AgentAccepts(h, "cert") {
 			continue
@@ -399,7 +444,12 @@ func (c *clusterNode) domainAgents(ctx context.Context, g *Gateway, id string) (
 		}
 		routes = append(routes, route)
 	}
-	return routes, nil
+	body, err := json.Marshal(routes)
+	if err != nil || len(body) > 16<<20 {
+		return nil, fmt.Errorf("domain directory exceeds limit")
+	}
+	g.directory = &domainDirectory{snap.Revision, version, routes, body, fmt.Sprintf("\"%x\"", sha256.Sum256(body))}
+	return g.directory, nil
 }
 
 func (c *clusterNode) refreshAgentRoutes(ctx context.Context) {
@@ -434,23 +484,28 @@ func (c *clusterNode) refreshAgentRoutes(ctx context.Context) {
 		})
 	}
 	known := map[string][]agentRoute{}
-	var routes map[string]agentRoute
+	grace := time.NewTimer(1500 * time.Millisecond)
+	defer grace.Stop()
+	waiting := true
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case u := <-updates:
-			known[u.id] = u.routes
-			// Resolve duplicate names across the initial directory fetches.
-			if len(known) < len(c.config.Domains) {
+		case <-grace.C:
+			if !waiting {
 				continue
 			}
-			routes = mergeAgentRoutes(known)
+			waiting = false
+		case u := <-updates:
+			known[u.id] = u.routes
 		}
-		if routes != nil {
-			tlsConfig, digests := agentTLSConfig(c.config.AgentTLS, routes)
-			c.agents.Store(&agentDirectory{routes: routes, tls: tlsConfig, pskDigests: digests})
+		if len(known) == 0 || waiting && len(known) < len(c.config.Domains) {
+			continue
 		}
+		waiting = false
+		routes := mergeAgentRoutes(known)
+		tlsConfig, digests := agentTLSConfig(c.config.AgentTLS, routes, nil)
+		c.agents.Store(&agentDirectory{routes: routes, tls: tlsConfig, pskDigests: digests})
 	}
 }
 
@@ -474,8 +529,13 @@ func (c *clusterNode) fetchAgentRoutes(ctx context.Context, id string, placement
 		return c.remoteAgents(ctx, id, placement, etag)
 	}
 	if g := c.primary(id); g != nil {
-		routes, err := c.domainAgents(ctx, g, id)
-		return routes, false, err
+		d, err := c.domainAgents(ctx, g, id, true)
+		if err != nil {
+			return nil, false, err
+		}
+		unchanged := *etag == d.etag
+		*etag = d.etag
+		return d.routes, unchanged, nil
 	}
 	return nil, false, fmt.Errorf("local domain not ready")
 }
@@ -483,7 +543,14 @@ func (c *clusterNode) fetchAgentRoutes(ctx context.Context, id string, placement
 func (c *clusterNode) remoteAgents(ctx context.Context, id string, d domainPlacement, etag *string) ([]agentRoute, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	resp, err := c.call(ctx, d.Primary, http.MethodGet, "/domains/"+id+"/agents", nil, *etag)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.config.Nodes[d.Primary]+"/domains/"+id+"/agents", nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if *etag != "" {
+		req.Header.Set("If-None-Match", *etag)
+	}
+	resp, err := c.clients[d.Primary].Do(req)
 	if err != nil {
 		return nil, false, err
 	}

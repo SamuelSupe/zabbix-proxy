@@ -17,11 +17,13 @@ int zread(zconn*,void*,int,int*); int zwrite(zconn*,const void*,int,int*); void 
 typedef struct zregex zregex;
 zregex *zregex_compile(const char*);
 void zregex_free(zregex*);
-char **zregex_at(zregex*,const char*,size_t,size_t,size_t*,size_t*,int*,char**);void zstrings_free(char**,int);
+size_t *zregex_at(zregex*,const char*,size_t,size_t,int*,char**);
+const char *zxml_check(const char*,int);
 char *zxpath(const char*,int,const char*,int*,char**);
 typedef struct zjsengine zjsengine;
 zjsengine*zjs_new(const char*,char**);
-void zjs_free(zjsengine*);void zjs_forget(zjsengine*,const char*,int);
+size_t zjs_heap_used(zjsengine*);int zjs_heap_oom(zjsengine*);
+void zjs_free(zjsengine*);int zjs_forget(zjsengine*,const char*,int);
 char*zjs_eval(zjsengine*,const char*,const char*,const char*,int*,int*,char**);
 typedef struct zhttp zhttp;
 zhttp *zhttp_new(void);void zhttp_free(zhttp*);

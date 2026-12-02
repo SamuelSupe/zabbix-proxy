@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 )
 
 type Config struct {
+	pass              *configPass
 	Correlations      []Correlation              `yaml:"correlations" json:"correlations,omitempty"`
 	SNMPAvailability  AgentAvailability          `yaml:"snmp_availability" json:"snmp_availability"`
 	AgentAvailability AgentAvailability          `yaml:"agent_availability" json:"agent_availability"`
@@ -256,6 +258,7 @@ type Trigger struct {
 	Severity           int       `yaml:"severity" json:"severity"`
 }
 type Snapshot struct {
+	SecretMacroNames        []string                    `json:"secret_macro_names,omitempty"`
 	Sensitive               bool                        `json:"external_secrets,omitempty"`
 	Correlations            []Correlation               `json:"correlations,omitempty"`
 	SNMPInterfaceEpochs     map[string]map[string]int64 `json:"snmp_interface_epochs,omitempty"`
@@ -330,7 +333,7 @@ func ReadReview(path string) (*Config, error) {
 	c.Path = abs
 	c.Base = filepath.Dir(abs)
 	c.Files = map[string]string{abs: digest(b)}
-	c.bindSource(Source{Kind: "local", Name: abs, Digest: digest(b)})
+	c.bindSource(Source{Kind: "local", Name: abs, Digest: c.Files[abs]})
 	c.Diagnostics = append(c.Diagnostics, duplicateDiagnostics(&c)...)
 	if c.ReloadMode == "" {
 		c.ReloadMode = "auto"
@@ -387,31 +390,32 @@ func ReadReview(path string) (*Config, error) {
 		return nil, e
 	}
 	base := &Config{}
-	for _, f := range c.Imports {
-		if !filepath.IsAbs(f) {
-			f = filepath.Join(c.Base, f)
-		}
-		if data, e := ReadSourceFile(f); e == nil {
-			c.Files[f] = digest(data)
-		} else {
-			c.Files[f] = ""
-		}
-		if e := base.Import(f); e != nil {
-			issues := ReviewImport(f)
-			if len(issues) == 0 {
-				issues = []Diagnostic{{Severity: "error", Code: "import_failed", Location: &Location{Source: Source{Kind: "import", Name: f}}, Message: e.Error(), Action: "Correct the import or remove it from imports."}}
+	paths := make([]string, len(c.Imports))
+	uses := make(map[string]int)
+	for i, name := range c.Imports {
+		resolve(c.Base, &name)
+		paths[i] = name
+		uses[paths[i]]++
+	}
+	// Replay repeated overlays in declaration order, including A, B, A.
+	repeated := make(map[string]*Config)
+	var readErr error
+	for _, path := range paths {
+		part := repeated[path]
+		if part == nil {
+			var err error
+			part, err = readImportForReview(path)
+			if err != nil && readErr == nil {
+				readErr = err
 			}
-			base.Diagnostics = append(base.Diagnostics, issues...)
-			if len(issues) > 0 && issues[0].Location != nil {
-				base.Sources = append(base.Sources, issues[0].Location.Source)
+			if uses[path] > 1 {
+				repeated[path] = part
 			}
 		}
+		base = Merge(base, part)
 	}
 	merged := Merge(base, &c)
-	if err := merged.Unchanged(); err != nil {
-		return merged, err
-	}
-	return merged, nil
+	return merged, readErr
 }
 func resolve(base string, p *string) {
 	if *p != "" && !filepath.IsAbs(*p) {
@@ -419,6 +423,23 @@ func resolve(base string, p *string) {
 	}
 }
 func (c *Config) Compile() (*Snapshot, error) {
+	if c.pass != nil {
+		return c.pass.compile()
+	}
+	return c.CompileContext(context.Background())
+}
+
+// CompileContext compiles a snapshot and cancels outstanding secret lookups with ctx.
+func (c *Config) CompileContext(ctx context.Context) (*Snapshot, error) {
+	p, finish := c.passFor(ctx)
+	defer finish()
+	return p.compile()
+}
+
+func (c *configPass) compile() (*Snapshot, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
 	correlations, err := normalizeCorrelations(c.Correlations)
 	if err != nil {
 		return nil, err
@@ -429,7 +450,8 @@ func (c *Config) Compile() (*Snapshot, error) {
 	if _, _, _, err := c.AgentAvailability.Durations(); err != nil {
 		return nil, err
 	}
-	if err := c.HostObjects.Validate(); err != nil {
+	hostObjects := cloneHostObjects(c.HostObjects)
+	if err := hostObjects.Validate(); err != nil {
 		return nil, err
 	}
 	if _, _, _, err := c.SNMPObjects.Settings(); err != nil {
@@ -445,7 +467,7 @@ func (c *Config) Compile() (*Snapshot, error) {
 		return nil, err
 	}
 	destination := c.Dataway
-	s := &Snapshot{Correlations: correlations, SNMPAvailability: c.SNMPAvailability, AgentAvailability: c.AgentAvailability, HostObjects: c.HostObjects, SNMPObjects: c.SNMPObjects, Sources: append([]Source(nil), c.Sources...), Dataway: &destination}
+	s := &Snapshot{Correlations: correlations, SNMPAvailability: c.SNMPAvailability, AgentAvailability: c.AgentAvailability, HostObjects: hostObjects, SNMPObjects: cloneSNMPObjects(c.SNMPObjects), Sources: append([]Source(nil), c.Sources...), Dataway: &destination}
 	if c.Meta != nil {
 		s.Origins = append(s.Origins, ObjectOrigin{Kind: "service", Key: "runtime", Fields: c.Meta.Fields})
 	}
@@ -459,17 +481,20 @@ func (c *Config) Compile() (*Snapshot, error) {
 			s.Origins = append(s.Origins, ObjectOrigin{Kind: "template", Key: t.Name, Fields: t.Meta.Fields})
 		}
 	}
-	secretCache := map[string]string{}
+	validations := 0
 	zone := c.Timezone
 	if zone == "" {
 		zone = "UTC"
 	}
-	if _, err := time.LoadLocation(zone); err != nil {
+	if _, err := LoadLocation(zone); err != nil {
 		return nil, fmt.Errorf("invalid timezone: %w", err)
 	}
 	seen := map[string]bool{}
 	sources := map[string]string{}
 	for _, src := range c.Hosts {
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
 		if src.SourceID == "" && src.PreviousName != "" {
 			src.SourceID = "local-host:" + digest([]byte(src.PreviousName))[:32]
 		}
@@ -490,7 +515,7 @@ func (c *Config) Compile() (*Snapshot, error) {
 			return nil, e
 		}
 		h.Timezone = zone
-		if err := c.resolveSecrets(&h, secretCache); err != nil {
+		if err := c.resolveSecrets(&h, false); err != nil {
 			return nil, err
 		}
 		if h.SemanticsVersion == "" {
@@ -502,17 +527,11 @@ func (c *Config) Compile() (*Snapshot, error) {
 		if h.SemanticsVersion != "6.0" && h.SemanticsVersion != "7.0" && h.SemanticsVersion != "7.4" {
 			return nil, fmt.Errorf("host %s: invalid semantics_version", h.Name)
 		}
-		if err := c.prepareHostPrototypes(&h, secretCache, 0); err != nil {
+		if err := c.prepareHostPrototypes(&h, false, 0, &validations); err != nil {
 			return nil, err
 		}
-		s.Origins = append(s.Origins, hostOrigins(h)...)
-		encoded, _ := json.Marshal(h)
-		var detached Host
-		json.Unmarshal(encoded, &detached)
-		h = detached
-		if e != nil {
-			return nil, e
-		}
+		s.Origins = append(s.Origins, hostOrigins(h, inspectionSecrets(h.Macros, c.secretNames))...)
+		h = (hostClone{}).host(h)
 		if h.Name == "" || seen[h.Name] {
 			return nil, fmt.Errorf("empty or duplicate host %q", h.Name)
 		}
@@ -543,6 +562,9 @@ func (c *Config) Compile() (*Snapshot, error) {
 		inventoryLinks := map[string]string{}
 		items := []Item{}
 		for _, it := range h.Items {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
 			bindLocalItemMigrations(&it)
 			assignItemProfile(&it, h.SemanticsVersion)
 			it.OriginalKey = it.Key
@@ -659,6 +681,9 @@ func (c *Config) Compile() (*Snapshot, error) {
 		sort.Slice(h.Triggers, func(i, j int) bool { return h.Triggers[i].ID < h.Triggers[j].ID })
 		s.Hosts = append(s.Hosts, h)
 	}
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
 	sort.Slice(s.Hosts, func(i, j int) bool { return s.Hosts[i].Name < s.Hosts[j].Name })
 	PrepareHostObjects(s)
 	hashInputs := []any{s.Hosts, s.HostObjects, s.AgentAvailability, s.SNMPAvailability, s.Correlations}
@@ -671,10 +696,14 @@ func (c *Config) Compile() (*Snapshot, error) {
 	}
 	sum := sha256.Sum256(b)
 	s.Hash = hex.EncodeToString(sum[:])
-	s.Sensitive = len(secretCache) > 0
+	s.Sensitive = len(c.secrets) > 0
+	for key := range c.secretNames {
+		s.SecretMacroNames = append(s.SecretMacroNames, key)
+	}
+	sort.Strings(s.SecretMacroNames)
 	return s, nil
 }
-func (c *Config) expandHost(h Host) (Host, error) {
+func (c *configPass) expandHost(h Host) (Host, error) {
 	var err error
 	h.Macros, err = normalizeMacros(h.Macros)
 	if err != nil {
@@ -715,13 +744,7 @@ func (c *Config) expandHost(h Host) (Host, error) {
 		if done[name] {
 			return nil
 		}
-		var t *Template
-		for i := range c.Templates {
-			if c.Templates[i].Name == name {
-				t = &c.Templates[i]
-				break
-			}
-		}
+		t := c.templates[name]
 		if t == nil {
 			return fmt.Errorf("host %s: missing template %s", h.Name, name)
 		}
@@ -777,13 +800,12 @@ func (c *Config) expandHost(h Host) (Host, error) {
 	h.applyInheritedPolicies(items, triggers)
 	h.Items = mergeItems(items, h.Items)
 	// Template item/prototype objects are shared across hosts until detached here.
-	b, _ := json.Marshal(h.Items)
-	var detachedItems []Item
-	json.Unmarshal(b, &detachedItems)
-	for i := range detachedItems {
-		restoreItemMeta(&detachedItems[i], h.Items[i])
+	h.Triggers = mergeTriggers(triggers, h.Triggers)
+	apiItems, apiTriggers := h.apiItems, h.apiTriggers
+	if err := (definitionWalk{}).host(&h); err != nil {
+		return Host{}, err
 	}
-	h.Items = detachedItems
+	h = (hostClone{metadata: true}).host(h)
 	names := make(map[string]string, len(done))
 	for name := range done {
 		names[name] = h.Name
@@ -791,28 +813,23 @@ func (c *Config) expandHost(h Host) (Host, error) {
 	for i := range h.Items {
 		it := &h.Items[i]
 		rebindPrototypeReferences(it.Discovery, names)
-		if binding, ok := h.apiItems[it.Key]; ok && it.SourceID == binding.definition && binding.native != "" {
+		if binding, ok := apiItems[it.Key]; ok && it.SourceID == binding.definition && binding.native != "" {
 			it.APISourceID = binding.native
 			binding.applyPrototypes(it)
 		}
 	}
 
-	h.Triggers = mergeTriggers(triggers, h.Triggers)
-	for i := range h.Triggers {
-		h.Triggers[i].Tags = MergeTags(h.Triggers[i].Tags)
-	}
 	for i := range h.Triggers {
 		tr := &h.Triggers[i]
-		tr.Dependencies = append([]string(nil), tr.Dependencies...)
-		for name := range done {
-			tr.Expression = strings.ReplaceAll(tr.Expression, "/"+name+"/", "/"+h.Name+"/")
-			tr.EventName = strings.ReplaceAll(tr.EventName, "/"+name+"/", "/"+h.Name+"/")
-			tr.Recovery = strings.ReplaceAll(tr.Recovery, "/"+name+"/", "/"+h.Name+"/")
-			for j := range tr.Dependencies {
-				tr.Dependencies[j] = strings.ReplaceAll(tr.Dependencies[j], "/"+name+"/", "/"+h.Name+"/")
+		if len(names) > 0 {
+			tr.Expression = rebindReferences(tr.Expression, names)
+			tr.EventName = rebindReferences(tr.EventName, names)
+			tr.Recovery = rebindReferences(tr.Recovery, names)
+			for j, dep := range tr.Dependencies {
+				tr.Dependencies[j] = rebindDependency(dep, names)
 			}
 		}
-		if binding, ok := h.apiTriggers[triggerBindingKey(*tr)]; ok && tr.SourceID == binding.definition {
+		if binding, ok := apiTriggers[triggerBindingKey(*tr)]; ok && tr.SourceID == binding.definition {
 			tr.APISourceID = binding.native
 			tr.ID = binding.native
 		}

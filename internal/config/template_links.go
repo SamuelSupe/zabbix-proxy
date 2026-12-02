@@ -14,11 +14,7 @@ func (e *TemplateLinkConflict) Error() string {
 // Zabbix rejects multiple inheritance paths to one template, even if the
 // duplicated ancestor currently has no items. Local explicit item overrides
 // are handled later by the configuration merge and are not template links.
-func (c *Config) validateTemplateLinks(h Host) error {
-	catalog := map[string]Template{}
-	for _, template := range c.Templates {
-		catalog[template.Name] = template
-	}
+func (c *configPass) validateTemplateLinks(h Host) error {
 	seen, visiting := map[string]bool{}, map[string]bool{}
 	keys := map[string]string{}
 	var visit func(string) error
@@ -29,7 +25,7 @@ func (c *Config) validateTemplateLinks(h Host) error {
 		if seen[name] {
 			return &TemplateLinkConflict{Host: h.Name, Template: name}
 		}
-		template, exists := catalog[name]
+		template, exists := c.templates[name]
 		if !exists {
 			return fmt.Errorf("host %s: missing template %s", h.Name, name)
 		}

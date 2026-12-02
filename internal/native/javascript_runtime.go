@@ -18,12 +18,13 @@ import (
 // JavaScriptRuntime owns one isolated, reusable Duktape worker. A timeout kills
 // that worker rather than leaving native code running in the gateway process.
 type JavaScriptRuntime struct {
-	mu    sync.Mutex
-	cmd   *exec.Cmd
-	in    io.WriteCloser
-	out   io.ReadCloser
-	keys  []string
-	prune bool
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	out     io.ReadCloser
+	pruneMu sync.Mutex
+	keys    []string
+	prune   bool
 }
 
 type offlineScriptKey struct{}
@@ -38,8 +39,8 @@ func NewJavaScriptRuntime() *JavaScriptRuntime {
 	return r
 }
 func (r *JavaScriptRuntime) Prune(keys []string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.pruneMu.Lock()
+	defer r.pruneMu.Unlock()
 	r.keys, r.prune = append([]string(nil), keys...), true
 }
 func (r *JavaScriptRuntime) Close() {
@@ -68,6 +69,7 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 			return "", false, err
 		}
 		cmd := exec.Command(exe, "native-eval")
+		setWorkerParentDeathSignal(cmd)
 		in, err := cmd.StdinPipe()
 		if err != nil {
 			return "", false, err
@@ -77,7 +79,7 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 			in.Close()
 			return "", false, err
 		}
-		cmd.Stderr = io.Discard
+		cmd.Stderr = os.Stderr
 		if err = cmd.Start(); err != nil {
 			in.Close()
 			out.Close()
@@ -96,7 +98,26 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 		}
 	}()
 	offline, _ := ctx.Value(offlineScriptKey{}).(bool)
-	request, err := json.Marshal(JSRequest{Code: code, Value: value, CacheKey: key, Generation: generation, Prune: r.prune, Keys: r.keys, Offline: offline})
+	req := JSRequest{Code: code, Value: value, CacheKey: key, Generation: generation, Offline: offline}
+	r.pruneMu.Lock()
+	if r.prune {
+		req.Prune, req.Keys = true, r.keys
+		r.prune, r.keys = false, nil
+	}
+	r.pruneMu.Unlock()
+	if req.Prune {
+		defer func() {
+			// A newer configuration always supersedes an unacknowledged prune.
+			if req.Prune {
+				r.pruneMu.Lock()
+				if !r.prune {
+					r.prune, r.keys = true, req.Keys
+				}
+				r.pruneMu.Unlock()
+			}
+		}()
+	}
+	request, err := json.Marshal(req)
 	if err == nil && len(request) > 32<<20 {
 		return "", false, fmt.Errorf("JavaScript input exceeds 32 MiB")
 	}
@@ -115,7 +136,7 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 		r.closeLocked()
 		return "", false, fmt.Errorf("JavaScript worker failed or exceeded deadline")
 	}
-	r.prune = false
+	req.Prune = false
 	for _, entry := range result.Logs {
 		level := slog.LevelDebug
 		if entry.Level <= 3 {

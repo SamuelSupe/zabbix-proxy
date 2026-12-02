@@ -134,6 +134,12 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 		// Equal timestamps remain distinct samples. Uncommitted results arrived
 		// after persisted history, and the last result in this transaction wins.
 		hs = append(pending, hs...)
+		sort.SliceStable(hs, func(i, j int) bool {
+			if hs[i].Clock == hs[j].Clock {
+				return hs[i].NS > hs[j].NS
+			}
+			return hs[i].Clock > hs[j].Clock
+		})
 	}
 	if w.Period {
 		filtered := hs[:0]
@@ -147,12 +153,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	if w.Count == 0 && len(hs) > 100000 {
 		return val{}
 	}
-	sort.SliceStable(hs, func(i, j int) bool {
-		if hs[i].Clock == hs[j].Clock {
-			return hs[i].NS > hs[j].NS
-		}
-		return hs[i].Clock > hs[j].Clock
-	})
+
 	if w.Count > 0 && len(hs) > w.Count {
 		hs = hs[:w.Count]
 	}
@@ -239,7 +240,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 		hs = unique
 	}
 	if fn == "count" || fn == "find" || fn == "countunique" {
-		count, err := countMatching(hs, args, h.RegularExpressions)
+		count, err := matchSamples(hs, args, h.RegularExpressions, fn == "find")
 		if err != nil {
 			return val{}
 		}
@@ -265,6 +266,17 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 		}
 		return num(-float64(b - a))
 	}
+	if statisticalFunctions[fn] {
+		numbers := make([]float64, len(hs))
+		for i, sample := range hs {
+			n, e := strconv.ParseFloat(sample.Value, 64)
+			if e != nil {
+				return val{}
+			}
+			numbers[i] = n
+		}
+		return statistics(fn, numbers)
+	}
 	var sum, min, max float64
 	for i, v := range hs {
 		n, err := strconv.ParseFloat(v.Value, 64)
@@ -282,17 +294,6 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 			max = n
 		}
 		sum += n
-	}
-	if statisticalFunctions[fn] {
-		numbers := make([]float64, len(hs))
-		for i, sample := range hs {
-			n, e := strconv.ParseFloat(sample.Value, 64)
-			if e != nil {
-				return val{}
-			}
-			numbers[i] = n
-		}
-		return statistics(fn, numbers)
 	}
 	switch fn {
 	case "avg":

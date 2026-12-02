@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 	"zabbix-proxy/internal/assessment"
 	"zabbix-proxy/internal/config"
@@ -19,6 +20,8 @@ import (
 	"zabbix-proxy/internal/snmp"
 	"zabbix-proxy/internal/webui"
 )
+
+var releaseID = regexp.MustCompile(`^[0-9]{1,24}$`)
 
 func (g *Gateway) mountConsole(mux *http.ServeMux) {
 	if !g.Config.Console.Enabled {
@@ -72,7 +75,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/console/api/active" && r.Method == "GET" {
-		snap, err := g.Store.Snapshot(ctx, 0)
+		snap, err := g.Store.ActiveSnapshotView(ctx)
 		if err != nil {
 			consoleError(w, 503, err)
 			return
@@ -81,9 +84,11 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.consoleMu.Lock()
-	defer g.consoleMu.Unlock()
+	unlock := sync.OnceFunc(g.consoleMu.Unlock)
+	defer unlock()
 	if r.URL.Path == "/console/api/releases" && r.Method == "GET" {
 		releases, err := g.consoleReleases()
+		unlock()
 		if err != nil {
 			consoleError(w, 500, err)
 			return
@@ -97,6 +102,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/console/api/workspace" && r.Method == "GET" {
+		unlock()
 		candidate, cleanup, err := g.prepareConsole(ctx, draft)
 		if err != nil {
 			consoleJSON(w, 200, map[string]any{"draft": draft, "configuration": g.ConfigurationStatus(ctx), "error": err.Error()})
@@ -155,6 +161,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 422, err)
 			return
 		}
+		unlock()
 		result, testErr := config.ProbeAPI(ctx, settings, token, request.Query)
 		if testErr != nil {
 			consoleError(w, 422, testErr)
@@ -202,7 +209,10 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 422, err)
 			return
 		}
-		results, testErr := dataway.New(nil, c).Probe(ctx, c, token)
+		unlock()
+		probe := dataway.New(nil, c)
+		defer probe.CloseIdleConnections()
+		results, testErr := probe.Probe(ctx, c, token)
 		if testErr != nil {
 			consoleError(w, 422, testErr)
 			return
@@ -241,7 +251,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		consoleJSON(w, 200, p)
 		return
 	case "POST /console/api/restore":
-		if !regexp.MustCompile(`^[0-9]{1,24}$`).MatchString(request.Release) {
+		if !releaseID.MatchString(request.Release) {
 			consoleError(w, 400, fmt.Errorf("invalid release"))
 			return
 		}
@@ -293,6 +303,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		draft.Document["imports"] = imports
 		err = g.saveConsoleDraft(draft)
 	case "POST /console/api/test", "POST /console/api/collect":
+		unlock()
 		candidate, cleanup, prepErr := g.prepareConsole(ctx, draft)
 		if prepErr != nil {
 			consoleError(w, 422, prepErr)

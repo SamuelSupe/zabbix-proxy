@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"io"
 	"testing"
 )
 
@@ -72,5 +74,93 @@ func TestAgent2SixReservedLengthWithoutCompression(t *testing.T) {
 	got, e := Read(bytes.NewReader(frame), 16)
 	if e != nil || string(got) != "1" {
 		t.Fatal(string(got), e)
+	}
+}
+
+type chunkReader struct {
+	io.Reader
+	largest int
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	r.largest = max(r.largest, len(p))
+	return r.Reader.Read(p)
+}
+
+func TestIncrementalFrameReadsAndBoundaries(t *testing.T) {
+	payload := bytes.Repeat([]byte("frame payload"), 25000)
+	for _, compressed := range []bool{false, true} {
+		var stream bytes.Buffer
+		if err := Write(&stream, payload, compressed); err != nil {
+			t.Fatal(err)
+		}
+		if err := Write(&stream, []byte("next"), false); err != nil {
+			t.Fatal(err)
+		}
+		reader := &chunkReader{Reader: &stream}
+		got, err := Read(reader, len(payload))
+		if err != nil || !bytes.Equal(got, payload) || reader.largest > 64<<10 {
+			t.Fatalf("compressed=%v length=%d largest read=%d err=%v", compressed, len(got), reader.largest, err)
+		}
+		next, err := Read(reader, len(payload))
+		if err != nil || string(next) != "next" {
+			t.Fatalf("lost frame boundary: %q %v", next, err)
+		}
+	}
+}
+
+func TestCompressedFrameRequiresExactLengthAndChecksum(t *testing.T) {
+	var b bytes.Buffer
+	if err := Write(&b, []byte("fixture"), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, length := range []uint32{6, 8} {
+		frame := bytes.Clone(b.Bytes())
+		binary.LittleEndian.PutUint32(frame[9:13], length)
+		if _, err := Read(bytes.NewReader(frame), 1024); err == nil {
+			t.Fatal("accepted incorrect decoded length", length)
+		}
+	}
+	frame := b.Bytes()
+	frame[len(frame)-1] ^= 1
+	if _, err := Read(bytes.NewReader(frame), 1024); err == nil {
+		t.Fatal("accepted invalid checksum")
+	}
+}
+
+func TestEventIDAliasesIncludeExplicitZero(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+		id    int64
+	}{
+		{`{"eventid":0,"logeventid":1}`, false, 0},
+		{`{"eventid":7,"logeventid":7}`, true, 7},
+		{`{"eventid":null,"logeventid":8}`, true, 8},
+	} {
+		var v Value
+		err := json.Unmarshal([]byte(tc.raw), &v)
+		if (err == nil) != tc.valid || v.EventID != tc.id {
+			t.Fatal(tc.raw, v.EventID, err)
+		}
+	}
+}
+
+func BenchmarkReadAgentFrame(b *testing.B) {
+	payload := bytes.Repeat([]byte("agent data\n"), 16384)
+	for _, compressed := range []bool{false, true} {
+		b.Run(fmt.Sprint("compressed=", compressed), func(b *testing.B) {
+			var frame bytes.Buffer
+			if err := Write(&frame, payload, compressed); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Read(bytes.NewReader(frame.Bytes()), len(payload)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

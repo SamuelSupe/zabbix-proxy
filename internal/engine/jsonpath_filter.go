@@ -11,6 +11,7 @@ import (
 
 type jsonFilter struct {
 	op, path    string
+	steps       []jsonSelector
 	literal     val
 	left, right *jsonFilter
 }
@@ -96,10 +97,11 @@ func (p *jsonFilterParser) parse(min int) (*jsonFilter, error) {
 		}
 		path := p.s[start:p.i]
 		// Parse now, even if the document contains no candidates to evaluate.
-		if _, _, err := selectJSON(nil, nil, path, true); err != nil {
+		steps, err := parseJSONPath(path, true)
+		if err != nil {
 			return nil, err
 		}
-		x = &jsonFilter{path: path}
+		x = &jsonFilter{path: path, steps: steps}
 	case ch >= '0' && ch <= '9' || ch == '.':
 		start := p.i
 		for p.i < len(p.s) && strings.ContainsRune("0123456789.eE", rune(p.s[p.i])) {
@@ -149,8 +151,8 @@ func (p *jsonFilterParser) parse(min int) (*jsonFilter, error) {
 	}
 	return x, nil
 }
-func (x *jsonFilter) matches(root, current any) (bool, error) {
-	v, err := x.eval(root, current)
+func (x *jsonFilter) matches(root, current any, visited *int) (bool, error) {
+	v, err := x.eval(root, current, visited)
 	if err != nil {
 		return false, err
 	}
@@ -194,18 +196,42 @@ func jsonScalar(v any) val {
 	}
 	return num(n)
 }
-func (x *jsonFilter) eval(root, current any) (val, error) {
+func (x *jsonFilter) eval(root, current any, visited *int) (val, error) {
+	*visited += 1 + len(x.steps)
+	if *visited > maxJSONPathVisits {
+		return val{}, fmt.Errorf("JSONPath filter traversal limit exceeded")
+	}
 	if x.path != "" {
-		v, found, err := selectJSON(root, current, x.path, true)
-		if err != nil || !found {
-			return val{}, err
+		v := current
+		if x.path[0] == '$' {
+			v = root
+		}
+		for _, step := range x.steps {
+			if len(step.names) > 0 {
+				m, _ := v.(map[string]any)
+				var found bool
+				v, found = m[step.names[0]]
+				if !found {
+					return val{}, nil
+				}
+			} else {
+				array, _ := v.([]any)
+				i := step.indexes[0]
+				if i < 0 {
+					i += len(array)
+				}
+				if i < 0 || i >= len(array) {
+					return val{}, nil
+				}
+				v = array[i]
+			}
 		}
 		return jsonScalar(v), nil
 	}
 	if x.op == "" {
 		return x.literal, nil
 	}
-	a, err := x.left.eval(root, current)
+	a, err := x.left.eval(root, current, visited)
 	if err != nil {
 		return val{}, err
 	}
@@ -219,7 +245,7 @@ func (x *jsonFilter) eval(root, current any) (val, error) {
 		}
 		return num(-an), nil
 	}
-	b, err := x.right.eval(root, current)
+	b, err := x.right.eval(root, current, visited)
 	if err != nil {
 		return val{}, err
 	}
@@ -242,7 +268,9 @@ func (x *jsonFilter) eval(root, current any) (val, error) {
 	switch x.op {
 	case "==", "!=", "<", "<=", ">", ">=":
 		if a.jsonNull || b.jsonNull {
-			return boolean(x.op == "==" && a.jsonNull == b.jsonNull || x.op == "!=" && a.jsonNull != b.jsonNull), nil
+			// A missing path compares equal to a JSON null operand in native filters.
+			same := (a.jsonNull || !a.known) && (b.jsonNull || !b.known)
+			return boolean(x.op == "==" && same || x.op == "!=" && !same), nil
 		}
 		if math.IsNaN(a.n) || math.IsNaN(b.n) {
 			return boolean(x.op == "!="), nil

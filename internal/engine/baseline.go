@@ -91,7 +91,7 @@ func baselineRanges(args []string, clock int64, zone string, options baselineOpt
 	if zone == "" {
 		zone = "UTC"
 	}
-	loc, err := time.LoadLocation(zone)
+	loc, err := config.LoadLocation(zone)
 	if err != nil {
 		return nil, err
 	}
@@ -144,11 +144,23 @@ func (e *Engine) baseline(ctx context.Context, h *config.Host, item *config.Item
 	}
 	values := []float64{}
 	weighted, weights := 0.0, 0.0
+	var keys []string
+	for i, period := range ranges {
+		if fn != "baselinewma" || i != 0 {
+			keys = appendTrendKeys(keys, item, period[0], period[1])
+		}
+	}
+	raw, err := e.stateValues(ctx, keys, r.State)
+	if err != nil {
+		return val{}
+	}
 	for i, period := range ranges {
 		if fn == "baselinewma" && i == 0 {
 			continue
 		}
-		value, err := e.trendRange(ctx, item, r, "trendavg", period[0], period[1])
+		hours := (period[1] - period[0]) / 3600
+		value, err := aggregateTrends(item.ValueType, "trendavg", raw[:hours])
+		raw = raw[hours:]
 		if err != nil {
 			return val{}
 		}

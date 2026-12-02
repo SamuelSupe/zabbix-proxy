@@ -77,11 +77,16 @@ func parsePingSummary(output string) (pingResult, error) {
 	return result, nil
 }
 
-func collectICMP(ctx context.Context, host config.Host, items []config.Item) []wire.Value {
-	endpoint, err := config.ICMPEndpoint(host, items[0])
+type icmpTarget struct {
+	address string
+	err     error
+}
+
+func collectICMP(ctx context.Context, target icmpTarget, items []config.Item) []wire.Value {
 	var probe pingResult
+	err := target.err
 	if err == nil {
-		probe, err = probeICMP(ctx, endpoint.Address)
+		probe, err = probeICMP(ctx, target.address)
 	}
 	now := time.Now()
 	values := make([]wire.Value, 0, len(items))

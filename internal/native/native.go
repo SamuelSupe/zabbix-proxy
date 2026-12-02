@@ -8,6 +8,7 @@ package native
 */
 import "C"
 import (
+	"container/list"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -16,9 +17,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"runtime/cgo"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -311,7 +314,12 @@ func IsTLS(c *net.TCPConn) (bool, error) {
 	var b [1]byte
 	var err error
 	e = raw.Read(func(fd uintptr) bool {
-		_, _, err = syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK)
+		for {
+			_, _, err = syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK)
+			if err != syscall.EINTR {
+				break
+			}
+		}
 		return err != syscall.EAGAIN && err != syscall.EWOULDBLOCK
 	})
 	if e != nil {
@@ -327,49 +335,72 @@ func Regex(pattern, value string) ([]string, error) {
 	return groups, err
 }
 
-var compiledRegex = struct {
-	sync.RWMutex
-	entries map[string]*C.zregex
-	order   [128]string
-	next    int
-}{entries: make(map[string]*C.zregex)}
+type compiledPattern struct {
+	pattern string
+	code    *C.zregex
+	refs    atomic.Int64
+}
 
-func acquireRegex(pattern string) (*C.zregex, func()) {
-	cache := &compiledRegex
-	cache.RLock()
-	if code, ok := cache.entries[pattern]; ok {
-		return code, cache.RUnlock
+func (p *compiledPattern) release() {
+	if p.refs.Add(-1) == 0 {
+		C.zregex_free(p.code)
 	}
-	cache.RUnlock()
-	p := C.CString(pattern)
-	code := C.zregex_compile(p)
-	C.free(unsafe.Pointer(p))
-	if code == nil || len(pattern) > 16<<10 {
-		return code, func() { C.zregex_free(code) }
+}
+
+var compiledRegex = struct {
+	sync.Mutex
+	entries map[string]*list.Element
+	order   list.List
+}{entries: make(map[string]*list.Element)}
+
+func acquireRegex(pattern string) *compiledPattern {
+	cache := &compiledRegex
+	// A cache entry and each in-flight match own independent references.
+	lookup := func() *compiledPattern {
+		if e := cache.entries[pattern]; e != nil {
+			cache.order.MoveToFront(e)
+			p := e.Value.(*compiledPattern)
+			p.refs.Add(1)
+			return p
+		}
+		return nil
 	}
 	cache.Lock()
-	if _, ok := cache.entries[pattern]; !ok {
-		if len(cache.entries) == len(cache.order) {
-			old := cache.order[cache.next]
-			C.zregex_free(cache.entries[old])
-			delete(cache.entries, old)
-		}
-		cache.entries[pattern] = code
-		cache.order[cache.next] = pattern
-		cache.next = (cache.next + 1) % len(cache.order)
-		code = nil
-	}
+	hit := lookup()
 	cache.Unlock()
-	C.zregex_free(code)
-	cache.RLock()
-	if entry := cache.entries[pattern]; entry != nil {
-		return entry, cache.RUnlock
+	if hit != nil {
+		return hit
 	}
-	cache.RUnlock()
-	p = C.CString(pattern)
-	code = C.zregex_compile(p)
-	C.free(unsafe.Pointer(p))
-	return code, func() { C.zregex_free(code) }
+	expr := C.CString(pattern)
+	code := C.zregex_compile(expr)
+	C.free(unsafe.Pointer(expr))
+	if code == nil {
+		return nil
+	}
+	p := &compiledPattern{code: code}
+	p.refs.Store(1)
+	if len(pattern) > 16<<10 {
+		return p
+	}
+	cache.Lock()
+	if hit := lookup(); hit != nil {
+		cache.Unlock()
+		p.release()
+		return hit
+	}
+	var evicted *compiledPattern
+	if cache.order.Len() >= 4096 {
+		evicted = cache.order.Remove(cache.order.Back()).(*compiledPattern)
+		delete(cache.entries, evicted.pattern)
+	}
+	p.pattern = strings.Clone(pattern)
+	p.refs.Add(1)
+	cache.entries[p.pattern] = cache.order.PushFront(p)
+	cache.Unlock()
+	if evicted != nil {
+		evicted.release()
+	}
+	return p
 }
 
 // RegexAt matches the complete subject starting at a UTF-8 byte offset, so
@@ -381,17 +412,16 @@ func RegexAt(pattern, value string, offset int) ([]string, int, int, error) {
 	if strings.IndexByte(pattern, 0) >= 0 {
 		return nil, 0, 0, fmt.Errorf("invalid PCRE2 expression")
 	}
-	code, release := acquireRegex(pattern)
-	defer release()
-	if code == nil {
+	p := acquireRegex(pattern)
+	if p == nil {
 		return nil, 0, 0, fmt.Errorf("invalid PCRE2 expression")
 	}
-	v := C.CString(value)
-	defer C.free(unsafe.Pointer(v))
+	defer p.release()
 	var count C.int
-	var begin, end C.size_t
 	var problem *C.char
-	groups := C.zregex_at(code, v, C.size_t(len(value)), C.size_t(offset), &begin, &end, &count, &problem)
+	subject := (*C.char)(unsafe.Pointer(unsafe.StringData(value)))
+	groups := C.zregex_at(p.code, subject, C.size_t(len(value)), C.size_t(offset), &count, &problem)
+	runtime.KeepAlive(value)
 	if problem != nil {
 		defer C.free(unsafe.Pointer(problem))
 		return nil, 0, 0, fmt.Errorf("PCRE2: %s", C.GoString(problem))
@@ -399,12 +429,20 @@ func RegexAt(pattern, value string, offset int) ([]string, int, int, error) {
 	if groups == nil {
 		return nil, 0, 0, nil
 	}
-	defer C.zstrings_free(groups, count)
+	defer C.free(unsafe.Pointer(groups))
+	pairs := unsafe.Slice(groups, 2*int(count))
 	result := make([]string, int(count))
-	for i, capture := range unsafe.Slice(groups, int(count)) {
-		result[i] = C.GoString(capture)
+	for i := range result {
+		start, end := pairs[2*i], pairs[2*i+1]
+		if start == ^C.size_t(0) {
+			continue
+		}
+		if start > end || end > C.size_t(len(value)) {
+			return nil, 0, 0, fmt.Errorf("PCRE2: invalid capture offsets")
+		}
+		result[i] = value[start:end]
 	}
-	return result, int(begin), int(end), nil
+	return result, int(pairs[0]), int(pairs[1]), nil
 }
 
 func XPath(value, path string) (string, error) {
@@ -414,8 +452,21 @@ func XPath(value, path string) (string, error) {
 
 // XPathResult distinguishes an empty node set from an empty scalar string.
 func XPathResult(value, path string) (string, bool, error) {
-	v, p := C.CString(value), C.CString(path)
+	return xpathDocument(value, path, true)
+}
+
+func xpathDocument(value, path string, precheck bool) (string, bool, error) {
+	if len(value) > 32<<20 {
+		return "", false, fmt.Errorf("XML exceeds 32 MiB")
+	}
+	v := C.CString(value)
 	defer C.free(unsafe.Pointer(v))
+	if precheck {
+		if err := C.zxml_check(v, C.int(len(value))); err != nil {
+			return "", false, fmt.Errorf("XPath: %s", C.GoString(err))
+		}
+	}
+	p := C.CString(path)
 	defer C.free(unsafe.Pointer(p))
 	var err *C.char
 	var empty C.int
@@ -494,8 +545,11 @@ func EvalWorker() error {
 				for key := range compiled {
 					if !keep[key] {
 						c := C.CString(key)
-						C.zjs_forget(engine, c, 1)
+						ok := C.zjs_forget(engine, c, 1)
 						C.free(unsafe.Pointer(c))
+						if ok == 0 {
+							return fmt.Errorf("JavaScript worker could not prune scope")
+						}
 						delete(compiled, key)
 						delete(failures, key)
 					}
@@ -504,8 +558,11 @@ func EvalWorker() error {
 			signature := req.Generation + "\x00" + req.Code
 			if compiled[req.CacheKey] != signature {
 				key := C.CString(req.CacheKey)
-				C.zjs_forget(engine, key, 0)
+				ok := C.zjs_forget(engine, key, 0)
 				C.free(unsafe.Pointer(key))
+				if ok == 0 {
+					return fmt.Errorf("JavaScript worker could not invalidate bytecode")
+				}
 				compiled[req.CacheKey] = signature
 			}
 			code, value, key := C.CString(req.Code), C.CString(req.Value), C.CString(req.CacheKey)
@@ -521,6 +578,9 @@ func EvalWorker() error {
 			if problem != nil {
 				out.Error = C.GoString(problem)
 				C.free(unsafe.Pointer(problem))
+			}
+			if result == nil && problem == nil && !out.Discard {
+				out.Error = "JavaScript execution failed or out of memory"
 			}
 			if result != nil {
 				out.Value, err = javascriptText(C.GoString(result))
@@ -539,10 +599,19 @@ func EvalWorker() error {
 		// consecutive call failure invalidates the item's scope. Compilation is separate.
 		if failures[req.CacheKey] > 3 {
 			key := C.CString(req.CacheKey)
-			C.zjs_forget(engine, key, 1)
+			ok := C.zjs_forget(engine, key, 1)
 			C.free(unsafe.Pointer(key))
+			if ok == 0 {
+				return fmt.Errorf("JavaScript worker could not reset scope")
+			}
 			delete(compiled, req.CacheKey)
 			delete(failures, req.CacheKey)
+		}
+		if engine != nil && (C.zjs_heap_used(engine) > 256<<20 || C.zjs_heap_oom(engine) != 0) {
+			C.zjs_free(engine)
+			engine = nil
+			clear(compiled)
+			clear(failures)
 		}
 		encoded, err := json.Marshal(out)
 		if err != nil {

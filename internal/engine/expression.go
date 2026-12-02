@@ -312,14 +312,20 @@ func (x *expr) eval(call func(string, []string) val) val {
 		}
 		return boolean(a.n == 0)
 	}
-	b := x.right.eval(call).numericOperand()
-	if x.op == "and" {
-		if a.known && !a.str && a.n == 0 || b.known && !b.str && b.n == 0 {
+	if a.known && !a.str && !a.vector {
+		if x.op == "and" && a.n == 0 {
 			return num(0)
 		}
+		if x.op == "or" && a.n != 0 {
+			return num(1)
+		}
 	}
-	if x.op == "or" {
-		if a.known && !a.str && a.n != 0 || b.known && !b.str && b.n != 0 {
+	b := x.right.eval(call).numericOperand()
+	if b.known && !b.str && !b.vector {
+		if x.op == "and" && b.n == 0 {
+			return num(0)
+		}
+		if x.op == "or" && b.n != 0 {
 			return num(1)
 		}
 	}

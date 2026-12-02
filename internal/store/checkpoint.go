@@ -30,8 +30,11 @@ type checkpointChunk struct {
 // their lengths. Before overwriting existing entries, writers detach that item.
 func (s *Store) detachHistory(id int64) {
 	rows, frozen := s.data.History[id], s.checkpointHistory[id]
-	if len(rows) > 0 && len(frozen) > 0 && &rows[0] == &frozen[0] {
+	// Pruning may have advanced the live slice into the frozen backing array.
+	offset := cap(frozen) - cap(rows)
+	if len(rows) > 0 && offset >= 0 && offset < len(frozen) && &rows[0] == &frozen[offset] {
 		s.data.History[id] = slices.Clone(rows)
+		delete(s.historyPrefix, id)
 	}
 }
 func (s *Store) sealCheckpoint() error {
@@ -117,13 +120,11 @@ func (s *Store) publishCheckpoint(data diskState) error {
 			mark(r.Ref.Record)
 		}
 	}
-	s.readerLifetime.Lock()
-	defer s.readerLifetime.Unlock()
-	if err := s.journalWriter.reclaim(live[""], data.Sequence, s.closeSegment); err != nil {
+	if err := s.reclaim(&s.journalWriter, live[""], data.Sequence); err != nil {
 		return err
 	}
 	for cat, seq := range data.ChannelSequences {
-		if err := s.channels[cat].reclaim(live[cat], seq, s.closeSegment); err != nil {
+		if err := s.reclaim(s.channels[cat], live[cat], seq); err != nil {
 			return err
 		}
 	}

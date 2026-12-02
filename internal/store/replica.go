@@ -237,15 +237,6 @@ func (s *Store) replicate(ctx context.Context, t transaction) error {
 	if s.replica.Node != s.replica.Primary {
 		return fmt.Errorf("standby cannot originate WAL transactions")
 	}
-	// Check the frame budget before writing the durable intent. A transaction
-	// that cannot fit on disk must not pin the replica forever.
-	payload, err := json.Marshal(t)
-	if err != nil {
-		return err
-	}
-	if len(payload) > maxRecord-1024 {
-		return fmt.Errorf("replicated WAL transaction exceeds record limit")
-	}
 	for _, out := range t.Outputs {
 		if s.channels[out.Category] == nil {
 			return fmt.Errorf("invalid output category %q", out.Category)
@@ -253,27 +244,50 @@ func (s *Store) replicate(ctx context.Context, t transaction) error {
 	}
 	head := s.data.Replica
 	position := replicaPosition{s.replica.ReplicaAssignment, head.Sequence + 1, head.Digest}
+	release := s.reserveReplication()
+	defer release()
+	s.mu.Unlock()
+	r, err := s.encodeReplicaRecord(position, t)
+	if err != nil {
+		s.mu.Lock()
+		return err
+	}
+	err = writeReplicaFile(s.dir, replicaPendingFile, r.body)
+	s.mu.Lock()
+	if err != nil {
+		s.fault = err
+		return err
+	}
+	s.pendingReplica = r
+	return s.finishReplication(ctx, &t)
+}
+
+func (s *Store) encodeReplicaRecord(position replicaPosition, t transaction) (*replicaRecord, error) {
+	// Check the frame budget before writing the durable intent. A transaction
+	// that cannot fit on disk must not pin the replica forever.
+	payload, err := json.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > maxRecord-1024 {
+		return nil, ErrRecordTooLarge
+	}
 	body, err := json.Marshal(struct {
 		replicaPosition
 		Tx json.RawMessage
 	}{position, payload})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	body, err = s.cipher.seal(body, "replica", 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(body) > MaxReplicaRecord {
-		return fmt.Errorf("replica transaction exceeds limit")
+		return nil, fmt.Errorf("replica transaction exceeds limit")
 	}
 	sum := sha256.Sum256(body)
-	if err = writeReplicaFile(s.dir, replicaPendingFile, body); err != nil {
-		s.fault = err
-		return err
-	}
-	s.pendingReplica = &replicaRecord{replicaPosition: position, body: body, digest: hex.EncodeToString(sum[:])}
-	return s.finishReplication(ctx, &t)
+	return &replicaRecord{replicaPosition: position, body: body, digest: hex.EncodeToString(sum[:])}, nil
 }
 
 // ResumeReplication resends exactly the last uncertain transaction. It must
@@ -293,19 +307,24 @@ func (s *Store) ResumeReplication(ctx context.Context) error {
 	if s.pendingReplica == nil {
 		return nil
 	}
+	release := s.reserveReplication()
+	defer release()
 	return s.finishReplication(ctx, nil)
 }
 
-func (s *Store) finishReplication(ctx context.Context, t *transaction) error {
-	r := s.pendingReplica
+func (s *Store) reserveReplication() func() {
 	// Writers wait on this intent before reserving another position. Read-only
 	// callers can inspect the previous committed state while the peer replies.
 	done := make(chan struct{})
 	s.replicaSending = done
-	defer func() {
+	return func() {
 		s.replicaSending = nil
 		close(done)
-	}()
+	}
+}
+
+func (s *Store) finishReplication(ctx context.Context, t *transaction) error {
+	r := s.pendingReplica
 	s.mu.Unlock()
 	err := s.replica.Send(ctx, r.body)
 	s.mu.Lock()
@@ -327,7 +346,7 @@ func (s *Store) finishReplication(ctx context.Context, t *transaction) error {
 		s.fault = err
 		return err
 	}
-	if err := s.clearReplicaPending(); err != nil {
+	if err := s.outsideWriteLock(s.clearReplicaPending); err != nil {
 		s.fault = err
 		return err
 	}
@@ -366,22 +385,37 @@ func (s *Store) ApplyReplica(ctx context.Context, from string, body []byte) erro
 		s.fault = err
 		return err
 	}
-	if r.Tx.Maintenance && s.replicaMaintenance == nil {
-		done := make(chan struct{})
-		s.replicaMaintenance = done
-		go func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			defer func() { s.replicaMaintenance = nil; close(done) }()
-			if err := s.ready(context.Background()); err != nil {
-				return
-			}
-			if _, err := s.compactHistory(context.Background()); err != nil {
-				s.readFailure(err)
-			} else {
-				_ = s.startCheckpoint()
-			}
-		}()
+	if r.Tx.Maintenance {
+		s.replicaCheckpointWanted = s.replicaCheckpointWanted || len(r.Tx.DropSnapshots) != 0
+		if s.replicaMaintenance == nil {
+			s.replicaMaintenance = make(chan struct{})
+			go s.runReplicaMaintenance()
+		}
 	}
 	return nil
+}
+
+func (s *Store) runReplicaMaintenance() {
+	ctx := context.Background()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() { close(s.replicaMaintenance); s.replicaMaintenance = nil }()
+	if err := s.ready(ctx); err != nil {
+		return
+	}
+	moved, err := s.compactHistory(ctx)
+	if err != nil {
+		if s.fault == nil && !errors.Is(err, ErrRecordTooLarge) {
+			s.readFailure(err)
+		}
+		return
+	}
+	for moved || s.replicaCheckpointWanted {
+		s.replicaCheckpointWanted = false
+		if err := s.checkpointLocked(ctx); err != nil {
+			return
+		}
+		moved = false
+	}
+	_ = s.maybeCheckpoint()
 }

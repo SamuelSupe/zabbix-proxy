@@ -64,12 +64,9 @@ func (s *Store) enqueueAgentAdmission(request *agentAdmission) {
 
 func (s *Store) stageAgentStatus(request *agentAdmission, group *agentAdmissionGroup) {
 	host := request.host
-	if snap, err := s.activeView(); err == nil {
-		for _, known := range snap.Hosts {
-			if known.Name == host {
-				host = config.HostIdentity(known)
-				break
-			}
+	if view, err := s.admission(0); err == nil {
+		if known, ok := view.hosts[host]; ok {
+			host = config.HostIdentity(known.agent)
 		}
 	}
 	get := func(field string) int64 {
@@ -124,6 +121,19 @@ func (s *Store) writeAgentAdmissions() {
 }
 
 func (s *Store) commitAgentAdmissions(requests []*agentAdmission) {
+	active := requests[:0]
+	for _, r := range requests {
+		if err := r.ctx.Err(); err != nil {
+			r.err = err
+			close(r.done)
+		} else {
+			active = append(active, r)
+		}
+	}
+	requests = active
+	if len(requests) == 0 {
+		return
+	}
 	// A canceled caller must not change whether other requests in this group
 	// commit. The deadline bounds admission waits and remote WAL replication.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

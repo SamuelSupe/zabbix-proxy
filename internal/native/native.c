@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <unistd.h>
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 #include <libxml/parser.h>
@@ -128,34 +129,29 @@ zregex *zregex_compile(const char*pattern){
  return (zregex*)code;
 }
 void zregex_free(zregex*pattern){pcre2_code_free((pcre2_code*)pattern);}
-char **zregex_at(zregex*pattern,const char*input,size_t size,size_t offset,size_t*begin,size_t*end,int*count,char**err){
+size_t *zregex_at(zregex*pattern,const char*input,size_t size,size_t offset,int*count,char**err){
  pcre2_code *code=(pcre2_code*)pattern;
  pcre2_match_data *match=pcre2_match_data_create_from_pattern(code,NULL);
  pcre2_match_context *ctx=pcre2_match_context_create(NULL);
- char **out=NULL;
+ size_t *out=NULL;
  if(!match||!ctx){
   *err=strdup("cannot allocate PCRE2 match");
   goto done;
  }
  pcre2_set_match_limit(ctx,1000000);
  pcre2_set_depth_limit(ctx,1000);
- int n=pcre2_match(code,(PCRE2_SPTR)input,size,offset,0,match,ctx);
+ int n=pcre2_match(code,(PCRE2_SPTR)(size?input:""),size,offset,0,match,ctx);
  if(n>0){
-  out=calloc(n,sizeof(*out));
+  size_t bytes=2*(size_t)n*sizeof(*out);
+  out=malloc(bytes);
   if(!out){*err=strdup("cannot allocate PCRE2 captures");goto done;}
-  PCRE2_SIZE *vector=pcre2_get_ovector_pointer(match);
-  *begin=vector[0];*end=vector[1];
-  for(int i=0;i<n;i++){
-   out[i]=vector[2*i]==PCRE2_UNSET?strdup(""):strndup(input+vector[2*i],vector[2*i+1]-vector[2*i]);
-   if(!out[i]){zstrings_free(out,i);out=NULL;*err=strdup("cannot allocate PCRE2 capture");goto done;}
-  }
+  memcpy(out,pcre2_get_ovector_pointer(match),bytes);
   *count=n;
  }else if(n!=PCRE2_ERROR_NOMATCH)*err=strdup("PCRE2 match limit or input error");
  done:
  pcre2_match_context_free(ctx);pcre2_match_data_free(match);
  return out;
 }
-void zstrings_free(char**p,int n){for(int i=0;i<n;i++)free(p[i]);free(p);}
 extern char *zjs_call_go(char*);
 static duk_ret_t js_push_reply(duk_context*ctx,void*reply){
  duk_push_string(ctx,reply);
@@ -169,17 +165,37 @@ static duk_ret_t js_bridge(duk_context*ctx){
  if(status!=DUK_EXEC_SUCCESS)return duk_throw(ctx);
  return 1;
 }
-struct heap_budget {size_t used;};
+struct heap_budget {size_t used;int oom;};
 typedef union {size_t size;max_align_t align;} js_allocation;
-static void *js_alloc(void*ud,duk_size_t size){struct heap_budget*b=ud;if(!size||size>512*1024*1024-b->used)return NULL;js_allocation*p=malloc(size+sizeof(*p));if(!p)return NULL;p->size=size;b->used+=size;return p+1;}
+static void *js_alloc(void*ud,duk_size_t size){
+ struct heap_budget*b=ud;
+ if(!size)return NULL;
+ js_allocation*p=size<=512*1024*1024-b->used?malloc(size+sizeof(*p)):NULL;
+ if(!p){b->oom=1;return NULL;}
+ p->size=size;b->used+=size;return p+1;
+}
 static void js_free(void*ud,void*ptr){if(!ptr)return;struct heap_budget*b=ud;js_allocation*p=((js_allocation*)ptr)-1;b->used-=p->size;free(p);}
-static void *js_realloc(void*ud,void*ptr,duk_size_t size){if(!ptr)return js_alloc(ud,size);if(!size){js_free(ud,ptr);return NULL;}struct heap_budget*b=ud;js_allocation*p=((js_allocation*)ptr)-1;size_t old=p->size;if(size>512*1024*1024-(b->used-old))return NULL;p=realloc(p,size+sizeof(*p));if(!p)return NULL;p->size=size;b->used=b->used-old+size;return p+1;}
+static void *js_realloc(void*ud,void*ptr,duk_size_t size){
+ if(!ptr)return js_alloc(ud,size);
+ if(!size){js_free(ud,ptr);return NULL;}
+ struct heap_budget*b=ud;js_allocation*p=((js_allocation*)ptr)-1;size_t old=p->size;
+ p=size<=512*1024*1024-(b->used-old)?realloc(p,size+sizeof(*p)):NULL;
+ if(!p){b->oom=1;return NULL;}
+ p->size=size;b->used=b->used-old+size;return p+1;
+}
+static void js_fatal(void *ud,const char *message){
+ static const char diagnostic[]="fatal Duktape worker error\n";
+ (void)write(STDERR_FILENO,diagnostic,sizeof(diagnostic)-1);
+ _exit(1);
+}
 
 struct zjsengine {struct heap_budget budget;duk_context*ctx;char*prelude;};
+size_t zjs_heap_used(zjsengine*e){return e->budget.used;}
+int zjs_heap_oom(zjsengine*e){return e->budget.oom;}
 zjsengine*zjs_new(const char*prelude,char**err){
  zjsengine*e=calloc(1,sizeof(*e));if(!e){*err=strdup("cannot allocate JavaScript engine");return NULL;}
  e->prelude=strdup(prelude);
- e->ctx=duk_create_heap(js_alloc,js_realloc,js_free,&e->budget,NULL);
+ e->ctx=duk_create_heap(js_alloc,js_realloc,js_free,&e->budget,js_fatal);
  if(!e->ctx||!e->prelude){*err=strdup("cannot allocate JavaScript heap");zjs_free(e);return NULL;}
  return e;
 }
@@ -194,15 +210,15 @@ static duk_ret_t js_forget(duk_context*ctx,void*user){
  if(key->scope)duk_del_prop_string(ctx,-1,key->key);
  else if(duk_get_prop_string(ctx,-1,key->key)){
   duk_context *scope=duk_get_context(ctx,-1);
-  duk_safe_call(scope,js_delete_compiled,NULL,0,0);
+  if(duk_safe_call(scope,js_delete_compiled,NULL,0,0)!=DUK_EXEC_SUCCESS)return DUK_RET_ERROR;
  }
  return 0;
 }
-void zjs_forget(zjsengine*e,const char*key,int scope){
+int zjs_forget(zjsengine*e,const char*key,int scope){
  struct js_key request={key,scope};
- duk_safe_call(e->ctx,js_forget,&request,0,0);
+ return duk_safe_call(e->ctx,js_forget,&request,0,0)==DUK_EXEC_SUCCESS;
 }
-struct js_invocation {const char *key,*code,*value,*prelude;int *execution,*discard;char **error;char *result;};
+struct js_invocation {const char *key,*code,*value,*prelude;int *execution,*discard;char **error;char *result;struct heap_budget *budget;};
 static duk_ret_t js_init_scope(duk_context*ctx,void*prelude){
  duk_push_c_function(ctx,js_bridge,1);duk_put_global_string(ctx,"__zbx_call");
  duk_eval_string(ctx,(const char *)prelude);
@@ -215,7 +231,7 @@ static duk_ret_t js_invoke(duk_context*ctx,void*user){
   duk_pop(ctx);
   size_t size=strlen(req->code)+50;
   char *wrapped=malloc(size);
-  if(!wrapped)return DUK_RET_ERROR;
+  if(!wrapped){req->budget->oom=1;return DUK_RET_ERROR;}
   snprintf(wrapped,size,"function(value){%s\n}",req->code);
   int failed=duk_pcompile_string(ctx,DUK_COMPILE_FUNCTION,wrapped);
   free(wrapped);
@@ -239,7 +255,7 @@ static duk_ret_t js_eval_scope(duk_context*ctx,void*user){
   scope=duk_get_context(ctx,-1);
   if(duk_safe_call(scope,js_init_scope,(void*)req->prelude,0,1)!=DUK_EXEC_SUCCESS){
    *req->error=strdup(duk_safe_to_string(scope,-1));
-   return 0;
+   goto cleanup;
   }
   duk_set_top(scope,0);
   duk_dup(ctx,-1);duk_put_prop_string(ctx,-3,req->key);
@@ -248,11 +264,16 @@ static duk_ret_t js_eval_scope(duk_context*ctx,void*user){
  else if(duk_is_null(scope,-1))*req->discard=1;
  else if(duk_is_undefined(scope,-1))*req->error=strdup("script returned undefined");
  else req->result=strdup(duk_safe_to_string(scope,-1));
+ cleanup:
  duk_set_top(scope,0);
  return 0;
 }
 char*zjs_eval(zjsengine*e,const char*key,const char*code,const char*value,int*discard,int*execution,char**err){
- struct js_invocation req={key,code,value,e->prelude,execution,discard,err,NULL};
- if(duk_safe_call(e->ctx,js_eval_scope,&req,0,1)!=DUK_EXEC_SUCCESS)*err=strdup(duk_safe_to_string(e->ctx,-1));
+ struct js_invocation req={key,code,value,e->prelude,execution,discard,err,NULL,&e->budget};
+ if(duk_safe_call(e->ctx,js_eval_scope,&req,0,1)!=DUK_EXEC_SUCCESS){
+  const char *msg=duk_get_string(e->ctx,-1);
+  *err=strdup(msg?msg:"JavaScript execution failed or out of memory");
+ }
+ if(!req.result&&!*discard&&!*err)e->budget.oom=1;
  duk_set_top(e->ctx,0);return req.result;
 }

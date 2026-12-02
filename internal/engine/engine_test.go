@@ -39,7 +39,7 @@ func TestIndependentMetricCommitsWhileScriptWaits(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	c := &config.Config{Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Items: []config.Item{
+	c := &config.Config{HostObjects: &config.HostObjects{Interval: "60s"}, Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Items: []config.Item{
 		{Key: "slow", ValueType: "uint", Preprocessing: []config.Step{{Type: "JAVASCRIPT", Params: []string{fmt.Sprintf(`return new HttpRequest().get(%q);`, upstream.URL)}}}},
 		{Key: "fast", ValueType: "uint"},
 	}}}}

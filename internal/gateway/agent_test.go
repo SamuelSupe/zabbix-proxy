@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -425,5 +427,102 @@ func TestStandaloneTLSDirectoryRefreshesFilesAndSnapshots(t *testing.T) {
 	_, digests = g.tlsConfig(&config.Snapshot{Revision: 2})
 	if len(digests) != 0 {
 		t.Fatal("removed identity retained after configuration publication")
+	}
+}
+
+func TestSmallFrameReserveAndAccounting(t *testing.T) {
+	const maxFrame = 16 << 20
+	var used atomic.Int64
+	for range 2 {
+		if !reserveBytes(&used, 2*maxFrame, maxFrame) {
+			t.Fatal("bulk admission failed")
+		}
+	}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			for range 100 {
+				if reserveBytes(&used, 1<<20, maxFrame) {
+					t.Error("bulk admission exceeded budget")
+					return
+				}
+				if !reserveBytes(&used, 256, maxFrame) {
+					t.Error("small admission starved")
+					return
+				}
+				used.Add(-256)
+			}
+		})
+	}
+	wg.Wait()
+	if used.Load() != 4*maxFrame {
+		t.Fatal("incorrect outstanding reservation", used.Load())
+	}
+}
+
+func TestStandaloneBusyRespondsAfterReleasingFrame(t *testing.T) {
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var used atomic.Int64
+	g := Gateway{Config: &config.Config{MaxFrame: 4096}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tcp, err := ln.AcceptTCP()
+		if err != nil {
+			return
+		}
+		g.handleAdmitted(t.Context(), tcp, &used, func() bool {
+			if used.Load() != 0 {
+				t.Error("frame still reserved at dispatch")
+			}
+			return false
+		})
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { conn.Close(); <-done }()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := wire.JSON(conn, wire.Request{Request: "active check heartbeat", Host: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := wire.Read(conn, 4096)
+	var reply struct{ Response string }
+	if err != nil || json.Unmarshal(frame, &reply) != nil || reply.Response != "failed" {
+		t.Fatal("missing busy response", err, string(frame))
+	}
+}
+
+func TestCredentialCacheTracksAtomicRotationAndReadFailures(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "credential")
+	var files credentialFiles
+	when := time.Unix(1700000000, 0)
+	for _, value := range []string{"old-value", "new-value"} {
+		tmp := filepath.Join(dir, "replacement")
+		if err := os.WriteFile(tmp, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(tmp, when, when); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := files.read(path, 64)
+		if err != nil || got != value {
+			t.Fatal("rotated key was not loaded", err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.read(path, 64); err == nil {
+		t.Fatal("deleted credential remained usable")
 	}
 }

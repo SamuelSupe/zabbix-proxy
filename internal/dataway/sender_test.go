@@ -1,14 +1,17 @@
 package dataway
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"github.com/GuanceCloud/cliutils/point"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,7 +114,7 @@ func TestRetryAfterDatesAndOverflowThroughResponseBoundary(t *testing.T) {
 
 func TestProbeWritesRealPointsWithoutChangingDestination(t *testing.T) {
 	var calls atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("token") != "probe-token" {
 			t.Error("wrong probe credential")
 		}
@@ -141,12 +144,27 @@ func TestProbeWritesRealPointsWithoutChangingDestination(t *testing.T) {
 			w.WriteHeader(403)
 		}
 	}))
+	closed := make(chan struct{}, 1)
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server.Start()
 	defer server.Close()
 	original := config.Dataway{URL: "http://127.0.0.1:9", Batch: 500}
 	sender := New(nil, original)
 	results, err := sender.Probe(context.Background(), config.Dataway{URL: server.URL, Batch: 5}, "probe-token")
 	if err != nil || len(results) != 4 || !results[3].Accepted || results[3].Category != "object" || !results[0].Accepted || !results[1].Accepted || results[1].Category != "logging" || results[2].Accepted || results[2].Status != 403 || calls.Load() != 4 {
 		t.Fatal(results, err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("probe left its HTTP connection idle")
 	}
 	if sender.Configuration() != original {
 		t.Fatal("probe changed the active destination")
@@ -358,31 +376,7 @@ func TestPoisonedBatchIsolatesOnlyRejectedPoint(t *testing.T) {
 	for _, code := range []int{400, 413, 422} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			ctx := context.Background()
-			dir := t.TempDir()
-			token := filepath.Join(dir, "token")
-			if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			db, err := store.Open(filepath.Join(dir, "state"), 100)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			snap := &config.Snapshot{Hash: "poison", Hosts: []config.Host{{Name: "h", Items: []config.Item{{Key: "k"}}}}}
-			if err = db.Apply(ctx, snap); err != nil {
-				t.Fatal(err)
-			}
-			v := "1"
-			if _, _, err = db.Accept(ctx, snap, "h", "", []wire.Value{{ItemID: snap.Hosts[0].Items[0].ID, Value: &v}}); err != nil {
-				t.Fatal(err)
-			}
-			in, err := db.Next(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = db.Commit(ctx, in, store.Result{Outputs: []store.Output{{Category: "metric", Payload: []byte("good1")}, {Category: "metric", Payload: []byte("bad")}, {Category: "metric", Payload: []byte("good2")}}}); err != nil {
-				t.Fatal(err)
-			}
+			token, _, db := seedSender(t, []store.Output{{Category: "metric", Payload: []byte("good1")}, {Category: "metric", Payload: []byte("bad")}, {Category: "metric", Payload: []byte("good2")}})
 			var accepted atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				z, err := gzip.NewReader(r.Body)
@@ -434,6 +428,191 @@ func TestPoisonedBatchIsolatesOnlyRejectedPoint(t *testing.T) {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func seedSender(t *testing.T, outputs []store.Output) (string, string, *store.Store) {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	token := filepath.Join(dir, "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state")
+	db, err := store.Open(path, max(100, len(outputs)+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	snap := &config.Snapshot{Hash: "poison", Hosts: []config.Host{{Name: "h", Items: []config.Item{{Key: "k"}}}}}
+	if err = db.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	v := "1"
+	if _, _, err = db.Accept(ctx, snap, "h", "", []wire.Value{{ItemID: snap.Hosts[0].Items[0].ID, Value: &v}}); err != nil {
+		t.Fatal(err)
+	}
+	in, err := db.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Commit(ctx, in, store.Result{Outputs: outputs}); err != nil {
+		t.Fatal(err)
+	}
+	return token, path, db
+}
+
+func TestKeyeventBatchRecovery(t *testing.T) {
+	for _, code := range []int{400, 413, 422} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			const healthy = 300
+			outputs := []store.Output{{Category: "keyevent", Payload: []byte("!")}}
+			for range healthy {
+				outputs = append(outputs, store.Output{Category: "keyevent", Payload: []byte("g")})
+			}
+			token, _, db := seedSender(t, outputs)
+			var mu sync.Mutex
+			var successes []int
+			var rejections []time.Time
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				z, err := gzip.NewReader(r.Body)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(500)
+					return
+				}
+				defer z.Close()
+				data, err := io.ReadAll(z)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(500)
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if bytes.ContainsRune(data, '!') {
+					rejections = append(rejections, time.Now())
+					w.WriteHeader(code)
+				} else {
+					successes = append(successes, len(data))
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			done := make(chan error, 1)
+			go func() {
+				done <- New(db, config.Dataway{URL: server.URL, TokenFile: token, Batch: 16}).Run(ctx, "keyevent")
+			}()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			for {
+				changed := db.DeliveryChanged("keyevent")
+				state, err := db.Status(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state["outbox"] == 0 {
+					if state["failed"] != 1 {
+						t.Fatal(state)
+					}
+					break
+				}
+				select {
+				case <-changed:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(rejections) != 5 || len(successes) < 2 || successes[0] != 1 || successes[1] > 2 || !slices.Contains(successes, 16) {
+				t.Fatalf("rejections %d, successful batch sizes %v", len(rejections), successes)
+			}
+			count := 0
+			for _, n := range successes {
+				count += n
+			}
+			if count != healthy {
+				t.Fatalf("delivered %d healthy records", count)
+			}
+			if code != 413 && rejections[2].Sub(rejections[1]) < 45*time.Millisecond {
+				t.Fatal("consecutive invalid batches retried without backoff")
+			}
+		})
+	}
+}
+
+type shutdownTransport struct {
+	cancel context.CancelFunc
+	closed atomic.Bool
+}
+
+func (tr *shutdownTransport) CloseIdleConnections() { tr.closed.Store(true) }
+
+func (tr *shutdownTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	defer req.Body.Close()
+	z, err := gzip.NewReader(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	payload, err := io.ReadAll(z)
+	if err != nil {
+		return nil, err
+	}
+	code := http.StatusOK
+	if string(payload) == "aa" {
+		code = http.StatusServiceUnavailable
+	} else {
+		tr.cancel()
+	}
+	return &http.Response{StatusCode: code, Header: make(http.Header), Body: http.NoBody}, nil
+}
+
+func TestShutdownCommitsConfirmedBatches(t *testing.T) {
+	for _, category := range []string{"metric", "keyevent"} {
+		t.Run(category, func(t *testing.T) {
+			var outputs []store.Output
+			if category == "metric" {
+				for range 2 {
+					outputs = append(outputs, store.Output{Category: category, Payload: []byte("a")})
+				}
+			}
+			for range 2 {
+				outputs = append(outputs, store.Output{Category: category, Payload: []byte("b")})
+			}
+			token, path, db := seedSender(t, outputs)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			tr := &shutdownTransport{cancel: cancel}
+			sender := New(db, config.Dataway{URL: "http://fixture", TokenFile: token, Batch: 2})
+			sender.Client.Transport = tr
+			if err := sender.Run(ctx, category); err != nil {
+				t.Fatal(err)
+			}
+			if !tr.closed.Load() || ctx.Err() != context.Canceled {
+				t.Fatal("sender did not shut down after acceptance")
+			}
+			db.Close()
+			reopened, err := store.Open(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			batch, err := reopened.Batch(t.Context(), category, 10)
+			want := ""
+			if category == "metric" {
+				want = "aa"
+			}
+			if err != nil || string(batch.Payload) != want {
+				t.Fatalf("after restart, queued %q, want %q (%v)", batch.Payload, want, err)
 			}
 		})
 	}

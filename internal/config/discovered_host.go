@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -172,15 +171,10 @@ func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string
 	fresh.DiscoveryIdentity = HostIdentity(old)
 	fresh.Enabled = RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
 	fresh.DiscoveryDisabled = false
-	body, err := json.Marshal(old)
-	if err != nil {
+	if err := (definitionWalk{}).host(&old); err != nil {
 		return Host{}, err
 	}
-	var detached Host
-	if err = json.Unmarshal(body, &detached); err != nil {
-		return Host{}, err
-	}
-	old = detached
+	old = (hostClone{}).host(old)
 	old.Name = fresh.Name
 	prior := []Host{old}
 	RebindHostReferences(prior, renames)

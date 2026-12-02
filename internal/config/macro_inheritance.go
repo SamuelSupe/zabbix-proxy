@@ -8,21 +8,12 @@ import (
 
 // Template distance wins first. Numeric API template IDs break equal-distance
 // ties; exports without those IDs require an explicit override for conflicting values.
-func (c *Config) inheritedMacros(h Host, priorities ...map[string]int) (map[string]string, error) {
+func (c *configPass) inheritedMacros(h Host, priorities ...map[string]int) (map[string]string, error) {
 	type candidate struct {
 		depth  int
 		values map[string]string
 	}
 	candidates := map[string]candidate{}
-	templates := map[string]Template{}
-	var sourceIDs []uint64
-	for _, t := range c.Templates {
-		templates[t.Name] = t
-		if id, err := strconv.ParseUint(t.SourceID, 10, 64); err == nil && id != 0 {
-			sourceIDs = append(sourceIDs, id)
-		}
-	}
-	slices.Sort(sourceIDs)
 	type link struct {
 		name  string
 		depth int
@@ -39,7 +30,7 @@ func (c *Config) inheritedMacros(h Host, priorities ...map[string]int) (map[stri
 			continue
 		}
 		visited[current.name] = current.depth
-		t, ok := templates[current.name]
+		t, ok := c.templates[current.name]
 		if !ok {
 			return nil, fmt.Errorf("host %s: missing template %s", h.Name, current.name)
 		}
@@ -79,7 +70,7 @@ func (c *Config) inheritedMacros(h Host, priorities ...map[string]int) (map[stri
 			var lowest uint64
 			ids := map[uint64]string{}
 			for name, v := range candidate.values {
-				id, err := strconv.ParseUint(templates[name].SourceID, 10, 64)
+				id, err := strconv.ParseUint(c.templates[name].SourceID, 10, 64)
 				prior, exists := ids[id]
 				if err != nil || id == 0 || exists && prior != v {
 					return nil, fmt.Errorf("host %s macro %s: linked templates at the same distance define conflicting values without unambiguous source IDs; supply a host override", h.Name, key)
@@ -93,14 +84,14 @@ func (c *Config) inheritedMacros(h Host, priorities ...map[string]int) (map[stri
 		}
 		result[key] = value
 		if len(priorities) != 0 {
-			rank := len(sourceIDs)
+			rank := len(c.sourceIDs)
 			for name, option := range candidate.values {
-				if id, err := strconv.ParseUint(templates[name].SourceID, 10, 64); err == nil && id != 0 && option == value {
-					index, _ := slices.BinarySearch(sourceIDs, id)
+				if id, err := strconv.ParseUint(c.templates[name].SourceID, 10, 64); err == nil && id != 0 && option == value {
+					index, _ := slices.BinarySearch(c.sourceIDs, id)
 					rank = min(rank, index)
 				}
 			}
-			priorities[0][key] = 1 + candidate.depth*(len(sourceIDs)+1) + rank
+			priorities[0][key] = 1 + candidate.depth*(len(c.sourceIDs)+1) + rank
 		}
 	}
 	return result, nil

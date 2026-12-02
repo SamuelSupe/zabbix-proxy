@@ -93,12 +93,15 @@ func polynomialValue(c []float64, x float64) float64 {
 func (m predictionModel) value(t float64) float64 {
 	switch m.fit {
 	case "linear", "polynomial1":
-		return math.FMA(m.coeff[1], t, m.coeff[0])
+		return math.FMA(m.coeff[1], t-m.center, m.coeff[0])
 	case "exponential":
-		return math.Exp(math.FMA(m.coeff[1], t, m.coeff[0]))
+		return math.Exp(math.FMA(m.coeff[1], t-m.center, m.coeff[0]))
 	case "logarithmic":
-		return math.FMA(m.coeff[1], math.Log(t), m.coeff[0])
+		return math.FMA(m.coeff[1], math.Log(t)-m.center, m.coeff[0])
 	case "power":
+		if m.center != 0 {
+			return math.Exp(math.FMA(m.coeff[1], math.Log(t)-m.center, m.coeff[0]))
+		}
 		return math.Exp(m.coeff[0]) * math.Pow(t, m.coeff[1])
 	}
 	return polynomialValue(m.coeff, (t-m.center)/m.scale)

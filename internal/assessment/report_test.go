@@ -3,12 +3,16 @@ package assessment
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"zabbix-proxy/internal/config"
 )
 
 func TestConfigurationReviewsMatchRunnableExamples(t *testing.T) {
@@ -298,5 +302,138 @@ hosts:
 	encoded, _ := json.Marshal(candidate.Report)
 	if strings.Contains(string(encoded), "resolved-review") {
 		t.Fatal("resolved secret leaked into compatibility report")
+	}
+}
+
+func TestPreparationSharesVaultAndRedactsEffectiveValues(t *testing.T) {
+	var calls atomic.Int32
+	var offline atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if offline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"data":{"data":{"key":"81234s"}}}`)
+	}))
+	defer server.Close()
+	c := &config.Config{Vault: &config.Vault{URL: server.URL}, SecretMacros: map[string]config.SecretReference{"{$X}": {Vault: "app:key"}}}
+	for i := range 100 {
+		c.Hosts = append(c.Hosts, config.Host{Name: fmt.Sprint("h", i), Allowed: []string{"127.0.0.1"}, Items: []config.Item{{Key: "k", Delay: "{$X}"}}})
+	}
+	ready := PrepareConfig(context.Background(), c)
+	if ready.Error() != nil || calls.Load() != 1 || ready.Snapshot.Hosts[0].Items[0].Delay != "81234s" {
+		t.Fatal(ready.Report.Diagnostics, calls.Load())
+	}
+	assertSafe := func(r Report) {
+		t.Helper()
+		body, err := json.Marshal(r)
+		if err != nil || strings.Contains(string(body), "81234s") {
+			t.Fatal("report contains secret", err)
+		}
+		for _, o := range r.Objects {
+			if o.Kind == "item" && o.Effective["delay"] != "<redacted>" {
+				t.Fatal(o)
+			}
+		}
+	}
+	assertSafe(ready.Report)
+	data, err := json.Marshal(ready.Snapshot)
+	var restored config.Snapshot
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	assertSafe(ActiveReport(&restored))
+	restored.SecretMacroNames = nil
+	assertSafe(ActiveReport(&restored))
+	if restored.Hosts[0].Items[0].Delay != "81234s" {
+		t.Fatal("report changed snapshot")
+	}
+
+	offline.Store(true)
+	// Distinct references still share a single transport failure in this pass.
+	for i := range c.Hosts {
+		c.SecretMacros[c.Hosts[i].Name+"/{$X}"] = config.SecretReference{Vault: fmt.Sprintf("app/%d:key", i)}
+	}
+	blocked := PrepareConfig(context.Background(), c)
+	if blocked.Error() == nil || calls.Load() != 2 || blocked.Snapshot != nil {
+		t.Fatal(blocked.Report.Status, calls.Load())
+	}
+	offline.Store(false)
+	c.Hosts = c.Hosts[:1]
+	if retry := PrepareConfig(context.Background(), c); retry.Error() != nil || calls.Load() != 3 {
+		t.Fatal(retry.Report.Diagnostics, calls.Load())
+	}
+}
+
+func TestConcurrentPreparationsLeaveSourceAndActiveValuesIntact(t *testing.T) {
+	t.Setenv("ZBX_WAVE2_TIME", "71s")
+	c := config.Config{HostObjects: &config.HostObjects{}, SecretMacros: map[string]config.SecretReference{"{$DELAY}": {Env: "ZBX_WAVE2_TIME"}}, Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Items: []config.Item{{Key: "k", Delay: "{$DELAY}"}}}}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			candidate := PrepareConfig(context.Background(), &c)
+			if err := candidate.Error(); err != nil {
+				t.Error(candidate.Report.Diagnostics)
+				return
+			}
+			r := ActiveReport(candidate.Snapshot)
+			if r.Counts["host"] != 1 {
+				t.Error(r.Counts)
+			}
+		}()
+	}
+	wg.Wait()
+	if len(c.ResolvedSecrets) != 0 || c.HostObjects.Interval != "" || c.Hosts[0].Items[0].Delay != "{$DELAY}" {
+		t.Fatal("review mutated shared input")
+	}
+	s := config.Snapshot{Hosts: []config.Host{{Name: "h", Macros: map[string]string{"{$LITERAL}": "twice"}, Items: []config.Item{{Key: "k", OriginalKey: "original", SNMPOID: "{$LITERAL}", Mode: "snmp"}}}}}
+	for _, o := range ActiveReport(&s).Objects {
+		if o.Kind == "item" && (o.Name != "original" || o.Effective["snmp_oid"] != "{$LITERAL}") {
+			t.Fatal("compiled field expanded twice", o)
+		}
+	}
+}
+
+func TestActiveReportMasksTransformedSecretAndInheritedPrototypeDelay(t *testing.T) {
+	t.Setenv("ZBX_REVIEW_CREDENTIAL", "private-fragment-73s")
+	// The durable delay no longer contains the original value or macro name.
+	c := config.Config{SecretMacros: map[string]config.SecretReference{"{$X}": {Env: "ZBX_REVIEW_CREDENTIAL"}}, Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Items: []config.Item{{Key: "rule", Delay: `{{$X}.regsub("([0-9]+s)$","\\1")}`, Discovery: &config.Discovery{Prototypes: []config.Item{{Key: "row"}}}}}}}}
+	s, err := c.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Hosts[0].Items[0].Delay != "73s" {
+		t.Fatal("runtime delay changed")
+	}
+	// Discovered rows and hosts persist after a prototype changes. Only the
+	// effective interval may survive the next configuration publication.
+	s.Hosts[0].Items[0].ID = 42
+	s.Hosts[0].Items = append(s.Hosts[0].Items,
+		config.Item{Key: "previous-row", Delay: "73s", DiscoveryParent: 42, Discovery: &config.Discovery{Prototypes: []config.Item{{Key: "nested"}}}},
+		config.Item{Key: "ordinary", Delay: "15s"})
+	s.Hosts = append(s.Hosts, config.Host{Name: "child", DiscoveryParent: 42, Macros: s.Hosts[0].Macros, Items: []config.Item{{Key: "child-row", Delay: "73s"}}})
+	r := ActiveReport(s)
+	seen := map[string]bool{}
+	for _, o := range r.Objects {
+		if o.Kind != "item" && o.Kind != "item_prototype" {
+			continue
+		}
+		seen[o.Name] = true
+		want := "<redacted>"
+		if o.Name == "ordinary" {
+			want = "15s"
+		}
+		if o.Effective["delay"] != want {
+			t.Fatal(o)
+		}
+	}
+	if len(seen) != 6 {
+		t.Fatalf("missing reported items: %v", seen)
 	}
 }

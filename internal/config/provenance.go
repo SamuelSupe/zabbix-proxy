@@ -1,9 +1,11 @@
 package config
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -27,10 +29,11 @@ type Metadata struct {
 	Fields map[string][]Location `json:"fields"`
 }
 type ObjectOrigin struct {
-	Kind   string                `json:"kind"`
-	Host   string                `json:"host,omitempty"`
-	Key    string                `json:"key"`
-	Fields map[string][]Location `json:"fields"`
+	RedactedFields []string              `json:"redacted_fields,omitempty"`
+	Kind           string                `json:"kind"`
+	Host           string                `json:"host,omitempty"`
+	Key            string                `json:"key"`
+	Fields         map[string][]Location `json:"fields"`
 }
 
 func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -256,8 +259,11 @@ func mappedMeta(m *Metadata, rename map[string]string) *Metadata {
 	return out
 }
 func (c *Config) Unchanged() error {
+	dependencyMu.Lock()
+	files := maps.Clone(c.Files)
+	dependencyMu.Unlock()
 	var paths []string
-	for path := range c.Files {
+	for path := range files {
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
@@ -266,35 +272,72 @@ func (c *Config) Unchanged() error {
 		if e != nil {
 			return fmt.Errorf("configuration source unavailable during preparation: %w", e)
 		}
-		if digest(b) != c.Files[path] {
+		if digest(b) != files[path] {
 			return fmt.Errorf("configuration source changed during preparation: %s", path)
 		}
 	}
 	return nil
 }
 
-// ExpandHost exposes inheritance before value compilation for source inspection.
+// ExpandHost applies inheritance and resolves values for execution.
 func (c *Config) ExpandHost(h Host) (Host, error) {
+	if c.pass != nil {
+		return c.pass.expandEffective(h, false, &c.pass.validated)
+	}
+	return c.ExpandHostContext(context.Background(), h)
+}
+
+// ExpandHostContext applies inheritance and resolves secrets within ctx.
+func (c *Config) ExpandHostContext(ctx context.Context, h Host) (Host, error) {
+	p, finish := c.passFor(ctx)
+	defer finish()
+	return p.expandEffective(h, false, &p.validated)
+}
+
+// ExpandHostRedacted applies inheritance for inspection without reading secret sources.
+func (c *Config) ExpandHostRedacted(h Host) (Host, error) {
+	if c.pass != nil {
+		return c.pass.expandEffective(h, true, &c.pass.inspected)
+	}
+	p := newConfigPass(context.Background(), c)
+	return p.expandEffective(h, true, &p.inspected)
+}
+
+func (c *configPass) expandEffective(h Host, inspect bool, validations *int) (Host, error) {
+	if err := c.ctx.Err(); err != nil {
+		return Host{}, err
+	}
 	expanded, err := c.expandHost(h)
 	if err != nil {
-		return h, err
+		return Host{}, err
 	}
 	if expanded.SemanticsVersion == "" {
 		expanded.SemanticsVersion, err = c.semanticProfile()
 		if err != nil {
-			return h, err
+			return Host{}, err
 		}
 	}
 	expanded.Timezone = c.Timezone
 	if expanded.Timezone == "" {
 		expanded.Timezone = "UTC"
 	}
-	cache := map[string]string{}
-	if err = c.resolveSecrets(&expanded, cache); err != nil {
-		return h, err
+	if err = c.resolveSecrets(&expanded, inspect); err != nil {
+		return Host{}, err
 	}
-	if err = c.prepareHostPrototypes(&expanded, cache, 0); err != nil {
-		return h, err
+	if err = c.prepareHostPrototypes(&expanded, inspect, 0, validations); err != nil {
+		return Host{}, err
+	}
+	if inspect && expanded.DiscoveryDefinition != nil {
+		definition := expanded.DiscoveryDefinition
+		for definition != nil {
+			if err := c.resolveSecrets(definition, true); err != nil {
+				return Host{}, err
+			}
+			if err := c.redactPrototypeDefinitions(definition.Items); err != nil {
+				return Host{}, err
+			}
+			definition = definition.DiscoveryDefinition
+		}
 	}
 	return expanded, nil
 }

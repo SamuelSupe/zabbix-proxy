@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"zabbix-proxy/internal/assessment"
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/engine"
@@ -557,5 +559,163 @@ func TestConsoleZabbixCredentialsSelectionPublicationAndLastGood(t *testing.T) {
 	}
 	if g.ConfigurationStatus(ctx).Zabbix != nil {
 		t.Fatal("disable did not stop API synchronization")
+	}
+}
+
+func TestConsoleWorkspaceRedactsResolvedExternalMacro(t *testing.T) {
+	const value = "fixture-resolved-credential"
+	t.Setenv("CONSOLE_REDACTION_FIXTURE", value)
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("ab", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(store.StateKeyEnvironment, key)
+	path := filepath.Join(dir, "proxy.yaml")
+	source := configBody("manual", 1, `secret_macros: {'{$BINDING}': {env: CONSOLE_REDACTION_FIXTURE}}`)
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(c.StateDir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	g, err := New(t.Context(), c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.consoleAPI(w, httptest.NewRequest("GET", "/console/api/workspace", nil))
+	var response struct{ Effective struct{ Hosts []config.Host } }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Effective.Hosts) != 1 {
+		t.Fatal("workspace unavailable", w.Code)
+	}
+	if strings.Contains(w.Body.String(), value) || response.Effective.Hosts[0].Macros["{$BINDING}"] != "<redacted>" {
+		t.Fatal("workspace did not redact the external macro")
+	}
+}
+
+func TestConsoleReleaseRetentionAndLegacySummaries(t *testing.T) {
+	g := Gateway{Config: &config.Config{StateDir: t.TempDir()}}
+	dir := filepath.Join(g.consoleDir(), "releases")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 102; i++ {
+		id := fmt.Sprint(i)
+		// Legacy records put the restore payload before the publication marker.
+		body := fmt.Sprintf(`{"id":%q,"before":%q,"published":true}`, id, "eWFtbA==")
+		if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.pruneConsoleReleases(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 100 {
+		t.Fatal(len(files), err)
+	}
+	releases, err := g.consoleReleases()
+	if err != nil || len(releases) != 100 || releases[0].ID != "102" || releases[99].ID != "3" || !releases[0].Published {
+		t.Fatal("incorrect release history", err)
+	}
+	response, err := json.Marshal(releases)
+	if err != nil || bytes.Contains(response, []byte("before")) {
+		t.Fatal("restore payload leaked into summary")
+	}
+}
+
+func TestNetworkProbeDoesNotBlockWorkspace(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(200)
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proxy.yaml")
+	body := strings.Replace(configBody("manual", 1, ""), "http://127.0.0.1:9", upstream.URL, 1)
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(c.StateDir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	g, err := New(t.Context(), c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := g.consoleDraft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ := json.Marshal(map[string]any{"expected": d.Revision, "dataway": map[string]any{"url": upstream.URL}, "content": "fixture-token"})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.consoleAPI(httptest.NewRecorder(), httptest.NewRequest("POST", "/console/api/dataway-test", bytes.NewReader(request)))
+	}()
+	defer func() { close(release); <-done }()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("probe never contacted the fixture")
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe startup timed out")
+	}
+	workspace := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		g.consoleAPI(w, httptest.NewRequest("GET", "/console/api/workspace", nil))
+		workspace <- w.Code
+	}()
+	select {
+	case code := <-workspace:
+		if code != 200 {
+			t.Fatal(code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("network probe blocked workspace")
+	}
+}
+
+func BenchmarkReleaseSummary(b *testing.B) {
+	for _, size := range []int{128, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			r := consoleRelease{consoleReleaseSummary: consoleReleaseSummary{ID: "123", At: "2026-12-02", Revision: 1, Published: true}, Before: make([]byte, size)}
+			data, err := json.Marshal(r)
+			if err != nil {
+				b.Fatal(err)
+			}
+			path := filepath.Join(b.TempDir(), "123.json")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				s, err := readReleaseSummary(path)
+				if err != nil || s != r.consoleReleaseSummary {
+					b.Fatal(s, err)
+				}
+			}
+		})
 	}
 }

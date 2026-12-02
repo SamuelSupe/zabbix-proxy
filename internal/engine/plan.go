@@ -2,9 +2,10 @@ package engine
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/snmp"
@@ -12,12 +13,17 @@ import (
 )
 
 type triggerPlan struct {
+	needsInventory       bool
+	functionSlots        [2][]*expr
 	eventName            []eventNamePart
+	ownerHostIdx         int
+	groups               []string
 	eventRefs            []string
 	eventInterfaces      []eventInterface
 	eventVisible         []string
 	eventItems           []config.Item
 	tags                 config.Tags
+	tagNames             []string
 	host                 string
 	stateHost            string
 	trigger              config.Trigger
@@ -27,28 +33,33 @@ type triggerPlan struct {
 	trendWindows         []string
 	dependencies         []string
 }
+type correlationTarget struct{ host, trigger int }
 type executionPlan struct {
-	lookup        planReferences
-	targets       map[int64]itemSelection
-	dependents    map[int64][]config.Item
-	metrics       map[int64]metricOutput
-	foreach       map[string][]itemSelection
-	noHistory     map[int64]bool
-	formulas      map[int64]*expr
-	triggers      []*triggerPlan
-	byItem        map[int64][]int
-	always, timed []int
-	calculated    []store.CalculatedCheck
-	singleCommit  map[int64]bool
+	correlations        []correlationRule
+	correlationTargets  map[string]correlationTarget
+	correlationKeys     []string
+	correlationNeedsOld bool
+	lookup              planReferences
+	targets             map[int64]itemSelection
+	dependents          map[int64][]config.Item
+	metrics             map[int64]metricOutput
+	noHistory           map[int64]bool
+	formulas            map[int64]*expr
+	triggers            []*triggerPlan
+	byItem              map[int64][]int
+	always, timed       []int
+	calculated          []store.CalculatedCheck
+	singleCommit        map[int64]bool
 }
 
 type planReferences struct {
-	hosts map[string]*config.Host
-	items map[string]map[string]*config.Item
+	foreach map[filterKey][]itemSelection
+	hosts   map[string]*config.Host
+	items   map[string]map[string]*config.Item
 }
 
 func indexReferences(s *config.Snapshot) planReferences {
-	refs := planReferences{hosts: make(map[string]*config.Host, len(s.Hosts)), items: make(map[string]map[string]*config.Item, len(s.Hosts))}
+	refs := planReferences{foreach: make(map[filterKey][]itemSelection), hosts: make(map[string]*config.Host, len(s.Hosts)), items: make(map[string]map[string]*config.Item, len(s.Hosts))}
 	for i := range s.Hosts {
 		h := &s.Hosts[i]
 		refs.hosts[h.Name] = h
@@ -105,13 +116,15 @@ func (index planReferences) expressionRefs(x *expr, host string, s *config.Snaps
 			if err != nil {
 				return err
 			}
+			key := filterKey{host, x.args[0]}
+			selected, ok := index.foreach[key]
+			if !ok {
+				selected = selectItems(s, filter)
+				index.foreach[key] = selected
+			}
 			if x.op != "exists_foreach" && x.op != "item_count" {
-				for _, owner := range s.Hosts {
-					for _, it := range owner.Items {
-						if filter.matches(owner, it) {
-							refs[it.ID] = true
-						}
-					}
+				for _, target := range selected {
+					refs[s.Hosts[target.host].Items[target.item].ID] = true
 				}
 			}
 			return nil
@@ -224,7 +237,6 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 		targets:    map[int64]itemSelection{},
 		dependents: map[int64][]config.Item{},
 		metrics:    map[int64]metricOutput{},
-		foreach:    map[string][]itemSelection{},
 		formulas:   map[int64]*expr{},
 		noHistory:  map[int64]bool{},
 	}
@@ -256,6 +268,38 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 	}
 	s = &copySnap
 	p.lookup = indexReferences(s)
+	for _, rule := range s.Correlations {
+		if !rule.Active() {
+			continue
+		}
+		compiled, err := compileCorrelation(rule)
+		if err != nil {
+			return nil, err
+		}
+		p.correlations = append(p.correlations, compiled)
+		for _, condition := range rule.Filter.Conditions {
+			switch condition.Type {
+			case "0", "3", "4":
+				p.correlationNeedsOld = true
+			}
+		}
+		for _, op := range rule.Operations {
+			if op.Type == "0" {
+				p.correlationNeedsOld = true
+			}
+		}
+	}
+	if len(p.correlations) > 0 {
+		p.correlationTargets = make(map[string]correlationTarget)
+		for hi := range s.Hosts {
+			h := &s.Hosts[hi]
+			for ti := range h.Triggers {
+				key := "trigger:" + config.HostIdentity(*h) + ":" + h.Triggers[ti].ID
+				p.correlationTargets[key] = correlationTarget{hi, ti}
+				p.correlationKeys = append(p.correlationKeys, key)
+			}
+		}
+	}
 	items := map[int64]store.CalculatedCheck{}
 	edges := map[int64][]int64{}
 	allTriggers := map[string]*triggerPlan{}
@@ -265,7 +309,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			continue
 		}
 		keys := map[string]int64{}
-		location, _ := time.LoadLocation(h.Timezone)
+		location, _ := config.LoadLocation(h.Timezone)
 		for ii, it := range h.Items {
 			p.targets[it.ID] = itemSelection{hi, ii}
 			if it.ValueType == "float" || it.ValueType == "uint" {
@@ -317,7 +361,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				return nil, fmt.Errorf("host %s duplicate trigger %s", h.Name, t.ID)
 			}
 			if !config.Active(t.Enabled) {
-				allTriggers[key] = &triggerPlan{host: h.Name, stateHost: config.HostIdentity(h), trigger: t, refs: map[int64]bool{}}
+				allTriggers[key] = &triggerPlan{ownerHostIdx: hi, host: h.Name, stateHost: config.HostIdentity(h), trigger: t, refs: map[int64]bool{}}
 				triggerKeys = append(triggerKeys, key)
 				continue
 			}
@@ -329,7 +373,8 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			if e != nil {
 				return nil, fmt.Errorf("host %s trigger %s: %w", h.Name, t.Name, e)
 			}
-			tp := &triggerPlan{host: h.Name, stateHost: config.HostIdentity(h), trigger: t, expression: tree, refs: refs, timer: timer}
+			tp := &triggerPlan{ownerHostIdx: hi, host: h.Name, stateHost: config.HostIdentity(h), trigger: t, expression: tree, refs: refs, timer: timer}
+			tp.groups = append([]string(nil), h.Groups...)
 			tp.eventRefs = expressionReferences(tree)
 			tp.tags = config.MergeTags(h.Tags, t.Tags)
 			for _, ref := range tp.eventRefs {
@@ -343,6 +388,9 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				visible := owner
 				endpoint := eventInterface{"*UNKNOWN*", "*UNKNOWN*", "*UNKNOWN*", "*UNKNOWN*"}
 				if host := p.lookup.hosts[owner]; host != nil {
+					if owner != h.Name {
+						tp.groups = append(tp.groups, host.Groups...)
+					}
 					endpoint = eventEndpoint(*host, config.Item{})
 					if host.VisibleName != "" {
 						visible = host.VisibleName
@@ -357,6 +405,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				tp.eventVisible = append(tp.eventVisible, visible)
 				tp.eventInterfaces = append(tp.eventInterfaces, endpoint)
 			}
+			tp.tagNames = slices.Sorted(maps.Keys(tp.tags))
 			name := t.EventName
 			if name == "" {
 				name = t.Name
@@ -379,6 +428,19 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			tp.eventName, e = compileEventName(name, &h, s, tp, p.lookup)
 			if e != nil {
 				return nil, fmt.Errorf("host %s trigger %s event_name: %w", h.Name, t.Name, e)
+			}
+			needsFunctions := false
+			for key, entries := range tp.tags {
+				tp.needsInventory = tp.needsInventory || strings.Contains(key, "{INVENTORY.")
+				for _, value := range entries {
+					tp.needsInventory = tp.needsInventory || strings.Contains(value, "{INVENTORY.")
+				}
+			}
+			for _, part := range tp.eventName {
+				needsFunctions = needsFunctions || strings.Contains(part.text, "{FUNCTION.")
+			}
+			if needsFunctions {
+				tp.functionSlots = [2][]*expr{expressionFunctions(tp.expression), expressionFunctions(tp.recovery)}
 			}
 			tp.trendWindows = onlyTrendWindows(tp.expression, tp.recovery)
 			allTriggers[key] = tp
@@ -527,42 +589,6 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 		}
 		for id := range tp.refs {
 			p.byItem[id] = append(p.byItem[id], index)
-		}
-	}
-	var compileFilters func(*expr, string) error
-	compileFilters = func(x *expr, host string) error {
-		if x == nil {
-			return nil
-		}
-		if isForeach(x.op) {
-			filter, err := parseItemFilter(x.args[0], host)
-			if err != nil {
-				return err
-			}
-			selected := selectItems(s, filter)
-			p.foreach[foreachKey(x.op, x.args, host)] = selected
-			if x.op == "bucket_percentile" {
-				p.foreach[foreachKey("bucket_rate_foreach", []string{x.args[0], x.args[1], "1"}, host)] = selected
-			}
-		}
-		if err := compileFilters(x.left, host); err != nil {
-			return err
-		}
-		if err := compileFilters(x.right, host); err != nil {
-			return err
-		}
-		for _, child := range x.values {
-			if err := compileFilters(child, host); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, check := range p.calculated {
-		if tree := p.formulas[check.Item.ID]; tree != nil {
-			if err := compileFilters(tree, check.Host); err != nil {
-				return nil, err
-			}
 		}
 	}
 	// A root can execute a dependent's script or publish a discovery revision.

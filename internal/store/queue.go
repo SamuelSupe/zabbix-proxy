@@ -15,12 +15,16 @@ import (
 	"zabbix-proxy/internal/wire"
 )
 
+// Accept stores admitted values atomically. Sessions longer than 256 bytes
+// reject the batch. Each host retains at most 64 sessions, with exact gaps
+// in the most recent receipt ranges and a watermark for older ranges.
 func (s *Store) Accept(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, error) {
 	return s.accept(ctx, snap, host, session, values, nil, "", nil, false)
 }
 
 // AcceptAgent rejects checks outside active collection using the committed
-// admission index. The gateway must authenticate the host before calling it.
+// admission index and the session bounds of Accept. The gateway must
+// authenticate the host before calling it.
 func (s *Store) AcceptAgent(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, error) {
 	request := &agentAdmission{ctx: ctx, snap: snap, host: host, session: session, values: values}
 	s.enqueueAgentAdmission(request)
@@ -43,6 +47,9 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 }
 
 func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value, updates map[string]string, receipt string, observation *passiveObservation, activeOnly bool, group *agentAdmissionGroup) (int, int, error) {
+	if len(session) > maxSessionBytes {
+		return 0, len(values), nil
+	}
 	receiptKey := "snmp:receipt:" + identityKey(host, receipt)
 	if receipt != "" {
 		until, _ := strconv.ParseInt(s.data.State[receiptKey], 10, 64)
@@ -54,10 +61,13 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 	if e != nil {
 		return 0, 0, e
 	}
-	items, keys := admitted.hosts[host].items, admitted.hosts[host].keys
+	h := admitted.hosts[host]
+	if h == nil {
+		h = &admissionHost{}
+	}
+	items, keys := h.items, h.keys
 	t := transaction{Cursors: map[int64]LogCursor{}, State: map[string]*string{}}
 	if observation != nil {
-		h := admitted.hosts[host]
 		if observation.snmp {
 			a, ok := h.snmp[observation.item]
 			if !ok {
@@ -95,7 +105,7 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 	var seen map[uint64]bool
 	var groupSeen map[uint64]bool
 	if session != "" {
-		key := identityKey(config.HostIdentity(admitted.hosts[host].agent), session)
+		key := identityKey(config.HostIdentity(h.agent), session)
 		received = s.data.AgentReceipts[key]
 		if group != nil {
 			groupSeen = group.seen[key]
@@ -161,7 +171,7 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 		return 0, len(values), nil
 	}
 	if len(t.Inputs) > 0 {
-		identity := config.HostIdentity(admitted.hosts[host].agent)
+		identity := config.HostIdentity(h.agent)
 		t.Hosts = map[string]map[string]int64{identity: {"last_data": time.Now().Unix()}}
 	}
 	if receipt != "" {
@@ -189,58 +199,98 @@ func (s *Store) Next(ctx context.Context) (*Input, error) {
 	if e := s.ready(ctx); e != nil {
 		return nil, e
 	}
-	inputs, err := s.nextInputs(1)
+	inputs, err := s.nextInputs(ctx, 1)
 	if err != nil {
 		return nil, err
 	}
 	return &inputs[0], nil
 }
 
-func (s *Store) nextInputs(limit int) ([]Input, error) {
-	for s.inboxHead < len(s.inboxOrder) {
-		if _, ok := s.data.Inbox[s.inboxOrder[s.inboxHead]]; ok {
-			break
-		}
-		s.inboxHead++
-	}
-	if s.inboxHead > 4096 && s.inboxHead*2 > len(s.inboxOrder) {
-		s.inboxOrder = append([]int64(nil), s.inboxOrder[s.inboxHead:]...)
-		s.inboxHead = 0
-	}
-	if s.inboxHead == len(s.inboxOrder) {
-		return nil, ErrEmpty
-	}
-	result := make([]Input, 0, min(limit, len(s.inboxOrder)-s.inboxHead))
-	inputs, record := s.inputCache, s.inputRecord
-	bytes := 0
-	for _, id := range s.inboxOrder[s.inboxHead:] {
-		ref, pending := s.data.Inbox[id]
-		if !pending {
-			continue
-		}
-		if ref.Record != record || inputs == nil {
-			if len(result) > 0 && bytes+int(ref.Record.Size) > maxComputationBytes {
+func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
+	for {
+		for s.inboxHead < len(s.inboxOrder) {
+			if _, ok := s.data.Inbox[s.inboxOrder[s.inboxHead]]; ok {
 				break
 			}
-			t, err := s.read(ref.Record)
-			if err != nil {
-				return nil, err
+			s.inboxHead++
+		}
+		if s.inboxHead > 4096 && s.inboxHead*2 > len(s.inboxOrder) {
+			s.inboxOrder = append([]int64(nil), s.inboxOrder[s.inboxHead:]...)
+			s.inboxHead = 0
+		}
+		if s.inboxHead == len(s.inboxOrder) {
+			return nil, ErrEmpty
+		}
+		type candidate struct {
+			id  int64
+			ref valueRef
+		}
+		selected := make([]candidate, 0, min(limit, len(s.inboxOrder)-s.inboxHead))
+		inputs, record := s.inputCache, s.inputRecord
+		last := record
+		bytes := 0
+		for _, id := range s.inboxOrder[s.inboxHead:] {
+			ref, ok := s.data.Inbox[id]
+			if !ok {
+				continue
 			}
-			inputs, record = t.Inputs, ref.Record
-			bytes += int(ref.Record.Size)
-			if ref.Record.Size <= maxComputationBytes {
+			if ref.Record != last {
+				if len(selected) > 0 && bytes+int(ref.Record.Size) > maxComputationBytes {
+					break
+				}
+				bytes += int(ref.Record.Size)
+				last = ref.Record
+			}
+			selected = append(selected, candidate{id, ref})
+			if len(selected) == limit {
+				break
+			}
+		}
+
+		s.readerLifetime.RLock()
+		s.mu.Unlock()
+		result := make([]Input, 0, len(selected))
+		var readErr error
+		for _, c := range selected {
+			if ctx.Err() != nil {
+				break
+			}
+			if record != c.ref.Record || inputs == nil {
+				var t transaction
+				t, readErr = s.readPinned(c.ref.Record)
+				if readErr != nil {
+					break
+				}
+				inputs, record = t.Inputs, c.ref.Record
+			}
+			if c.ref.Index < 0 || c.ref.Index >= len(inputs) || inputs[c.ref.Index].ID != c.id {
+				readErr = fmt.Errorf("invalid inbox reference")
+				break
+			}
+			result = append(result, copyInput(inputs[c.ref.Index]))
+		}
+		// Close can hold mu while waiting for readers. Release the pin first.
+		s.readerLifetime.RUnlock()
+		s.mu.Lock()
+		if readErr != nil {
+			return nil, s.readFailure(readErr)
+		}
+		if err := s.ready(ctx); err != nil {
+			return nil, err
+		}
+		pending := result[:0]
+		for i, c := range selected {
+			if ref, ok := s.data.Inbox[c.id]; ok && ref == c.ref {
+				pending = append(pending, result[i])
+			}
+		}
+		if len(pending) > 0 {
+			if record.Size <= maxComputationBytes {
 				s.inputCache, s.inputRecord = inputs, record
 			}
-		}
-		if ref.Index < 0 || ref.Index >= len(inputs) || inputs[ref.Index].ID != id {
-			return nil, s.readFailure(fmt.Errorf("invalid inbox reference"))
-		}
-		result = append(result, copyInput(inputs[ref.Index]))
-		if len(result) == limit {
-			break
+			return pending, nil
 		}
 	}
-	return result, nil
 }
 
 func copyInput(in Input) Input {
@@ -274,6 +324,7 @@ func (s *Store) Commit(ctx context.Context, in *Input, r Result) error {
 	if err := s.stageComputation(&t, in, r); err != nil {
 		return err
 	}
+	s.assignOutputIDs(t.Outputs)
 	for _, discovery := range r.Discoveries {
 		if err := s.discover(&t, discovery); err != nil {
 			return err
@@ -322,7 +373,7 @@ func (s *Store) stageComputation(t *transaction, in *Input, r Result) error {
 				continue
 			}
 		}
-		t.Outputs = append(t.Outputs, queuedOutput{ID: s.data.NextOutput + int64(len(t.Outputs)) + 1, Output: v})
+		t.Outputs = append(t.Outputs, queuedOutput{Output: v})
 	}
 	return nil
 }
@@ -502,11 +553,12 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 		id int64
 		delivery
 	}
-	selected := make([]selection, 0, min(limit, 1000))
+	ids := s.outputIDs(category)
+	selected := make([]selection, 0, min(limit, 1000, len(ids)))
 	blocked := map[string]bool{}
 	now := time.Now().Unix()
 	estimated := 0
-	for _, id := range s.outputIDs(category) {
+	for _, id := range ids {
 		if len(selected) >= limit {
 			break
 		}
@@ -520,16 +572,17 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 			}
 			continue
 		}
+		if barriers := s.outboxOrder[category].failedStreams[v.Stream]; len(barriers) != 0 && barriers[0] < id {
+			continue
+		}
 		if v.Stream != "" && blocked[v.Stream] {
 			continue
 		}
 		// Older versions could persist a Retry-After hundreds of years away.
-		if v.Failed || v.Next > now && v.Next-now <= int64(MaxDeliveryBackoff/time.Second) {
-			if !v.Failed {
-				next := time.Unix(v.Next, 0)
-				if batch.NextAttempt.IsZero() || next.Before(batch.NextAttempt) {
-					batch.NextAttempt = next
-				}
+		if v.Next > now && v.Next-now <= int64(MaxDeliveryBackoff/time.Second) {
+			next := time.Unix(v.Next, 0)
+			if batch.NextAttempt.IsZero() || next.Before(batch.NextAttempt) {
+				batch.NextAttempt = next
 			}
 			if v.Stream != "" {
 				blocked[v.Stream] = true
@@ -556,6 +609,7 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 			s.mu.Unlock()
 		}
 	}()
+	batch.Payload = make([]byte, 0, min(max(0, estimated), maxBatchBytes))
 	var cachedRef recordRef
 	var cached transaction
 	for _, v := range selected {
@@ -643,16 +697,22 @@ func (s *Store) Replay(ctx context.Context) error {
 	if e := s.ready(ctx); e != nil {
 		return e
 	}
-	t := transaction{}
+	var updates []deliveryUpdate
 	for id, v := range s.data.Outbox {
 		if v.Failed {
-			t.Updates = append(t.Updates, deliveryUpdate{ID: id, Action: "replay"})
+			updates = append(updates, deliveryUpdate{ID: id, Action: "replay"})
+			if len(updates) == 1024 {
+				if err := s.appendDelivery(ctx, updates); err != nil {
+					return err
+				}
+				updates = updates[:0]
+			}
 		}
 	}
-	if len(t.Updates) == 0 {
+	if len(updates) == 0 {
 		return nil
 	}
-	return s.appendDelivery(ctx, t.Updates)
+	return s.appendDelivery(ctx, updates)
 }
 func (s *Store) Cursor(ctx context.Context, id int64) (uint64, int64, error) {
 	s.mu.Lock()
@@ -783,36 +843,27 @@ func (s *Store) Prune(ctx context.Context, snap *config.Snapshot) error {
 	if e := s.ready(ctx); e != nil {
 		return e
 	}
-	t, err := s.pruneState(time.Now())
+	b := pruneBatch{s: s, ctx: ctx, maintenance: true}
+	dropped, err := s.pruneState(&b, time.Now())
 	if err != nil {
 		return err
 	}
-	changed := len(t.Prune)+len(t.State)+len(t.Retention)+len(t.DropSnapshots)+len(t.Seen)+
-		len(t.Identity)+len(t.Hosts)+len(t.DropReceipts)+len(t.DropCursors) != 0
-	if changed {
-		t.Maintenance = true
-		if e := s.append(ctx, t); e != nil {
-			return e
-		}
-	}
 	moved, err := s.compactHistory(ctx)
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, os.ErrClosed) || errors.Is(err, ErrReplicaUnavailable) {
+		if s.fault != nil || errors.Is(err, ErrRecordTooLarge) || ctx.Err() != nil || errors.Is(err, os.ErrClosed) || errors.Is(err, ErrReplicaUnavailable) {
 			return err
 		}
 		return s.readFailure(err)
 	}
-	if !changed {
-		if !moved {
-			return nil
-		}
-		if s.replica != nil {
-			if e := s.append(ctx, transaction{Maintenance: true}); e != nil {
-				return e
-			}
+	if moved && !b.committed && s.replica != nil {
+		if err := s.append(ctx, transaction{Maintenance: true}); err != nil {
+			return err
 		}
 	}
-	return s.checkpointLocked(ctx)
+	if moved || dropped {
+		return s.checkpointLocked(ctx)
+	}
+	return s.maybeCheckpoint()
 }
 
 func (s *Store) retiredInput(in *Input, key string) (bool, error) {

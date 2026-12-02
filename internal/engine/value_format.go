@@ -82,7 +82,7 @@ func formatItemValue(item config.Item, raw, zone string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		loc, _ := time.LoadLocation(zone)
+		loc, _ := config.LoadLocation(zone)
 		if loc == nil {
 			loc = time.UTC
 		}

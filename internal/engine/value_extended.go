@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"zabbix-proxy/internal/config"
 )
 
 var timeFunctions = map[string]bool{"date": true, "dayofmonth": true, "dayofweek": true, "now": true, "time": true}
@@ -39,18 +40,20 @@ func textValue(s string) val {
 	return val{s: s, str: true, known: true}
 }
 func dateTimeValue(fn string, clock int64, zone string) val {
+	if fn == "now" {
+		return num(float64(clock))
+	}
 	loc := time.UTC
 	if zone != "" {
 		var err error
-		loc, err = time.LoadLocation(zone)
+		loc, err = config.LoadLocation(zone)
 		if err != nil {
 			return val{}
 		}
 	}
 	t := time.Unix(clock, 0).In(loc)
 	switch fn {
-	case "now":
-		return num(float64(clock))
+
 	case "date":
 		return num(float64(t.Year()*10000 + int(t.Month())*100 + t.Day()))
 	case "time":

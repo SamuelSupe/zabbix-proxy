@@ -150,13 +150,16 @@ func validateOverrides(h *config.Host, overrides []config.DiscoveryOverride) err
 	}
 	return nil
 }
-func rowOverrides(h *config.Host, d *config.Discovery, macros map[string]string) ([]config.OverrideOperation, []string, error) {
+func sortedOverrides(d *config.Discovery) []config.DiscoveryOverride {
 	ordered := append([]config.DiscoveryOverride(nil), d.Overrides...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		a, _ := strconv.Atoi(ordered[i].Step)
 		b, _ := strconv.Atoi(ordered[j].Step)
 		return a < b
 	})
+	return ordered
+}
+func rowOverrides(h *config.Host, ordered []config.DiscoveryOverride, macros map[string]string) ([]config.OverrideOperation, []string, error) {
 	var result []config.OverrideOperation
 	var warnings []string
 	for _, o := range ordered {

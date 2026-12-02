@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"zabbix-proxy/internal/assessment"
@@ -49,10 +50,10 @@ func (g *Gateway) ConfigurationStatus(ctx context.Context) ConfigurationStatus {
 	} else {
 		status.Dataway = g.Config.Dataway
 	}
-	if snap, err := g.Store.Snapshot(ctx, 0); err == nil {
+	if snap, err := g.Store.ActiveSnapshotView(ctx); err == nil {
 		status.ActiveHash = snap.Hash
 		status.ActiveRevision = snap.Revision
-		status.Sources = snap.Sources
+		status.Sources = slices.Clone(snap.Sources)
 		if status.Pending && status.PendingRevision != snap.Revision {
 			status.PendingStale = true
 			status.PendingPlanHash = ""
@@ -60,8 +61,7 @@ func (g *Gateway) ConfigurationStatus(ctx context.Context) ConfigurationStatus {
 	}
 	return status
 }
-func (g *Gateway) prepare(ctx context.Context, path string) *assessment.Candidate {
-	current, _ := g.baseline(ctx)
+func (g *Gateway) prepare(ctx context.Context, path string, current *config.Snapshot) *assessment.Candidate {
 	if path == "" {
 		return assessment.PrepareConfig(ctx, g.source.Load(), current)
 	}
@@ -75,11 +75,11 @@ func (g *Gateway) baseline(ctx context.Context) (*config.Snapshot, error) {
 	return s, err
 }
 func (g *Gateway) Preview(ctx context.Context, path string) (assessment.Preview, error) {
-	candidate := g.prepare(ctx, path)
 	current, err := g.baseline(ctx)
 	if err != nil {
 		return assessment.Preview{}, err
 	}
+	candidate := g.prepare(ctx, path, current)
 	preview := assessment.BuildPreview(candidate, current, g.Config, "active WAL snapshot")
 	return preview, preview.ValidationError()
 }
@@ -95,13 +95,13 @@ func (g *Gateway) reloadLocked(ctx context.Context, path, expected string) (asse
 			return assessment.Preview{}, fmt.Errorf("reload path differs from the service configuration path")
 		}
 	}
-	candidate := g.prepare(ctx, path)
-	if candidate.Local != nil {
-		g.watched.Store(candidate.Local)
-	}
 	current, err := g.baseline(ctx)
 	if err != nil {
 		return assessment.Preview{}, err
+	}
+	candidate := g.prepare(ctx, path, current)
+	if candidate.Local != nil {
+		g.watched.Store(candidate.Local)
 	}
 	preview := assessment.BuildPreview(candidate, current, g.Config, "active WAL snapshot")
 	if expected != "" && expected != preview.PlanHash {
@@ -249,13 +249,13 @@ func (g *Gateway) refresh(ctx context.Context) {
 func (g *Gateway) Stage(ctx context.Context, path string) (assessment.Preview, error) {
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
-	candidate := g.prepare(ctx, path)
-	if candidate.Local != nil {
-		g.watched.Store(candidate.Local)
-	}
 	current, err := g.baseline(ctx)
 	if err != nil {
 		return assessment.Preview{}, err
+	}
+	candidate := g.prepare(ctx, path, current)
+	if candidate.Local != nil {
+		g.watched.Store(candidate.Local)
 	}
 	preview := assessment.BuildPreview(candidate, current, g.Config, "active WAL snapshot")
 	err = preview.ValidationError()

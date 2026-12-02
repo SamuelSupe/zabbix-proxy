@@ -13,7 +13,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -204,5 +206,89 @@ func TestTLSAbsoluteDeadlineAcrossPartialReads(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRegexSubjectOffsetsAndCaptures(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, subject   string
+		offset, start, end int
+		groups             []string
+	}{
+		{"(x)?(a.b)", "界a\x00baZb", 3, 3, 6, []string{"a\x00b", "", "a\x00b"}},
+		{"(?<=b)a(.)b", "界a\x00baZb", 6, 6, 9, []string{"aZb", "Z"}},
+		{"^()$", "", 0, 0, 0, []string{"", ""}},
+		{"^a", "aa", 1, 0, 0, nil},
+	} {
+		got, start, end, err := RegexAt(tc.pattern, tc.subject, tc.offset)
+		if err != nil || start != tc.start || end != tc.end || !slices.Equal(got, tc.groups) {
+			t.Fatal(tc, got, start, end, err)
+		}
+	}
+}
+
+func TestConcurrentRegexEvictionWithActiveMatchReference(t *testing.T) {
+	held := acquireRegex("held-during-eviction")
+	if held == nil {
+		t.Fatal("compile failed")
+	}
+	defer held.release()
+	hot := acquireRegex("frequently-used")
+	defer hot.release()
+	var work sync.WaitGroup
+	for worker := range 4 {
+		work.Go(func() {
+			for i := range 1100 {
+				pattern := fmt.Sprintf("entry-%d-%d", worker, i)
+				got, err := Regex(pattern, pattern)
+				if err != nil || len(got) != 1 || got[0] != pattern {
+					t.Errorf("match %s: %v %v", pattern, got, err)
+					return
+				}
+				p := acquireRegex("frequently-used")
+				if p != hot {
+					t.Error("hot pattern evicted")
+				}
+				p.release()
+			}
+		})
+	}
+	work.Wait()
+	if refs := held.refs.Load(); refs != 1 {
+		t.Fatalf("evicted in-flight pattern has %d references", refs)
+	}
+}
+
+func TestXMLStreamingLimitsAndSplitText(t *testing.T) {
+	split := strings.Repeat("a<!--gap-->", 4096)
+	got, err := XMLToJSON("<r>" + split + "</r>")
+	if err != nil || got != `{"r":"`+strings.Repeat("a", 4096)+`"}` {
+		t.Fatal("split text conversion", len(got), err)
+	}
+	deep := func(n int) string { return strings.Repeat("<r>", n) + strings.Repeat("</r>", n) }
+	for _, tc := range []struct{ name, input string }{
+		{"byte", strings.Repeat(" ", 32<<20+1)},
+		{"node", "<r>" + strings.Repeat("<x/>", 100000) + "</r>"},
+		{"token", "<r>" + strings.Repeat("<!---->", 500000) + "</r>"},
+		{"depth", deep(257)},
+		{"directive", "<!DOCTYPE r><r/>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := XMLToJSON(tc.input); err == nil {
+				t.Fatal("conversion accepted over-limit document")
+			}
+			if _, _, err := XPathResult(tc.input, "boolean(/*)"); err == nil {
+				t.Fatal("XPath accepted over-limit document")
+			}
+		})
+	}
+	if _, err := XMLToJSON(deep(129)); err == nil {
+		t.Fatal("conversion depth exceeded")
+	}
+	if got, err := XPath(deep(256), "count(//r)"); err != nil || got != "256" {
+		t.Fatal(got, err)
+	}
+	if got, err := XPath("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r>caf\xe9</r>", "string(/r)"); err != nil || got != "café" {
+		t.Fatal(got, err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -161,5 +163,122 @@ func TestReusableJavaScriptWorkerPreservesGlobalsAndResetsAfterFailures(t *testi
 	got, _, err = r.Run(ctx, "item:0", "2", code, "ok")
 	if err != nil || got != "1" {
 		t.Fatal(got, err)
+	}
+}
+
+func TestJavaScriptLogBudgetsRejectBeforeAppend(t *testing.T) {
+	t.Cleanup(func() { workerLogs = nil; workerLogBytes = 0 })
+	workerLogs = nil
+	workerLogBytes = 0
+	log := func(msg string) error {
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = javascriptCall("log", []json.RawMessage{json.RawMessage("3"), raw})
+		return err
+	}
+	for range 10000 {
+		if err := log(""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := log(""); err == nil || len(workerLogs) != 10000 || workerLogBytes != 10000*64 {
+			t.Fatal("unbounded small log entries", err)
+		}
+	}
+	workerLogs = nil
+	workerLogBytes = 0
+	if err := log(strings.Repeat("x", 8<<20-64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := log(""); err == nil || len(workerLogs) != 1 || workerLogBytes != 8<<20 {
+		t.Fatal("log byte budget exceeded", err)
+	}
+}
+
+func TestPruneWhileScriptRuns(t *testing.T) {
+	var r JavaScriptRuntime
+	defer r.Close()
+	ctx := t.Context()
+	for _, key := range []string{"keep", "drop"} {
+		if _, _, err := r.Run(ctx, key, "1", "saved=1; return saved;", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer server.Close()
+	done := make(chan error, 1)
+	r.Prune([]string{"keep", "drop"})
+	go func() {
+		_, _, err := r.Run(ctx, "busy", "1", `return new HttpRequest().get(value);`, server.URL)
+		done <- err
+	}()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("script did not enter HTTP call")
+	}
+	pruned := make(chan struct{})
+	go func() { r.Prune([]string{"keep"}); close(pruned) }()
+	select {
+	case <-pruned:
+	case <-time.After(time.Second):
+		t.Fatal("Prune blocked on running script")
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"keep", "drop"} {
+		want := "undefined"
+		if key == "keep" {
+			want = "number"
+		}
+		got, _, err := r.Run(ctx, key, "2", "return typeof saved;", "")
+		if err != nil || got != want {
+			t.Errorf("%s: %q, want %q (%v)", key, got, want, err)
+		}
+	}
+}
+
+func TestUnsentPruneRetriedOnNextRun(t *testing.T) {
+	var r JavaScriptRuntime
+	defer r.Close()
+	if _, _, err := r.Run(t.Context(), "obsolete", "1", "saved=1;return saved;", ""); err != nil {
+		t.Fatal(err)
+	}
+	r.Prune(nil)
+	if _, _, err := r.Run(t.Context(), "driver", "1", "return 1;", strings.Repeat("x", 32<<20)); err == nil {
+		t.Fatal("oversized request accepted")
+	}
+	if _, _, err := r.Run(t.Context(), "driver", "1", "return 1;", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := r.Run(t.Context(), "obsolete", "2", "return typeof saved;", ""); err != nil || got != "undefined" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestWorkerRecyclesHeapAndKeepsServing(t *testing.T) {
+	var r JavaScriptRuntime
+	defer r.Close()
+	for _, size := range []int{257, 513} {
+		code := fmt.Sprintf("marker=1; retained=new Uint8Array(%d*1024*1024);return retained.length;", size)
+		got, _, err := r.Run(t.Context(), "memory", "1", code, "")
+		if size == 257 && (err != nil || got != strconv.Itoa(size<<20)) || size == 513 && err == nil {
+			t.Fatal(size, got, err)
+		}
+		if got, _, err := r.Run(t.Context(), "memory", "2", "return typeof marker;", ""); err != nil || got != "undefined" {
+			t.Fatal(size, got, err)
+		}
 	}
 }

@@ -25,10 +25,17 @@ func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clo
 		return err
 	}
 	t := transaction{State: map[string]*string{}}
+	cursor := s.hostObjectCursor
+	bytes := 0
 	for step := range snap.Hosts {
 		i := (s.hostObjectCursor + step) % len(snap.Hosts)
-		h := snap.Hosts[i]
-		if !config.Active(h.Enabled) || len(h.SNMPInterfaces) > 0 && !config.HasAgentItems(h) {
+		h := &snap.Hosts[i]
+		estimate := 512 + 18*len(h.Name)
+		if len(t.Inputs) >= maxScheduledInputs || bytes != 0 && bytes+estimate > maxScheduleBytes {
+			cursor = i
+			break
+		}
+		if !config.Active(h.Enabled) || len(h.SNMPInterfaces) > 0 && !config.HasAgentItems(*h) {
 			continue
 		}
 		queued := "hostobject:queued:" + h.Name
@@ -46,12 +53,14 @@ func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clo
 			continue
 		}
 		if len(s.data.Inbox)+len(s.data.Outbox)+len(t.Inputs) >= s.MaxPending {
-			s.hostObjectCursor = i
-			if len(t.Inputs) == 0 {
+			cursor = i
+			if len(t.Inputs) == 0 && len(t.State) == 0 {
+				s.hostObjectCursor = i
 				return ErrFull
 			}
 			break
 		}
+		bytes += estimate
 		id := s.data.NextInput + int64(len(t.Inputs)) + 1
 		marker := strconv.FormatInt(id, 10)
 		t.State[queued] = &marker
@@ -65,5 +74,9 @@ func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clo
 	if len(t.Inputs) == 0 {
 		return nil
 	}
-	return s.append(ctx, t)
+	if err := s.append(ctx, t); err != nil {
+		return err
+	}
+	s.hostObjectCursor = cursor
+	return nil
 }

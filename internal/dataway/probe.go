@@ -31,6 +31,9 @@ func (s *Sender) Probe(ctx context.Context, c config.Dataway, token string) ([]P
 	if err != nil {
 		return nil, err
 	}
+	if s.Store == nil {
+		defer s.CloseIdleConnections()
+	}
 	id := rand.Text()
 	results := make([]ProbeResult, 0, 4)
 	for _, category := range []string{"metric", "logging", "keyevent", "object"} {

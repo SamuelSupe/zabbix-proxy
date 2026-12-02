@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"zabbix-proxy/internal/assessment"
@@ -49,7 +50,7 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 		json.NewEncoder(w).Encode(response)
 	})
 	mux.HandleFunc("GET /inspect-config", func(w http.ResponseWriter, r *http.Request) {
-		snap, err := s.Snapshot(r.Context(), 0)
+		snap, err := s.ActiveSnapshotView(r.Context())
 		if err != nil {
 			http.Error(w, "active configuration unavailable", 503)
 			return
@@ -144,9 +145,31 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			json.NewEncoder(w).Encode(result)
 		})
 	}
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 2 * time.Minute}
-	go server.Serve(ln)
-	return func() { server.Close(); os.Remove(path) }, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	var handlers sync.RWMutex
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.RLock()
+		defer handlers.RUnlock()
+		if ctx.Err() != nil {
+			http.Error(w, "shutting down", 503)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}), BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 2 * time.Minute}
+	done := make(chan struct{})
+	go func() { defer close(done); server.Serve(ln) }()
+	return func() {
+		cancel()
+		shutdown, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		if server.Shutdown(shutdown) != nil {
+			server.Close()
+		}
+		<-done
+		handlers.Lock()
+		defer handlers.Unlock()
+		os.Remove(path)
+	}, nil
 }
 func callControl(ctx context.Context, dir, command string, body any, out any) (bool, error) {
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

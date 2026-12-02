@@ -10,10 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
-
 	"regexp"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +23,32 @@ import (
 
 var trapHeader = regexp.MustCompile(`(?m)^[^\r\n]*ZBXTRAP[ \t]+([^\r\n \t]+)[^\r\n]*\r?\n`)
 
+// Only complete lines can match. Keep the incomplete line start and the end
+// already searched for a newline, even for records with a single huge line.
+type trapHeaderScan struct {
+	scanned, line int
+	headers       [][]int
+}
+
+func (s *trapHeaderScan) find(buffer []byte) [][]int {
+	if len(s.headers) == 2 {
+		return s.headers
+	}
+	last := bytes.LastIndexByte(buffer[s.scanned:], '\n')
+	if last >= 0 {
+		end := s.scanned + last + 1
+		for _, h := range trapHeader.FindAllSubmatchIndex(buffer[s.line:end], 2-len(s.headers)) {
+			for i := range h {
+				h[i] += s.line
+			}
+			s.headers = append(s.headers, h)
+		}
+		s.line = end
+	}
+	s.scanned = len(buffer)
+	return s.headers
+}
+
 type trapCursor struct {
 	Device, Inode uint64
 	Offset        int64
@@ -33,7 +58,7 @@ type trapCursor struct {
 // The canonical ZBXTRAP file is trusted local input from snmptrapd/SNMPTT.
 // Authentication belongs to that receiver. Its cursor advances only after all
 // routed values have committed, including during rename rotation.
-func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
+func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) error {
 	path := g.Config.SNMPTraps.File
 	key := fmt.Sprintf("snmp:trap-file:%x", sha256.Sum256([]byte(path)))
 	raw, err := g.Store.State(ctx, key)
@@ -51,6 +76,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 	var droppingLine bool
 	var file *os.File
 	var buffer []byte
+	var scan trapHeaderScan
 	var offset int64
 	var changed time.Time
 	var blocked, eof, truncated, draining bool
@@ -84,7 +110,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 		var current *syscall.Stat_t
 		if file == nil {
 			if resume {
-				file, openPath, err = openTrapAtCursor(path, cursor)
+				file, openPath, err = openTrapAtCursor(ctx, path, cursor)
 			} else {
 				file, err = config.OpenRegularFile(openPath)
 			}
@@ -156,14 +182,16 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				if n < 0 {
 					offset += int64(len(buffer))
 					buffer = nil
+					scan = trapHeaderScan{}
 					break
 				}
 				offset += int64(n + 1)
 				buffer = buffer[n+1:]
+				scan = trapHeaderScan{}
 				droppingLine = false
 				continue
 			}
-			headers := trapHeader.FindAllSubmatchIndex(buffer, 2)
+			headers := scan.find(buffer)
 			if len(headers) == 0 {
 				break
 			}
@@ -172,6 +200,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				slog.Warn("skipping invalid SNMP trap file prefix", "path", path, "offset", offset, "bytes", n)
 				offset += int64(n)
 				buffer = buffer[n:]
+				scan = trapHeaderScan{}
 				continue
 			}
 			end := 0
@@ -187,6 +216,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				slog.Warn("skipping oversized SNMP trap file record", "path", path, "offset", offset, "bytes", end)
 				offset += int64(end)
 				buffer = buffer[end:]
+				scan = trapHeaderScan{}
 				continue
 			}
 			source := string(buffer[headers[0][2]:headers[0][3]])
@@ -202,6 +232,13 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			// A just-published hostname must be resolved before committing this
+			// record's cursor. Retry off-pin while the background resolver works.
+			if peers.revision.Load() != snapshot.Revision {
+				release()
+				blocked = true
+				break
+			}
 			now := time.Now()
 			receipt := fmt.Sprintf("file:%d:%d:%d:%d:%x", cursor.Device, cursor.Inode, cursor.Generation, offset, sha256.Sum256(buffer[:end]))
 			committed := true
@@ -211,7 +248,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 				}
 				var values []wire.Value
 				for _, iface := range host.SNMPInterfaces {
-					if !trapFilePeer(ctx, iface, source) {
+					if !trapFilePeer(iface, source, &peers.addresses) {
 						continue
 					}
 					for _, item := range matchingTrapItems(host, iface.ID, message) {
@@ -247,6 +284,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			cursor = next
 			offset = next.Offset
 			buffer = buffer[end:]
+			scan = trapHeaderScan{}
 		}
 		if !blocked && len(buffer) > g.Config.MaxFrame {
 			slog.Warn("skipping oversized SNMP trap file record", "path", path, "offset", offset)
@@ -258,32 +296,30 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 			}
 			offset += int64(n)
 			buffer = buffer[n:]
+			scan = trapHeaderScan{}
 		}
 		if !blocked && (eof || truncated) && (rotated || truncated) {
 			if len(buffer) > 0 && time.Since(changed) >= time.Second {
 				// An incomplete old record cannot be joined to the new file.
 				slog.Warn("discarding incomplete SNMP trap at rotation", "path", path, "offset", offset, "bytes", len(buffer))
 				buffer = nil
+				scan = trapHeaderScan{}
 			}
 			if len(buffer) == 0 {
 				// Numbered archives are drained from older to newer before the active file.
 				if rotated {
-					archive, name, _ := trapArchive(path, cursor)
+					archive, name, err := trapArchive(ctx, path, cursor)
+					if err != nil {
+						return err
+					}
 					if archive != nil {
 						archive.Close()
 						openPath = name
 					}
 				}
-				n, _ := strconv.Atoi(strings.TrimPrefix(openPath, path+"."))
-				openPath = path
-				if n > 0 {
-					for n--; n >= 0; n-- {
-						nextArchive := path + "." + strconv.Itoa(n)
-						if _, err := os.Stat(nextArchive); err == nil {
-							openPath = nextArchive
-							break
-						}
-					}
+				openPath, err = nextTrapFile(ctx, path, openPath)
+				if err != nil {
+					return err
 				}
 				droppingLine = false
 				file.Close()
@@ -296,9 +332,9 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context) error {
 	}
 }
 
-func trapFilePeer(ctx context.Context, iface config.SNMPInterface, source string) bool {
+func trapFilePeer(iface config.SNMPInterface, source string, peers *sync.Map) bool {
 	if ip := net.ParseIP(strings.Trim(source, "[]")); ip != nil {
-		return trapPeer(ctx, iface, ip)
+		return trapPeer(iface, ip, peers)
 	}
 	if len(iface.TrapSources) > 0 {
 		for _, allowed := range iface.TrapSources {

@@ -118,20 +118,34 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 	}
 	ids, templates := []string{}, []string{}
 	seen := map[string]bool{}
+	addTemplate := func(id string) error {
+		if !seen[id] {
+			if len(templates) >= 10_000 {
+				return fmt.Errorf("template graph limit exceeded")
+			}
+			seen[id] = true
+			templates = append(templates, id)
+		}
+		return nil
+	}
 	for _, h := range hosts {
 		ids = append(ids, h.ID)
 		for _, t := range h.Templates {
-			if !seen[t.ID] {
-				seen[t.ID] = true
-				templates = append(templates, t.ID)
+			if err := addTemplate(t.ID); err != nil {
+				return nil, err
 			}
 		}
 	}
 	templateIDs := map[string]string{}
 	templatePosition := 0
+	rounds := 0
 	resolveTemplates := func() error {
 		pos := templatePosition
 		for pos < len(templates) {
+			rounds++
+			if rounds > 64 {
+				return fmt.Errorf("template graph round limit exceeded")
+			}
 			batch := append([]string{}, templates[pos:]...)
 			pos = len(templates)
 			var parents []struct {
@@ -162,9 +176,8 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 					templateIDs[p.Name] = p.ID
 				}
 				for _, t := range p.Templates {
-					if !seen[t.ID] {
-						seen[t.ID] = true
-						templates = append(templates, t.ID)
+					if err := addTemplate(t.ID); err != nil {
+						return err
 					}
 				}
 			}
@@ -177,6 +190,9 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 	}
 
 	loadPrototypeTemplates := func(missing []string) error {
+		if len(missing) > 10_000 {
+			return fmt.Errorf("host prototype template graph limit exceeded")
+		}
 		var linked []struct {
 			ID   string `json:"templateid"`
 			Name string `json:"host"`
@@ -196,20 +212,18 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 				return fmt.Errorf("unexpected host prototype template selection")
 			}
 			delete(expected, link.Name)
-			if !seen[link.ID] {
-				seen[link.ID] = true
-				templates = append(templates, link.ID)
+			if err := addTemplate(link.ID); err != nil {
+				return err
 			}
-		}
-		if len(templates) > 10000 {
-			return fmt.Errorf("host prototype template graph limit exceeded")
 		}
 		return resolveTemplates()
 	}
 
 	hostIDs := map[string]string{}
+	idToHost := map[string]string{}
 	for _, h := range hosts {
 		hostIDs[h.Name] = h.ID
+		idToHost[h.ID] = h.Name
 	}
 	var base *Config
 	for round := 0; ; round++ {
@@ -231,7 +245,7 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 			continue
 		}
 		base = &Config{}
-		if err := base.importBytes([]byte(exported), Source{Kind: "api", Name: "zabbix_api", Version: version}); err != nil {
+		if err := base.importExport(document, Source{Format: "json", Kind: "api", Name: "zabbix_api", Version: version}); err != nil {
 			return nil, err
 		}
 		for i := range base.Hosts {
@@ -250,8 +264,9 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 		}
 
 		effective := make([]Host, len(base.Hosts))
+		pass := newConfigPass(ctx, base)
 		for i, h := range base.Hosts {
-			effective[i], err = base.expandHost(h)
+			effective[i], err = pass.expandHost(h)
 			if err != nil {
 				return nil, err
 			}
@@ -259,10 +274,10 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 		if err := bindAPIItemIDs(ctx, base, client, hostIDs, effective, a.URL); err != nil {
 			return nil, err
 		}
-		if err := bindAPITriggers(ctx, base, client, hostIDs, effective, a.URL); err != nil {
+		if err := bindAPITriggers(ctx, base, client, hostIDs, idToHost, effective, a.URL); err != nil {
 			return nil, err
 		}
-		if err := bindAPIPrototypeIDs(ctx, base, client, hostIDs, effective, a.URL); err != nil {
+		if err := bindAPIPrototypeIDs(ctx, base, client, hostIDs, idToHost, effective, a.URL); err != nil {
 			return nil, err
 		}
 		if missing := missingAPIPrototypeTemplates(base); len(missing) > 0 {

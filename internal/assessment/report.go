@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -150,15 +150,21 @@ func object(kind, host, key string, enabled bool, m *config.Metadata, fields map
 	sort.Slice(refs, func(i, j int) bool { return refs[i].Field < refs[j].Field })
 	return Object{Ref: Hash([]string{kind, host, key})[:24], Kind: kind, Host: host, Name: SafeKey(key), Enabled: enabled, Fields: refs, Effective: fields}
 }
-func inventory(c *config.Config) []Object {
+func inventory(c *config.Config, compiled bool) []Object {
 	out := []Object{object("service", "", "runtime", true, c.Meta, map[string]any{"imports": len(c.Imports), "api_configured": c.API != nil})}
 	for _, rule := range c.Correlations {
 		out = append(out, object("correlation", "", rule.Name, rule.Active(), rule.Meta, map[string]any{"status": rule.Status, "conditions": len(rule.Filter.Conditions), "operations": rule.Operations}))
 	}
 	for _, src := range c.Hosts {
-		h, err := c.ExpandHost(src)
-		if err != nil {
-			h = src
+		h := src
+		expandFields := !compiled
+		if !compiled {
+			expanded, err := c.ExpandHostRedacted(src)
+			if err == nil {
+				h = expanded
+			} else {
+				expandFields = false
+			}
 		}
 		transport := h.Transport
 		if transport == "" {
@@ -174,7 +180,16 @@ func inventory(c *config.Config) []Object {
 		var item func(config.Item, string, bool)
 		item = func(it config.Item, key string, prototype bool) {
 			kind := "item"
-			_ = config.ExpandItem(&it, h.Macros, h.Name, h.MacroPriority)
+			// Rule prototypes retain macro expressions until a discovery row exists.
+			if expandFields || compiled && prototype {
+				for _, field := range []*string{&it.Delay, &it.History, &it.Timeout, &it.SNMPInterface, &it.ICMPInterface, &it.SNMPOID} {
+					if strings.Contains(*field, "{") {
+						if value, err := config.ExpandProfile(*field, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority); err == nil {
+							*field = value
+						}
+					}
+				}
+			}
 			if it.Delay == "" {
 				it.Delay = "60s"
 			}
@@ -226,7 +241,11 @@ func inventory(c *config.Config) []Object {
 			}
 		}
 		for _, it := range h.Items {
-			item(it, it.Key, false)
+			key := it.Key
+			if compiled && it.OriginalKey != "" {
+				key = it.OriginalKey
+			}
+			item(it, key, false)
 		}
 		for _, tr := range h.Triggers {
 			key := tr.ID
@@ -261,11 +280,13 @@ func capabilities() []Capability {
 	}
 }
 func redactReport(r *Report, c *config.Config) {
+	if len(r.Diagnostics) == 0 {
+		return
+	}
 	secrets := append([]string(nil), c.ResolvedSecrets...)
 	add := func(m map[string]string) {
 		for name, v := range m {
-			name = strings.ToUpper(name)
-			if v != "" && (strings.Contains(name, "PASSWORD") || strings.Contains(name, "PASSWD") || strings.Contains(name, "PASSPHRASE") || strings.Contains(name, "SECRET") || strings.Contains(name, "TOKEN") || strings.Contains(name, "PRIVATE_KEY") || strings.Contains(name, "COMMUNITY") || strings.Contains(name, "PSK")) {
+			if v != "" && config.SensitiveMacroName(name) {
 				secrets = append(secrets, v)
 			}
 		}
@@ -302,16 +323,7 @@ func redactReport(r *Report, c *config.Config) {
 	if c.API != nil {
 		addFile(c.API.TokenFile)
 	}
-	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
-	replacements := make([]string, 0, 2*len(secrets))
-	seenSecrets := make(map[string]bool, len(secrets))
-	for _, value := range secrets {
-		if value != "" && !seenSecrets[value] {
-			replacements = append(replacements, value, "<redacted>")
-			seenSecrets[value] = true
-		}
-	}
-	scrub := strings.NewReplacer(replacements...).Replace
+	scrub := secretReplacer(secrets)
 	// Use the full structured key, including quoted or nested brackets. Guessed
 	// closing brackets in free-form errors can expose part of a parameter.
 	keys := make(map[string]string)
@@ -333,6 +345,7 @@ func redactReport(r *Report, c *config.Config) {
 		message := strings.Join(parts, SafeKey(key))
 		d.Message = scrub(message)
 		d.Object = scrub(SafeKey(d.Object))
+		d.Host = scrub(d.Host)
 	}
 }
 func Prepare(ctx context.Context, path string, current ...*config.Snapshot) *Candidate {
@@ -346,10 +359,8 @@ func Prepare(ctx context.Context, path string, current ...*config.Snapshot) *Can
 	return PrepareConfig(ctx, c, current...)
 }
 func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Snapshot) *Candidate {
-	local := *c
-	local.Files = maps.Clone(c.Files)
-	local.ResolvedSecrets = nil
-	c = &local
+	c, finishLocal := c.BeginPreparation(ctx)
+	defer finishLocal()
 	r := Report{SchemaVersion: 1, View: "candidate", Status: "blocked", Counts: map[string]int{}, Capabilities: capabilities(), Preprocessing: engine.PreprocessingTypes(), Functions: engine.ExpressionFunctions(), Diagnostics: []config.Diagnostic{}, Objects: []Object{}, GraphValidation: "not_run"}
 	out := &Candidate{Local: c, Report: r}
 	out.Report.Sources = c.Sources
@@ -359,9 +370,14 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 		out.Report.Diagnostics = append(out.Report.Diagnostics, config.Diagnostic{Severity: "error", Code: "api_sync", Message: err.Error(), Action: "Restore API access; no partial API result will be applied."})
 		merged = c
 	}
+	if merged != c {
+		var finish func()
+		merged, finish = merged.BeginPreparation(ctx)
+		defer finish()
+	}
 	out.Merged = merged
 	out.Report.Sources = merged.Sources
-	out.Report.Objects = inventory(merged)
+	out.Report.Objects = inventory(merged, false)
 	for _, o := range out.Report.Objects {
 		out.Report.Counts[o.Kind]++
 	}
@@ -373,6 +389,9 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 		}
 	}
 
+	if ctx.Err() != nil {
+		out.Report.Diagnostics = append(out.Report.Diagnostics, config.Diagnostic{Severity: "error", Code: "candidate_invalid", Message: ctx.Err().Error()})
+	}
 	if len(out.Report.Diagnostics) == 0 {
 		out.Snapshot = snapshot
 		err = merged.Unchanged()
@@ -399,6 +418,10 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 		}
 	}
 	out.Report.Diagnostics = dedup
+	// A literal field can coincide with a secret used elsewhere in the config.
+	if len(merged.ResolvedSecrets) > 0 {
+		scrubObjects(&out.Report, secretReplacer(slices.Clone(merged.ResolvedSecrets)))
+	}
 	redactReport(&out.Report, merged)
 	return out
 }
@@ -412,22 +435,18 @@ func (c *Candidate) Error() error {
 // ActiveReport uses only durable snapshot metadata. It remains available while
 // local files are invalid or the upstream API is unreachable.
 func ActiveReport(s *config.Snapshot) Report {
-	b, _ := json.Marshal(s.Hosts)
-	var hosts []config.Host
-	json.Unmarshal(b, &hosts)
-	for hi := range hosts {
-		for ii := range hosts[hi].Items {
-			it := &hosts[hi].Items[ii]
-			if it.OriginalKey != "" {
-				it.Key = it.OriginalKey
-			}
-		}
-	}
-	r := Report{SchemaVersion: 1, Status: "active", View: "active", ActiveRevision: s.Revision, ActiveHash: s.Hash, Sources: s.Sources, Counts: map[string]int{}, Capabilities: capabilities(), Preprocessing: engine.PreprocessingTypes(), Functions: engine.ExpressionFunctions(), Diagnostics: []config.Diagnostic{}, GraphValidation: "passed", Objects: inventory(&config.Config{Hosts: hosts, Correlations: s.Correlations})}
+	r := Report{SchemaVersion: 1, Status: "active", View: "active", ActiveRevision: s.Revision, ActiveHash: s.Hash, Sources: s.Sources, Counts: map[string]int{}, Capabilities: capabilities(), Preprocessing: engine.PreprocessingTypes(), Functions: engine.ExpressionFunctions(), Diagnostics: []config.Diagnostic{}, GraphValidation: "passed", Objects: inventory(&config.Config{Hosts: s.Hosts, Correlations: s.Correlations}, true)}
 	indexed := map[string]config.ObjectOrigin{}
+	masks := make(map[string][]string)
 	for _, origin := range s.Origins {
 		ref := Hash([]string{origin.Kind, origin.Host, origin.Key})[:24]
 		indexed[ref] = origin
+		if len(origin.RedactedFields) > 0 {
+			masks[ref] = origin.RedactedFields
+			if origin.Kind == "item" && strings.Contains(origin.Key, "/prototype/") {
+				masks[Hash([]string{"item_prototype", origin.Host, origin.Key})[:24]] = origin.RedactedFields
+			}
+		}
 		if origin.Kind == "template" {
 			r.Objects = append(r.Objects, object("template", "", origin.Key, true, &config.Metadata{Fields: origin.Fields}, nil))
 		}
@@ -447,11 +466,17 @@ func ActiveReport(s *config.Snapshot) Report {
 			o.Effective = map[string]any{"import_sources": imports, "api_configured": api}
 		}
 		r.Counts[o.Kind]++
+		for _, field := range masks[o.Ref] {
+			if _, exists := o.Effective[field]; exists {
+				o.Effective[field] = "<redacted>"
+			}
+		}
 		if origin, ok := indexed[o.Ref]; ok {
 			o.Fields = origins(&config.Metadata{Fields: origin.Fields})
 		}
 	}
 	attachDiscoveryOrigins(&r, s)
+	redactActiveObjects(&r, s)
 	return r
 }
 

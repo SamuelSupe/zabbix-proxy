@@ -1,14 +1,20 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestImportedSecretResolvesAfterLocalOverlay(t *testing.T) {
@@ -85,5 +91,133 @@ func TestVaultSecretProvidersAndErrorRedaction(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestVaultPathsStayUnderConfiguredPrefix(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/base/v1/team/data/app/config" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"data":{"data":{"key":"value"}}}`)
+	}))
+	defer server.Close()
+	c := Config{Vault: &Vault{URL: server.URL + "/base", Prefix: "/v1/team/data"}}
+	for _, path := range []string{"../outside", "app/../other", "/absolute", "x?q", "x#f", `x\y`, "tab\tkey", "%2e%2e/other", "."} {
+		_, err := c.ExpandHost(Host{Name: "h", Macros: map[string]string{"{$X}": importedMacro("VAULT", path+":key")}})
+		if err == nil {
+			t.Errorf("accepted %q", path)
+		}
+	}
+	h, err := c.ExpandHost(Host{Name: "h", Macros: map[string]string{"{$X}": importedMacro("VAULT", "app/config:key")}})
+	if err != nil || h.Macros["{$X}"] != "value" || calls.Load() != 1 {
+		t.Fatal(err, calls.Load())
+	}
+}
+
+func TestVaultSessionCancellationAndTransportReuse(t *testing.T) {
+	entered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	c := Config{Vault: &Vault{URL: server.URL}, Hosts: []Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Macros: map[string]string{"{$A}": importedMacro("VAULT", "app:key")}}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := c.CompileContext(ctx); done <- err }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("lookup did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("compile did not observe cancellation")
+	}
+	if _, err := c.ExpandHostContext(ctx, c.Hosts[0]); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+
+	var calls, connections atomic.Int32
+	pooled := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"data":{"data":{"key":"value"}}}`)
+	}))
+	pooled.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	pooled.Start()
+	defer pooled.Close()
+	c.Vault.URL = pooled.URL
+	c.Hosts[0].Macros["{$B}"] = importedMacro("VAULT", "second:key")
+	view, finish := c.BeginPreparation(context.Background())
+	defer finish()
+	for i := 0; i < 3; i++ {
+		if _, err := view.ExpandHost(c.Hosts[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := view.ExpandHostContext(context.Background(), c.Hosts[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := view.CompileContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 || connections.Load() != 1 {
+		t.Fatalf("%d requests, %d connections", calls.Load(), connections.Load())
+	}
+}
+
+func TestVaultTLSFilesMustBeBoundedRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	big := filepath.Join(dir, "big")
+	if err := os.WriteFile(big, make([]byte, (1<<20)+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(dir, "small")
+	if err := os.WriteFile(small, []byte("not a certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []Vault{{CA: fifo}, {CA: big}, {Cert: fifo, Key: small}, {Cert: small, Key: fifo}, {Cert: big, Key: small}, {Cert: small, Key: big}} {
+		v.URL = "http://127.0.0.1"
+		c := Config{Vault: &v}
+		_, err := c.ExpandHost(Host{Name: "h", Macros: map[string]string{"{$X}": importedMacro("VAULT", "app:key")}})
+		if err == nil || !strings.Contains(err.Error(), "cannot read vault") {
+			t.Fatal(v, err)
+		}
+	}
+}
+
+func TestInspectionRedactsNestedPrototypeCatalogWithoutSecretIO(t *testing.T) {
+	inline := "private-community"
+	nested := HostPrototype{Host: Host{Name: "nested", SNMPInterfaces: []SNMPInterface{{Community: inline}}, Macros: map[string]string{"{$PASSWORD}": "private-password", "{$X}": importedMacro("VAULT", "private-path:key")}}, CustomInterfaces: true}
+	child := HostPrototype{Host: Host{Name: "child", Templates: []string{"T"}}}
+	c := Config{SecretMacros: map[string]SecretReference{"{$REF}": {File: "absent"}}, Templates: []Template{{Name: "T", Items: []Item{{Key: "nested-rule", Discovery: &Discovery{Hosts: []HostPrototype{nested}}}}}}}
+	h := Host{Name: "owner", SNMPInterfaces: []SNMPInterface{{Community: inline}}, Items: []Item{{Key: "rule", Discovery: &Discovery{Hosts: []HostPrototype{child}}}}}
+	expanded, err := c.ExpandHostRedacted(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(expanded)
+	if err != nil || strings.Contains(string(body), "private-") || strings.Contains(string(body), "zabbix-secret") || expanded.Macros["{$REF}"] != "<redacted>" {
+		t.Fatalf("redaction failed: %v", err)
+	}
+	if len(c.Files) > 0 || len(c.ResolvedSecrets) > 0 || h.SNMPInterfaces[0].Community != inline || nested.Host.Macros["{$PASSWORD}"] != "private-password" {
+		t.Fatal("inspection modified source configuration")
 	}
 }

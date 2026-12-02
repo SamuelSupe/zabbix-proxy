@@ -3,10 +3,16 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/wire"
@@ -136,6 +142,9 @@ func TestEncryptedReplicaPreservesUncertainIntent(t *testing.T) {
 		t.Fatal("expected lost replication response")
 	}
 	primary.Close()
+	if err := EncryptState(t.Context(), path); err == nil || err.Error() != "resolve pending replication before encrypting state" {
+		t.Fatalf("unexpected migration result: %v", err)
+	}
 	primary, err = OpenReplicated(path, 20, options)
 	if err != nil {
 		t.Fatal(err)
@@ -201,5 +210,87 @@ func TestEncryptedChunkedCheckpointRecoversReferences(t *testing.T) {
 	if s, err := Open(path, 100); err == nil {
 		s.Close()
 		t.Fatal("truncated checkpoint chunk was accepted")
+	}
+}
+
+type stalledDecrypt struct {
+	cipher.AEAD
+	first           atomic.Bool
+	entered, resume chan struct{}
+}
+
+func (a *stalledDecrypt) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) {
+	if a.first.CompareAndSwap(false, true) {
+		close(a.entered)
+		<-a.resume
+	}
+	return a.AEAD.Open(dst, nonce, ciphertext, aad)
+}
+
+func TestConcurrentEncryptedReadsSurviveLRUEviction(t *testing.T) {
+	ctx := t.Context()
+	key := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("ab", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(StateKeyEnvironment, key)
+	s, _ := seedQueue(t, t.TempDir())
+	defer s.Close()
+	for id := int64(1); id <= 18; id++ {
+		if err := appendFixture(s, ctx, transaction{History: []Sample{{ItemID: id, Clock: 100, Value: "original"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Checkpoint(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id int64) error {
+		rows, err := s.History(ctx, id, 0, 1)
+		if err == nil && (len(rows) != 1 || rows[0].Value != "original") {
+			return fmt.Errorf("history mismatch for item %d", id)
+		}
+		return err
+	}
+	if err := check(1); err != nil {
+		t.Fatal(err)
+	}
+	first := s.readerOrder.Front().Value.(*readerHandle)
+	delay := &stalledDecrypt{AEAD: s.cipher.aead, entered: make(chan struct{}), resume: make(chan struct{})}
+	s.cipher.aead = delay
+	resume := sync.OnceFunc(func() { close(delay.resume) })
+	defer resume()
+	one := make(chan error, 1)
+	go func() { one <- check(1) }()
+	<-delay.entered
+	others := make(chan error, 1)
+	go func() {
+		for id := int64(2); id <= 18; id++ {
+			if err := check(id); err != nil {
+				others <- err
+				return
+			}
+		}
+		others <- nil
+	}()
+	select {
+	case err := <-others:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("one decrypt blocked unrelated segment reads")
+	}
+	if !first.evicted || first.refs != 1 {
+		t.Fatal("in-use reader was not evicted", first.evicted, first.refs)
+	}
+	if _, err := first.file.Stat(); err != nil {
+		t.Fatal("evicted file closed during read", err)
+	}
+	resume()
+	if err := <-one; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatal("released reader remains open", err)
 	}
 }

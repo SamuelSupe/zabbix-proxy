@@ -76,7 +76,10 @@ static char *proxy_snmp_format(const char *name,int type,const void *data,size_t
 import "C"
 
 import (
+	"container/list"
+	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,26 +90,69 @@ import (
 
 var mibMu sync.Mutex
 var mibOnce sync.Once
-var displayHints = make(map[string]bool)
+var mibsEnabled = strings.Trim(os.Getenv("MIBS"), ": ") != ""
+var displayHints oidCache[bool]
+var symbolicOIDs oidCache[string]
+var errUnresolvedOID = errors.New("cannot resolve SNMP OID; check numeric form and installed MIBs")
+
+// The MIB set is fixed at process startup. Cache negative lookups as well.
+type oidCache[V any] struct {
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	order   list.List
+}
+
+type oidEntry[V any] struct {
+	name  string
+	value V
+}
+
+func (c *oidCache[V]) get(name string) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[name]; e != nil {
+		c.order.MoveToFront(e)
+		return e.Value.(oidEntry[V]).value, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *oidCache[V]) put(name string, value V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]*list.Element)
+	}
+	if c.entries[name] != nil {
+		return
+	}
+	if c.order.Len() >= 4096 {
+		old := c.order.Remove(c.order.Back()).(oidEntry[V])
+		delete(c.entries, old.name)
+	}
+	name = strings.Clone(name)
+	c.entries[name] = c.order.PushFront(oidEntry[V]{name, value})
+}
 
 func hasDisplayHint(name string) bool {
+	if !mibsEnabled {
+		return false
+	}
 	resolved, err := ResolveOID(name)
 	if err != nil {
 		return false
 	}
-	mibMu.Lock()
-	defer mibMu.Unlock()
-	if hint, ok := displayHints[resolved]; ok {
+	if hint, ok := displayHints.get(resolved); ok {
 		return hint
 	}
+	mibMu.Lock()
+	defer mibMu.Unlock()
 	mibOnce.Do(func() { C.proxy_snmp_init() })
 	s := C.CString(resolved)
 	defer C.free(unsafe.Pointer(s))
 	hint := C.proxy_snmp_has_hint(s) != 0
-	if len(displayHints) >= 4096 {
-		clear(displayHints)
-	}
-	displayHints[resolved] = hint
+	displayHints.put(resolved, hint)
 	return hint
 }
 
@@ -139,6 +185,12 @@ func ResolveOID(name string) (string, error) {
 	if value, ok := numericOID(name); ok {
 		return value, nil
 	}
+	if value, ok := symbolicOIDs.get(name); ok {
+		if value == "" {
+			return "", errUnresolvedOID
+		}
+		return value, nil
+	}
 	mibMu.Lock()
 	defer mibMu.Unlock()
 	mibOnce.Do(func() { C.proxy_snmp_init() })
@@ -146,10 +198,13 @@ func ResolveOID(name string) (string, error) {
 	defer C.free(unsafe.Pointer(s))
 	out := C.proxy_snmp_oid(s)
 	if out == nil {
-		return "", fmt.Errorf("cannot resolve SNMP OID; check numeric form and installed MIBs")
+		symbolicOIDs.put(name, "")
+		return "", errUnresolvedOID
 	}
 	defer C.free(unsafe.Pointer(out))
-	return C.GoString(out), nil
+	value := C.GoString(out)
+	symbolicOIDs.put(name, value)
+	return value, nil
 }
 
 func numericOID(name string) (string, bool) {

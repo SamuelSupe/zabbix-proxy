@@ -162,11 +162,16 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 	case "log":
 		var level int
 		_ = json.Unmarshal(arg(0), &level)
-		workerLogs = append(workerLogs, scriptLog{level, text(1)})
-		workerLogBytes += len(text(1))
-		if workerLogBytes > 8<<20 {
+		msg := text(1)
+		size := len(msg) + 64
+		if len(workerLogs) >= 10000 {
+			return nil, fmt.Errorf("JavaScript logs exceed 10000 entries")
+		}
+		if size > 8<<20-workerLogBytes {
 			return nil, fmt.Errorf("JavaScript logs exceed 8 MiB")
 		}
+		workerLogs = append(workerLogs, scriptLog{level, msg})
+		workerLogBytes += size
 		return nil, nil
 	case "sleep":
 		var delay float64
@@ -180,24 +185,11 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 	case "xml.fromJson":
 		return JSONToXML(text(0))
 	case "xml.query":
-		value, path := C.CString(text(0)), C.CString(text(1))
-		defer C.free(unsafe.Pointer(value))
-		defer C.free(unsafe.Pointer(path))
-		var empty C.int
-		var problem *C.char
-		result := C.zxpath(value, C.int(len(text(0))), path, &empty, &problem)
-		if problem != nil {
-			defer C.free(unsafe.Pointer(problem))
-			return nil, fmt.Errorf("XPath: %s", C.GoString(problem))
+		result, empty, err := XPathResult(text(0), text(1))
+		if err != nil || empty {
+			return nil, err
 		}
-		if result == nil {
-			return nil, fmt.Errorf("XPath failed")
-		}
-		defer C.free(unsafe.Pointer(result))
-		if empty != 0 {
-			return nil, nil
-		}
-		return C.GoString(result), nil
+		return result, nil
 
 	case "btoa":
 		value, err := jsBinary(arg(0))

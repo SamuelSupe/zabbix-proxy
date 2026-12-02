@@ -241,3 +241,48 @@ func TestMultiValueTagsAndHostOverridesAcrossExportFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestXMLExportComplexityBoundaries(t *testing.T) {
+	for _, depth := range []int{64, 65} {
+		_, err := xmlMap([]byte(strings.Repeat("<n>", depth) + "v" + strings.Repeat("</n>", depth)))
+		if (err == nil) != (depth == 64) {
+			t.Errorf("depth %d: %v", depth, err)
+		}
+	}
+	// Use a broad, shallow document so the element budget is independent of depth.
+	if _, err := xmlMap([]byte("<root>" + strings.Repeat("<n/>", 200_000) + "</root>")); err == nil || !strings.Contains(err.Error(), "200000") {
+		t.Fatal(err)
+	}
+}
+
+func TestReadReviewRetainsRepeatedImportPrecedenceAndDigests(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := `{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","items":[{"key":"k","type":"ZABBIX_ACTIVE","delay":"5s"}]}]}}`
+	a := file("a.json", first)
+	file("b.json", strings.Replace(first, "5s", "9s", 1))
+	main := file("proxy.yaml", "dataway: {url: http://localhost}\nimports: [a.json, b.json, ./a.json]\n")
+	c, err := ReadReview(main)
+	if err != nil || len(c.Hosts) != 1 || c.Hosts[0].Items[0].Delay != "5s" || len(c.Files) != 3 || c.Files[a] != digest([]byte(first)) {
+		t.Fatal(c, err)
+	}
+	file("a.json", first+" ")
+	if err := c.Unchanged(); err == nil {
+		t.Fatal("updated import digest was accepted")
+	}
+
+	big := file("big.yaml", "")
+	if err := os.Truncate(big, maxSourceFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSourceFile(big); err == nil {
+		t.Fatal("accepted oversized source")
+	}
+}

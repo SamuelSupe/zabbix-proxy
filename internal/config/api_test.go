@@ -536,3 +536,58 @@ func TestInheritedLLDPolicyHonorsExplicitLocalDiscoveryFields(t *testing.T) {
 		t.Fatal("native LLD policy provenance missing", refs)
 	}
 }
+
+func TestFetchBoundsTemplateParentsBeforeExport(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wide=%t", wide), func(t *testing.T) {
+			var rounds atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Method string
+					Params json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				var result any
+				switch req.Method {
+				case "apiinfo.version":
+					result = "7.4.0"
+				case "host.get":
+					result = []any{map[string]any{"hostid": "1", "host": "h", "parentTemplates": []any{map[string]string{"templateid": "1"}}}}
+				case "template.get":
+					round := rounds.Add(1)
+					n := 1
+					if wide {
+						n = 10_000
+					}
+					parents := make([]map[string]string, n)
+					for i := range parents {
+						parents[i] = map[string]string{"templateid": fmt.Sprint(int(round) + i + 1)}
+					}
+					result = []any{map[string]any{"templateid": fmt.Sprint(round), "parentTemplates": parents}}
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+				}
+				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+			}))
+			defer server.Close()
+			file := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(file, []byte("token"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			c := Config{API: &API{URL: server.URL, TokenFile: file, Hosts: []string{"h"}}}
+			if _, err := Fetch(context.Background(), &c); err == nil || !strings.Contains(err.Error(), "limit exceeded") {
+				t.Fatal(err)
+			}
+			want := int32(64)
+			if wide {
+				want = 1
+			}
+			if rounds.Load() != want {
+				t.Fatalf("%d rounds, want %d", rounds.Load(), want)
+			}
+		})
+	}
+}

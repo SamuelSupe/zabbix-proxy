@@ -14,7 +14,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	snap := t.Snapshot
 	if snap == nil {
 		var err error
-		snap, err = s.snapshot(0)
+		snap, err = s.activeView()
 		if err != nil {
 			return err
 		}
@@ -24,6 +24,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	}
 	var host *config.Host
 	var rule *config.Item
+	ruleIndex := 0
 	ownerIndex := 0
 	for i := range snap.Hosts {
 		if snap.Hosts[i].Name == d.Host {
@@ -31,10 +32,12 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 			host = &snap.Hosts[i]
 			for j := range host.Items {
 				if host.Items[j].ID == d.Rule.ID {
+					ruleIndex = j
 					rule = &host.Items[j]
 					break
 				}
 			}
+			break
 		}
 	}
 	if rule == nil {
@@ -42,6 +45,15 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	}
 	if !sameDiscoveryDefinition(rule.Discovery, d.Rule.Discovery) {
 		return nil
+	}
+	if t.Snapshot == nil {
+		var err error
+		snap, err = s.snapshot(0)
+		if err != nil {
+			return err
+		}
+		host = &snap.Hosts[ownerIndex]
+		rule = &host.Items[ruleIndex]
 	}
 	parent := rule.ID
 	checkKey := discoveryLastCheck(parent)

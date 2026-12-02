@@ -1,6 +1,13 @@
 package config
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
 
 func TestMacroFunctionsPreserveReplacementTextAndPCRE(t *testing.T) {
 	macros := map[string]string{"{$TEXT}": `cpu=42 CPU=7 中文`, "{$LITERAL}": `{$TEXT}`}
@@ -85,17 +92,102 @@ func TestMacroInheritanceUsesNumericSourceIDsRegardlessOfLinkOrder(t *testing.T)
 	h := Host{Name: "h", Templates: []string{"high", "low"}}
 	for _, order := range [][]string{{"high", "low"}, {"low", "high"}} {
 		h.Templates = order
-		m, e := c.inheritedMacros(h)
+		m, e := newConfigPass(context.Background(), c).inheritedMacros(h)
 		if e != nil || m["{$X}"] != "low" {
 			t.Fatal(m, e)
 		}
 	}
 	h.Templates = []string{"missing", "high", "low"}
-	if _, e := c.inheritedMacros(h); e == nil {
+	if _, e := newConfigPass(context.Background(), c).inheritedMacros(h); e == nil {
 		t.Fatal("unknown source ID was silently overridden")
 	}
 	h.Macros = map[string]string{"{$X}": "host"}
-	if _, e := c.inheritedMacros(h); e != nil {
+	if _, e := newConfigPass(context.Background(), c).inheritedMacros(h); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestQuotedFormulaReferenceBoundaries(t *testing.T) {
+	for _, formula := range []string{`last(/host/key["\`, `last(/host/key["unfinished`, `sum(//key["x\"`} {
+		it := Item{Formula: formula}
+		if err := ExpandItem(&it, nil, "host"); err == nil || !strings.Contains(err.Error(), "unclosed quoted") {
+			t.Fatalf("formula %q: %v", formula, err)
+		}
+	}
+	formula := `last(/host/key["a\\","b\"c",{$X}])+{$X}`
+	it := Item{Formula: formula}
+	if err := ExpandItem(&it, map[string]string{"{$X}": "2"}, "host"); err != nil || it.Formula != `last(/host/key["a\\","b\"c",{$X}])+2` {
+		t.Fatal(it.Formula, err)
+	}
+}
+
+func TestRegexAndTransliterationLimits(t *testing.T) {
+	chunk := strings.Repeat("v", 1<<20)
+	if got, err := RegexOutputChecked(strings.Repeat(`\0`, 32), []string{chunk}); err != nil || len(got) != 32<<20 {
+		t.Fatal(len(got), err)
+	}
+	if got, err := RegexOutputChecked(strings.Repeat(`\0`, 33), []string{chunk}); err == nil || got != "" {
+		t.Fatal(len(got), err)
+	}
+	if got := RegexOutput(`\0\1\\\9`, []string{"match", "capture"}); got != "matchcapture\\" {
+		t.Fatal(got)
+	}
+	for _, name := range []string{"regsub", "regrepl"} {
+		if _, err := applyMacroFunction(name, chunk, []string{".+", strings.Repeat(`\0`, 5)}); !errors.Is(err, errMacroLimit) {
+			t.Fatal(name, err)
+		}
+	}
+	if _, err := applyMacroFunction("regrepl", strings.Repeat("a", 65_537), []string{"a", ""}); !errors.Is(err, errMacroLimit) {
+		t.Fatal(err)
+	}
+	if v, err := applyMacroFunction("regrepl", "é", []string{"", "-"}); err != nil || v != "-é-" {
+		t.Fatal(v, err)
+	}
+	if v, err := applyMacroFunction("tr", "abc日", []string{"aba日", "123"}); err != nil || v != "12c3" {
+		t.Fatal(v, err)
+	}
+	if _, err := transliterationSet(strings.Repeat("a-z", 2521)); !errors.Is(err, errMacroLimit) {
+		t.Fatal(err)
+	}
+	if _, err := transliterationSet(strings.Repeat("z", 65_537)); !errors.Is(err, errMacroLimit) {
+		t.Fatal(err)
+	}
+}
+
+func TestLocationCacheAndEmptyMacroContext(t *testing.T) {
+	for zone, want := range map[string]*time.Location{"": time.UTC, "UTC": time.UTC, "Local": time.Local} {
+		if got, err := LoadLocation(zone); err != nil || got != want {
+			t.Fatal(zone, got, err)
+		}
+	}
+	var wg sync.WaitGroup
+	var locations [16]*time.Location
+	for i := range locations {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var err error
+			locations[i], err = LoadLocation("Asia/Singapore")
+			if err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, loc := range locations {
+		if loc != locations[0] {
+			t.Fatal("zone was not shared")
+		}
+	}
+	if _, err := LoadLocation("Missing/Timezone"); err == nil {
+		t.Fatal("accepted invalid zone")
+	}
+	values := map[string]string{"{$X}": "base", `{$X:""}`: "empty", `{$X:regex:"^$"}`: "near"}
+	priorities := map[string]int{`{$X:""}`: 1}
+	if got, err := ExpandProfile("{$X:} {$X}", values, "", "", priorities); err != nil || got != "near base" {
+		t.Fatal(got, err)
+	}
+	if got, err := Expand("{$X:}", values, ""); err != nil || got != "empty" {
+		t.Fatal(got, err)
 	}
 }

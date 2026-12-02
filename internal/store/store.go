@@ -100,6 +100,8 @@ type Store struct {
 	checkpointHistory                  map[int64][]historyRef
 	compacting                         bool
 	compactionChecked                  map[uint64]int
+	historySegmentItems                map[uint64]map[int64]int
+	historyPrefix                      map[int64]int
 	historySegments                    map[uint64]historySegmentUsage
 	calculatedCursor, hostObjectCursor int
 	journalWriter
@@ -107,6 +109,7 @@ type Store struct {
 	pendingReplica            *replicaRecord
 	replicaSending            chan struct{}
 	replicaMaintenance        chan struct{}
+	replicaCheckpointWanted   bool
 	channels                  map[string]*journalWriter
 	MaxPending                int
 	mu                        sync.Mutex
@@ -122,12 +125,18 @@ type Store struct {
 	inboxOrder                []int64
 	inboxHead                 int
 	inboxRevisions            map[int64]int64
+	queuedRevisions           map[int64]int
 	snapshotPins              map[int64]int
 	outboxOrder               map[string]*outputIndex
 	failedCount, historyCount int64
 	inputRecord               recordRef
 	inputCache                []Input
-	admissions                [2]admissionVersion
+	admissions                map[int64]*admissionVersion
+	availabilityVersion       uint64
+	agentSessions             map[string]map[string]struct{}
+	snmpReceipts              map[string]int64
+	trendKeys                 map[int64][]trendKey
+	nonTrendState             map[string]struct{}
 	activeSnapshot            *config.Snapshot
 	computationGeneration     uint64
 }
@@ -267,7 +276,7 @@ func openState(path string, max int, replica *ReplicaOptions, migration bool) (*
 		return nil, ErrLocked
 	}
 	s := &Store{MaxPending: max, journalWriter: journalWriter{dir: path, cipher: encoding}, lock: f, data: emptyState(), replica: replica, outboxOrder: map[string]*outputIndex{},
-		inboxRevisions: map[int64]int64{}, snapshotPins: map[int64]int{}}
+		inboxRevisions: map[int64]int64{}, queuedRevisions: map[int64]int{}, snapshotPins: map[int64]int{}}
 	if err = s.checkReplicaManifest(); err != nil {
 		s.Close()
 		return nil, err
@@ -288,7 +297,10 @@ func openState(path string, max int, replica *ReplicaOptions, migration bool) (*
 		s.Close()
 		return nil, err
 	}
-	s.rebuildIndexes()
+	clear(s.queuedRevisions)
+	for _, rev := range s.inboxRevisions {
+		s.queuedRevisions[rev]++
+	}
 	// Publish the reader barrier before accepting data under new durable semantics.
 	// Older binaries must not ignore channel references or versioned computation state.
 	if !migration && (s.data.Version < checkpointVersion || s.checkpointMissing) {
@@ -332,7 +344,7 @@ func (s *Store) Close() {
 	s.closed = true
 	s.readerLifetime.Lock()
 	for entry := s.readerOrder.Front(); entry != nil; entry = entry.Next() {
-		entry.Value.(*os.File).Close()
+		entry.Value.(*readerHandle).file.Close()
 	}
 	s.readerOrder.Init()
 	s.readerFiles = nil
@@ -462,6 +474,7 @@ func (s *Store) pinRevision(rev int64) func() {
 		defer s.mu.Unlock()
 		if s.snapshotPins[rev] == 1 {
 			delete(s.snapshotPins, rev)
+			s.evictAdmission(rev)
 		} else {
 			s.snapshotPins[rev]--
 		}
@@ -614,7 +627,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 		return
 	}
-	if t.Snapshot != nil || len(t.DropSnapshots)+len(t.History)+len(t.Prune)+len(t.Consume)+len(t.Outputs) != 0 {
+	if t.Snapshot != nil || len(t.DropSnapshots)+len(t.History)+len(t.Prune)+len(t.Consume) != 0 {
 		s.computationGeneration++
 	} else {
 		// Poller reachability is read when scheduling an internal item. Its
@@ -622,6 +635,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		for key := range t.State {
 			if !strings.HasPrefix(key, "agent:availability:") && !strings.HasPrefix(key, "snmp:reachability:") &&
 				!strings.HasPrefix(key, "calculated:queued:") && !strings.HasPrefix(key, "calculated:schedule:") &&
+				key != "timer:queued" && !strings.HasPrefix(key, "snmp:receipt:") && !strings.HasPrefix(key, "snmp:usm-clock:") && !strings.HasPrefix(key, "snmp:trap-file:") && !strings.HasPrefix(key, snmpObjectReceiptPrefix) &&
 				!strings.HasPrefix(key, "hostobject:queued:") && !strings.HasPrefix(key, "hostobject:schedule:") {
 				s.computationGeneration++
 				break
@@ -634,10 +648,13 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	if t.Snapshot != nil {
 		b, _ := json.Marshal(t.Snapshot)
 		d.Snapshots[t.Snapshot.Revision] = b
+		previous := d.Revision
 		d.Revision = t.Snapshot.Revision
+		s.evictAdmission(previous)
 	}
 	for _, revision := range t.DropSnapshots {
 		delete(d.Snapshots, revision)
+		delete(s.admissions, revision)
 	}
 	if len(t.Retention) > 0 && d.RetiredRetention == nil {
 		d.RetiredRetention = map[int64]itemRetention{}
@@ -662,6 +679,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	for i, v := range t.Inputs {
 		d.Inbox[v.ID] = valueRef{ref, i}
 		s.inboxRevisions[v.ID] = v.Revision
+		s.queuedRevisions[v.Revision]++
 		s.inboxOrder = append(s.inboxOrder, v.ID)
 		if v.ID > d.NextInput {
 			d.NextInput = v.ID
@@ -680,13 +698,16 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 	}
 	applyReceipt := func(receipt agentReceipt) {
-		ids := d.AgentReceipts[receipt.Session]
+		ids, exists := d.AgentReceipts[receipt.Session]
 		for _, id := range receipt.IDs {
 			ids = ids.add(id)
 		}
 		d.AgentReceipts[receipt.Session] = ids
 		if receipt.Observed != 0 {
 			d.State[agentReceiptLastSeen+receipt.Session] = strconv.FormatInt(receipt.Observed, 10)
+		}
+		if !exists {
+			s.trackAgentSession(receipt.Session, true)
 		}
 	}
 	if t.Receipt != nil {
@@ -696,8 +717,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		applyReceipt(receipt)
 	}
 	for _, session := range t.DropReceipts {
-		delete(d.AgentReceipts, session)
-		delete(d.State, agentReceiptLastSeen+session)
+		s.dropAgentSession(session)
 	}
 	for _, id := range t.DropCursors {
 		delete(d.Cursors, id)
@@ -708,7 +728,15 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	if len(t.Consume) > 0 {
 		for _, id := range t.Consume {
 			delete(d.Inbox, id)
-			delete(s.inboxRevisions, id)
+			if rev, ok := s.inboxRevisions[id]; ok {
+				if s.queuedRevisions[rev] <= 1 {
+					delete(s.queuedRevisions, rev)
+					s.evictAdmission(rev)
+				} else {
+					s.queuedRevisions[rev]--
+				}
+				delete(s.inboxRevisions, id)
+			}
 		}
 		if len(d.Inbox) == 0 {
 			s.inputCache = nil
@@ -745,7 +773,11 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		v.Ref = ref
 		d.Outbox[id] = v
 	}
+	if t.Maintenance {
+		s.trimTrendPrefixes(t.State)
+	}
 	for k, v := range t.State {
+		s.indexState(k, d.State[k], v, false)
 		if v == nil {
 			delete(d.State, k)
 		} else {
@@ -771,6 +803,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			d.Hosts[host][k] = v
 		}
 	}
+	var membership map[string][]int64
 	for _, u := range t.Updates {
 		v, ok := d.Outbox[u.ID]
 		if !ok {
@@ -781,12 +814,13 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		switch u.Action {
 		case "delivered":
 			if v.Failed {
+				q.removeFailed(v.Stream, u.ID)
 				s.failedCount--
 				q.failed--
 			} else {
 				q.pending--
+				q.stale++
 			}
-			s.outboxOrder[v.Category].stale++
 			delete(d.Outbox, u.ID)
 			continue
 		case "retry":
@@ -795,6 +829,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			v.Error = u.Error
 		case "failed":
 			if !v.Failed {
+				q.addFailed(v.Stream, u.ID)
 				s.failedCount++
 				q.failed++
 				q.pending--
@@ -803,6 +838,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			v.Error = u.Error
 		case "replay":
 			if v.Failed {
+				q.removeFailed(v.Stream, u.ID)
 				s.failedCount--
 				q.failed--
 				q.pending++
@@ -812,23 +848,38 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			v.Next = 0
 			v.Error = ""
 		}
+		if v.Failed != d.Outbox[u.ID].Failed {
+			if membership == nil {
+				membership = make(map[string][]int64)
+			}
+			membership[v.Category] = append(membership[v.Category], u.ID)
+		}
 		d.Outbox[u.ID] = v
+	}
+	for category, ids := range membership {
+		s.updateOutputIndex(category, ids)
 	}
 	for id, cutoff := range t.Prune {
 		rows := d.History[id]
 		first := sort.Search(len(rows), func(i int) bool { return rows[i].Clock >= cutoff })
 		s.historyCount -= int64(first)
 		for _, row := range rows[:first] {
-			s.trackHistorySegment(row, -1)
+			s.trackHistorySegment(id, row, -1)
 		}
 		if first == len(rows) {
 			delete(d.History, id)
-		} else if first > len(rows)/2 {
-			d.History[id] = slices.Clone(rows[first:])
-		} else {
-			s.detachHistory(id)
-			rows = d.History[id]
-			d.History[id] = rows[:copy(rows, rows[first:])]
+			delete(s.historyPrefix, id)
+		} else if first != 0 {
+			if s.historyPrefix == nil {
+				s.historyPrefix = make(map[int64]int)
+			}
+			live := rows[first:]
+			s.historyPrefix[id] += first
+			if s.historyPrefix[id] >= max(64, len(live)/4) || cap(live) > 2*len(live) && cap(live)-len(live) > 1024 {
+				live = slices.Clone(live)
+				delete(s.historyPrefix, id)
+			}
+			d.History[id] = live
 		}
 	}
 	if ref.Channel == "" {

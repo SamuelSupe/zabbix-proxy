@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -78,7 +77,76 @@ func prometheusLabels(s string, query bool) ([]prometheusMatch, string, error) {
 		}
 	}
 }
-func prometheusPreprocess(value, pattern, operation, output string, toJSON bool) (string, error) {
+
+// Keep slices of the original exposition. A second selector can skip both
+// line splitting and metric-name parsing even when its matches are disjoint.
+type prometheusLine struct {
+	text, name string
+	bytes      int
+}
+
+func nextPrometheusLine(value string) (prometheusLine, error) {
+	raw, rest, _ := strings.Cut(value, "\n")
+	if len(raw) >= maxPreprocessBytes {
+		return prometheusLine{}, fmt.Errorf("Prometheus line limit exceeded")
+	}
+	line := prometheusLine{text: strings.TrimSpace(raw), bytes: len(value) - len(rest)}
+	if line.text != "" && line.text[0] != '#' {
+		line.name = prometheusIdentifier.FindString(line.text)
+	}
+	return line, nil
+}
+
+type cachedSeries struct {
+	row    prometheusRow
+	number float64
+	err    error
+}
+
+func parseSeries(line, name string) cachedSeries {
+	row := prometheusRow{Name: name, LineRaw: line}
+	rest := strings.TrimLeft(line[len(name):], " \t")
+	if strings.HasPrefix(rest, "{") {
+		pairs, next, err := prometheusLabels(rest[1:], false)
+		if err != nil {
+			return cachedSeries{err: err}
+		}
+		row.Labels = make(map[string]string, len(pairs))
+		for _, p := range pairs {
+			if _, ok := row.Labels[p.name]; ok {
+				return cachedSeries{err: fmt.Errorf("duplicate metric label")}
+			}
+			row.Labels[p.name] = p.value
+		}
+		rest = next
+	}
+	fields := strings.Fields(rest)
+	if len(fields) < 1 || len(fields) > 2 {
+		return cachedSeries{err: fmt.Errorf("invalid metric value or timestamp")}
+	}
+	number, err := strconv.ParseFloat(fields[0], 64)
+	if err == nil && len(fields) == 2 {
+		_, err = strconv.ParseInt(fields[1], 10, 64)
+	}
+	row.Value = fields[0]
+	return cachedSeries{row, number, err}
+}
+func (m prometheusMatch) matches(value string) (bool, error) {
+	yes := value == m.value
+	if m.operator == "=~" || m.operator == "!~" {
+		groups, err := native.Regex(m.value, value)
+		if err != nil {
+			return false, err
+		}
+		yes = groups != nil
+	}
+	if m.operator == "!=" || m.operator == "!~" {
+		yes = !yes
+	}
+	return yes, nil
+}
+
+func prometheusPreprocess(value, pattern, operation, output string, toJSON bool, cache *parsedPayload) (string, error) {
 	pattern = strings.TrimSpace(pattern)
 	matchers := []prometheusMatch{}
 	if name := prometheusIdentifier.FindString(pattern); name != "" {
@@ -94,9 +162,11 @@ func prometheusPreprocess(value, pattern, operation, output string, toJSON bool)
 		pattern = strings.TrimSpace(rest)
 	}
 	comparison := ""
+	var want float64
 	if strings.HasPrefix(pattern, "==") {
 		comparison = strings.TrimSpace(pattern[2:])
-		if _, err := strconv.ParseFloat(comparison, 64); err != nil {
+		var err error
+		if want, err = strconv.ParseFloat(comparison, 64); err != nil {
 			return "", err
 		}
 		pattern = ""
@@ -104,21 +174,60 @@ func prometheusPreprocess(value, pattern, operation, output string, toJSON bool)
 	if pattern != "" {
 		return "", fmt.Errorf("invalid Prometheus pattern")
 	}
+	if !toJSON {
+		if operation == "function" {
+			operation = output
+			if operation != "sum" && operation != "min" && operation != "max" && operation != "avg" && operation != "count" {
+				return "", fmt.Errorf("invalid Prometheus aggregation")
+			}
+		} else if operation != "" && operation != "value" && operation != "label" {
+			return "", fmt.Errorf("invalid Prometheus result operation")
+		}
+		if operation == "" {
+			operation = "value"
+		}
+	}
+	var nameMatchers, labelMatchers []prometheusMatch
+	for _, m := range matchers {
+		if m.name == "__name__" {
+			nameMatchers = append(nameMatchers, m)
+		} else {
+			labelMatchers = append(labelMatchers, m)
+		}
+	}
 	metadata := map[string][2]string{}
 	rows := []prometheusRow{}
-	scanner := bufio.NewScanner(strings.NewReader(value))
-	scanner.Buffer(make([]byte, 4096), 32<<20)
-	lines := 0
-	for scanner.Scan() {
-		lines++
-		if lines > 100000 {
+	var first prometheusRow
+	count, lines := 0, 0
+	sum, minimum, maximum := 0.0, math.Inf(1), math.Inf(-1)
+scan:
+	for value != "" {
+		if lines >= 100000 {
 			return "", fmt.Errorf("Prometheus line limit exceeded")
 		}
-		line := strings.TrimSpace(scanner.Text())
+		var record prometheusLine
+		if cache != nil && lines < len(cache.lines) {
+			record = cache.lines[lines]
+		} else {
+			var err error
+			record, err = nextPrometheusLine(value)
+			if err != nil {
+				return "", err
+			}
+			if cache != nil {
+				cache.lines = append(cache.lines, record)
+			}
+		}
+		lines++
+		value = value[record.bytes:]
+		line := record.text
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "#") {
+			if !toJSON {
+				continue
+			}
 			parts := strings.SplitN(strings.TrimSpace(line[1:]), " ", 3)
 			if len(parts) == 3 {
 				m := metadata[parts[1]]
@@ -132,62 +241,63 @@ func prometheusPreprocess(value, pattern, operation, output string, toJSON bool)
 			}
 			continue
 		}
-		name := prometheusIdentifier.FindString(line)
+		name := record.name
 		if name == "" {
 			return "", fmt.Errorf("invalid Prometheus metric")
 		}
-		rest := strings.TrimLeft(line[len(name):], " \t")
-		labels := map[string]string{}
-		if strings.HasPrefix(rest, "{") {
-			pairs, next, err := prometheusLabels(rest[1:], false)
+		for _, m := range nameMatchers {
+			ok, err := m.matches(name)
 			if err != nil {
 				return "", err
 			}
-			for _, pair := range pairs {
-				if _, ok := labels[pair.name]; ok {
-					return "", fmt.Errorf("duplicate metric label")
-				}
-				labels[pair.name] = pair.value
+			if !ok {
+				continue scan
 			}
-			rest = next
 		}
-		fields := strings.Fields(rest)
-		if len(fields) < 1 || len(fields) > 2 {
-			return "", fmt.Errorf("invalid metric value or timestamp")
+		var series cachedSeries
+		var cached bool
+		if cache != nil {
+			series, cached = cache.series[lines]
 		}
-		number, err := strconv.ParseFloat(fields[0], 64)
-		if err != nil {
-			return "", err
+		if !cached {
+			series = parseSeries(line, name)
+			if cache != nil {
+				if cache.series == nil {
+					cache.series = make(map[int]cachedSeries)
+				}
+				cache.series[lines] = series
+			}
 		}
-		if len(fields) == 2 {
-			if _, err := strconv.ParseInt(fields[1], 10, 64); err != nil {
+		if series.err != nil {
+			return "", series.err
+		}
+		for _, m := range labelMatchers {
+			ok, err := m.matches(series.row.Labels[m.name])
+			if err != nil {
 				return "", err
 			}
-		}
-		selected := true
-		for _, matcher := range matchers {
-			text := labels[matcher.name]
-			if matcher.name == "__name__" {
-				text = name
+			if !ok {
+				continue scan
 			}
-			yes := text == matcher.value
-			if matcher.operator == "=~" || matcher.operator == "!~" {
-				groups, err := native.Regex(matcher.value, text)
-				if err != nil {
-					return "", err
+		}
+		if comparison != "" && !(math.Abs(series.number-want) < 1e-6) {
+			continue
+		}
+		count++
+		if !toJSON {
+			switch operation {
+			case "value", "label":
+				if count > 1 {
+					return "", fmt.Errorf("multiple Prometheus metrics matched")
 				}
-				yes = groups != nil
+				first = series.row
+			case "sum", "avg":
+				sum += series.number
+			case "min":
+				minimum = math.Min(minimum, series.number)
+			case "max":
+				maximum = math.Max(maximum, series.number)
 			}
-			if matcher.operator == "!=" || matcher.operator == "!~" {
-				yes = !yes
-			}
-			selected = selected && yes
-		}
-		if comparison != "" {
-			want, _ := strconv.ParseFloat(comparison, 64)
-			selected = selected && math.Abs(number-want) < 1e-6
-		}
-		if !selected {
 			continue
 		}
 		meta, exists := metadata[name]
@@ -199,61 +309,39 @@ func prometheusPreprocess(value, pattern, operation, output string, toJSON bool)
 				}
 			}
 		}
-		rows = append(rows, prometheusRow{Name: name, Value: fields[0], LineRaw: line, Labels: labels, Type: meta[0], Help: meta[1]})
-	}
-	if err := scanner.Err(); err != nil {
-		return "", err
+		row := series.row
+		row.Type, row.Help = meta[0], meta[1]
+		rows = append(rows, row)
 	}
 	if toJSON {
 		encoded, err := json.Marshal(rows)
 		return string(encoded), err
 	}
-	if operation == "function" {
-		operation = output
-		if operation != "sum" && operation != "min" && operation != "max" && operation != "avg" && operation != "count" {
-			return "", fmt.Errorf("invalid Prometheus aggregation")
-		}
-	} else if operation != "" && operation != "value" && operation != "label" {
-		return "", fmt.Errorf("invalid Prometheus result operation")
-	}
-	if operation == "" {
-		operation = "value"
-	}
 	if operation == "count" {
-		return strconv.Itoa(len(rows)), nil
+		return strconv.Itoa(count), nil
 	}
-	if len(rows) == 0 {
+	if count == 0 {
 		return "", fmt.Errorf("no matching Prometheus metric")
 	}
 	if operation == "value" || operation == "label" {
-		if len(rows) != 1 {
-			return "", fmt.Errorf("multiple Prometheus metrics matched")
-		}
 		if operation == "value" {
-			return rows[0].Value, nil
+			return first.Value, nil
 		}
-		label, exists := rows[0].Labels[output]
+		label, exists := first.Labels[output]
 		if !exists {
 			return "", fmt.Errorf("Prometheus label is missing")
 		}
 		return label, nil
 	}
-	sum, min, max := 0.0, math.Inf(1), math.Inf(-1)
-	for _, row := range rows {
-		n, _ := strconv.ParseFloat(row.Value, 64)
-		sum += n
-		min = math.Min(min, n)
-		max = math.Max(max, n)
-	}
 	result := sum
 	switch operation {
 	case "sum":
 	case "avg":
-		result /= float64(len(rows))
+		result /= float64(count)
 	case "min":
-		result = min
+		result = minimum
 	case "max":
-		result = max
+		result = maximum
 	default:
 		return "", fmt.Errorf("invalid Prometheus result operation")
 	}

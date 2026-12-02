@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -34,24 +35,59 @@ func csvToJSON(input, separator, quote string, withHeader bool) (string, error) 
 	}
 	reader := csv.NewReader(strings.NewReader(input))
 	reader.Comma, _ = utf8.DecodeRuneInString(separator)
-	reader.FieldsPerRecord = -1
-	rows, err := reader.ReadAll()
-	if err != nil {
-		return "", err
-	}
-	var header []string
-	if withHeader && len(rows) > 0 {
-		header, rows = rows[0], rows[1:]
-		seen := map[string]bool{}
-		for _, name := range header {
-			if seen[name] {
-				return "", fmt.Errorf("duplicate CSV column %q", name)
+	// encoding/csv allocates a field index for every delimiter before Read
+	// returns. Reject very wide records before those allocations.
+	if len(input) >= 10000 && strings.Count(input, separator) >= 10000 {
+		quoted, columns := false, 1
+		for _, c := range input {
+			if c == '"' {
+				quoted = !quoted
 			}
-			seen[name] = true
+			if quoted {
+				continue
+			}
+			switch c {
+			case reader.Comma:
+				columns++
+				if columns > 10000 {
+					return "", fmt.Errorf("CSV column limit exceeded")
+				}
+			case '\n':
+				columns = 1
+			}
 		}
 	}
-	out := make([]map[string]string, 0, len(rows))
-	for _, row := range rows {
+	reader.FieldsPerRecord = -1
+	reader.ReuseRecord = true
+	var header []string
+	var out strings.Builder
+	out.WriteByte('[')
+	for count := 0; ; {
+		row, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if len(row) > 10000 {
+			return "", fmt.Errorf("CSV column limit exceeded")
+		}
+		if withHeader && header == nil {
+			header = append([]string(nil), row...)
+			seen := make(map[string]bool, len(row))
+			for _, name := range row {
+				if seen[name] {
+					return "", fmt.Errorf("duplicate CSV column %q", name)
+				}
+				seen[name] = true
+			}
+			continue
+		}
+		count++
+		if count > 100000 {
+			return "", fmt.Errorf("CSV row limit exceeded")
+		}
 		if withHeader && len(row) > len(header) {
 			return "", fmt.Errorf("CSV row has more fields than the header")
 		}
@@ -66,8 +102,33 @@ func csvToJSON(input, separator, quote string, withHeader bool) (string, error) 
 			}
 			fields[key] = v
 		}
-		out = append(out, fields)
+		if count > 1 {
+			out.WriteByte(',')
+		}
+		// Account for repeated header keys before materializing the row.
+		size := 2
+		for key, v := range fields {
+			if size > 2 {
+				size++
+			}
+			size += jsonSize(key, maxPreprocessBytes-size) + 1
+			size += jsonSize(v, maxPreprocessBytes-size)
+			if size > maxPreprocessBytes-out.Len() {
+				break
+			}
+		}
+		if size > maxPreprocessBytes-out.Len() {
+			return "", fmt.Errorf("CSV output exceeds 32 MiB")
+		}
+		body, err := json.Marshal(fields)
+		if err != nil {
+			return "", err
+		}
+		if len(body) >= maxPreprocessBytes-out.Len() {
+			return "", fmt.Errorf("CSV output exceeds 32 MiB")
+		}
+		out.Write(body)
 	}
-	b, err := json.Marshal(out)
-	return string(b), err
+	out.WriteByte(']')
+	return out.String(), nil
 }

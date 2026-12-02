@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -406,5 +408,140 @@ func TestStandbyCompactsSparseWAL(t *testing.T) {
 	t.Logf("same single live history sample after 3 maintenance passes: primary WAL %d bytes; standby WAL %d bytes", x, y)
 	if x >= 1<<20 || y >= 1<<20 {
 		t.Fatalf("sparse segment retained on primary or standby: %d, %d", x, y)
+	}
+}
+
+func TestPendingIntentIOAllowsReadsAndFencesWriters(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	assignment := ReplicaAssignment{Domain: "d", Epoch: 1, Primary: "a", Standby: "b"}
+	s, err := OpenReplicated(dir, 10, ReplicaOptions{ReplicaAssignment: assignment, Node: "a", Send: func(context.Context, []byte) error { return errors.New("unexpected send") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// Opening the temp intent blocks until there is a reader. Sync on the
+	// pipe then fails, exercising the same uncertain-intent fault path.
+	tmp := filepath.Join(dir, replicaPendingFile+".tmp")
+	if err = syscall.Mkfifo(tmp, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- appendFixture(s, ctx, transaction{State: map[string]*string{"new": ptr("value")}}) }()
+	deadline := time.Now().Add(3 * time.Second)
+	reserved := false
+	for !reserved && time.Now().Before(deadline) {
+		if s.mu.TryLock() {
+			reserved = s.replicaSending != nil
+			s.mu.Unlock()
+		}
+		runtime.Gosched()
+	}
+	if reserved {
+		if v, err := s.State(ctx, "new"); err != nil || v != "" {
+			t.Error("reader saw an uncommitted value", v, err)
+		}
+		deadline, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		if err := appendFixture(s, deadline, transaction{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Error("writer bypassed intent", err)
+		}
+		cancel()
+	}
+	f, err := os.OpenFile(tmp, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := <-done; err == nil || s.fault != err {
+		t.Fatal("pending write did not freeze the writer", err)
+	}
+	if !reserved {
+		t.Fatal("pending I/O held store mutex")
+	}
+}
+
+func TestStandbyRoutineMaintenanceSkipsCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	a := ReplicaAssignment{Domain: "d", Epoch: 1, Primary: "a", Standby: "b"}
+	b, err := OpenReplicated(t.TempDir(), 10, ReplicaOptions{ReplicaAssignment: a, Node: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	p, err := OpenReplicated(t.TempDir(), 10, ReplicaOptions{ReplicaAssignment: a, Node: "a", Send: func(ctx context.Context, data []byte) error { return b.ApplyReplica(ctx, "a", data) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, s := range []*Store{p, b} {
+		if err := s.Checkpoint(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := b.checkpointSequence
+	if err := appendFixture(p, ctx, transaction{Maintenance: true, State: map[string]*string{"old": nil}}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	if b.checkpointSequence != before || b.data.Sequence <= before {
+		t.Fatal("routine maintenance rewrote standby checkpoint", b.checkpointSequence, b.data.Sequence)
+	}
+}
+
+func TestInterruptedPruneResumesAcrossReplicas(t *testing.T) {
+	ctx := t.Context()
+	r := ReplicaAssignment{Domain: "d", Epoch: 1, Primary: "a", Standby: "b"}
+	backup, err := OpenReplicated(t.TempDir(), 100, ReplicaOptions{ReplicaAssignment: r, Node: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	writes := 0
+	opts := ReplicaOptions{ReplicaAssignment: r, Node: "a", Send: func(ctx context.Context, data []byte) error {
+		if err := backup.ApplyReplica(ctx, "a", data); err != nil {
+			return err
+		}
+		writes++
+		if writes == 3 {
+			return errors.New("lost second prune acknowledgement")
+		}
+		return nil
+	}}
+	dir := t.TempDir()
+	primary, err := OpenReplicated(dir, 100, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	tx := transaction{State: make(map[string]*string)}
+	for i := range 9000 {
+		tx.State[fmt.Sprintf("trend:1:uint:%d", i*3600)] = ptr("1")
+	}
+	if err := appendFixture(primary, ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := primary.Prune(ctx, nil); !errors.Is(err, ErrReplicaUnavailable) {
+		t.Fatal(err)
+	}
+	if len(primary.data.State) != 9000-4096 {
+		t.Fatal("unacknowledged prune changed local state", len(primary.data.State))
+	}
+	primary.Close()
+	primary, err = OpenReplicated(dir, 100, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	if err = primary.ResumeReplication(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = primary.Prune(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Store{primary, backup} {
+		s.Close()
+		if len(s.data.State) != 0 || len(s.trendKeys) != 0 || *s.data.Replica != *primary.data.Replica {
+			t.Fatal("incomplete prune or divergent replica", len(s.data.State), s.data.Replica)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"zabbix-proxy/internal/config"
@@ -76,13 +77,21 @@ func (s *Store) PassiveInterfaceState(ctx context.Context, snap *config.Snapshot
 // Serialized states are decoded only when the committed observation changes.
 func (s *Store) PollAvailability(ctx context.Context, revision int64) (map[string]PassiveAvailability, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	result, err := s.pollAvailability(ctx, revision)
+	s.mu.Unlock()
+	return maps.Clone(result), err
+}
+
+func (s *Store) pollAvailability(ctx context.Context, revision int64) (map[string]PassiveAvailability, error) {
 	if err := s.readyRead(ctx); err != nil {
 		return nil, err
 	}
 	view, err := s.admission(revision)
 	if err != nil {
 		return nil, err
+	}
+	if view.pollResult != nil && view.pollVersion == s.availabilityVersion {
+		return view.pollResult, nil
 	}
 	result := make(map[string]PassiveAvailability, len(view.pollKeys))
 	for slot, key := range view.pollKeys {
@@ -106,6 +115,7 @@ func (s *Store) PollAvailability(ctx context.Context, revision int64) (map[strin
 		}
 		result[slot] = key.state
 	}
+	view.pollResult, view.pollVersion = result, s.availabilityVersion
 	return result, nil
 }
 

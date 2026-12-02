@@ -73,5 +73,10 @@ char *zhttp_request(zhttp *request,const char *url,const char *method,const char
  CURLcode result=curl_easy_perform(curl);curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,status);
  curl_easy_setopt(curl,CURLOPT_HTTPHEADER,NULL);curl_easy_setopt(curl,CURLOPT_POSTFIELDS,NULL);curl_slist_free_all(fields);free(copy);
  if(result!=CURLE_OK){*error=strdup(curl_easy_strerror(result));free(body.data);free(head.data);return NULL;}
- *response_size=body.size;*response_headers=head.data?head.data:strdup("");return body.data?body.data:strdup("");
+ if(!body.data)body.data=strdup("");
+ if(!head.data)head.data=strdup("");
+ if(!body.data||!head.data){
+  free(body.data);free(head.data);*error=strdup("cannot allocate HTTP response");return NULL;
+ }
+ *response_size=body.size;*response_headers=head.data;return body.data;
 }

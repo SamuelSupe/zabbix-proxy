@@ -78,7 +78,7 @@ func (s *Store) BeginComputation(ctx context.Context) (*ComputationBatch, error)
 	if err := s.ready(ctx); err != nil {
 		return nil, err
 	}
-	inputs, err := s.nextInputs(maxComputationInputs)
+	inputs, err := s.nextInputs(ctx, maxComputationInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -115,15 +115,18 @@ func (b *ComputationBatch) Stage(ctx context.Context, in *Input, result Result) 
 	if err := s.stageComputation(&t, in, result); err != nil {
 		return false, err
 	}
-	for i := range t.Outputs {
-		t.Outputs[i].ID += int64(len(b.tx.Outputs))
-	}
 	b.tx.Consume = append(b.tx.Consume, t.Consume...)
 	b.tx.History = append(b.tx.History, t.History...)
 	b.tx.Outputs = append(b.tx.Outputs, t.Outputs...)
 	maps.Copy(b.tx.State, t.State)
 	b.bytes += bytes
 	return true, nil
+}
+
+func (s *Store) assignOutputIDs(outputs []queuedOutput) {
+	for i := range outputs {
+		outputs[i].ID = s.data.NextOutput + int64(i) + 1
+	}
 }
 
 func computationBytes(result Result) int {
@@ -153,6 +156,7 @@ func (b *ComputationBatch) Commit(ctx context.Context) error {
 	if len(b.tx.Consume) == 0 {
 		return nil
 	}
+	s.assignOutputIDs(b.tx.Outputs)
 	return s.append(ctx, b.tx)
 }
 
