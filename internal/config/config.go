@@ -519,7 +519,7 @@ func (c *configPass) compile() (*Snapshot, error) {
 			return nil, err
 		}
 		if h.SemanticsVersion == "" {
-			h.SemanticsVersion, e = c.semanticProfile()
+			h.SemanticsVersion, e = c.semanticProfile(src)
 		}
 		if e != nil {
 			return nil, e

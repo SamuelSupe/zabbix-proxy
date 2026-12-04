@@ -57,13 +57,13 @@ func TestNumericSamplesUseIndependentMeasurements(t *testing.T) {
 		value       any
 		device      string
 	}{
-		"system.cpu.load[all,avg1]": {measurement: "system_cpu_load", field: "value_float", value: float64(1.25)},
-		"system.uptime":             {measurement: "system_uptime", field: "value_uint", value: uint64(9007199254740993)},
-		"net.if.in[eth0]":           {measurement: "net_if_in", field: "value_uint", value: uint64(10), device: "eth0"},
-		"net.if.in[eth1]":           {measurement: "net_if_in", field: "value_uint", value: uint64(11), device: "eth1"},
-		"9Custom-Uptime[seconds]":   {measurement: "_9custom_uptime", field: "value_uint", value: uint64(9007199254740993)},
+		"system.cpu.load[all,avg1]": {measurement: "system", field: "system.cpu.load.all.avg1", value: float64(1.25)},
+		"system.uptime":             {measurement: "system", field: "system.uptime", value: uint64(9007199254740993)},
+		"net.if.in[eth0]":           {measurement: "net", field: "net.if.in.eth0", value: uint64(10), device: "eth0"},
+		"net.if.in[eth1]":           {measurement: "net", field: "net.if.in.eth1", value: uint64(11), device: "eth1"},
+		"9Custom-Uptime[seconds]":   {measurement: "9Custom-Uptime", field: "9Custom-Uptime.seconds", value: uint64(9007199254740993)},
 		"custom.key":                {measurement: "custom-metrics", field: "count", value: uint64(12)},
-		"[legacy]":                  {measurement: "zabbix_item", field: "value_uint", value: uint64(13)},
+		"[legacy]":                  {measurement: "zabbix_item", field: "value.legacy", value: uint64(13)},
 	}
 	for _, p := range metrics {
 		key := p.GetTag("item_key")
@@ -123,7 +123,7 @@ func TestMetricIdentitySurvivesDataWayTagLimits(t *testing.T) {
 		if len(key) > 1024 || !utf8.ValidString(key) || !strings.HasPrefix(key, "sensor.value[") {
 			t.Fatalf("invalid item identity %q", key)
 		}
-		if p.Name() != "sensor_value" || p.GetTag("host") != "h" || p.Get("value_uint") != uint64(42) || len(p.Tags()) != 256 {
+		if p.Name() != "sensor" || p.GetTag("host") != "h" || p.Get("value_uint") != uint64(42) || len(p.Tags()) != 256 {
 			t.Fatalf("metric lost its identity or numeric field: %s", p.LineProto())
 		}
 	}

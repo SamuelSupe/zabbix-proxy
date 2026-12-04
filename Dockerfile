@@ -3,5 +3,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 # Use unprivileged ICMP sockets even under a container's empty capability bounding set.
 RUN if [ -n "$(getcap /usr/bin/ping)" ]; then setcap -r /usr/bin/ping; fi
 COPY bin/zabbix-proxy bin/mock-dataway /usr/local/bin/
+COPY templates/ /opt/zabbix-proxy/templates/
 USER 10001
 ENTRYPOINT ["zabbix-proxy"]

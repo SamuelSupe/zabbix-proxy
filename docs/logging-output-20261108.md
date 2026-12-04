@@ -8,7 +8,7 @@
 
 | 数据 | DataWay 路径 | 内容 |
 | --- | --- | --- |
-| float / uint | `/v1/write/metric` | 默认按 item key 名称生成独立指标集，字段为 `value_float` 或 `value_uint`，支持显式映射。见 [当前上报契约](../README.md#delivery-contract) |
+| float / uint | `/v1/write/metric` | 默认根据 item key 前缀、参数和发现原型生成指标集、字段及标签，支持显式映射。见 [当前上报契约](../README.md#delivery-contract) |
 | 所有 log 类型 | `/v1/write/logging` | source 为 Point 名称，service 为标签，正文为 message |
 | text / string | `/v1/write/keyevent` | df_message，保留原有值事件行为 |
 | 采集、预处理、计算异常及恢复 | `/v1/write/keyevent` | 原有稳定事件身份、状态变化和故障关联；包括日志项错误 |

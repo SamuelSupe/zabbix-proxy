@@ -64,13 +64,13 @@ func TestProcessingCachePinsPrivateSnapshotsAcrossPublicationAndEviction(t *test
 			t.Fatalf("revision %d: want %s:%s and its profile tag, got %v (%v)", snap.Revision, measurement, field, points, err)
 		}
 	}
-	check(old, "14", "28", "k", "value_uint", 1700000000)
+	check(old, "14", "28", "k", "k", 1700000000)
 	// Changing a caller-owned copy must neither alter WAL configuration nor the
 	// cached execution of queued data under the published revision.
 	old.Hosts[0].Items[0].Preprocessing[0].Params[0] = "99"
 	old.Hosts[0].Items[0].Measurement = "caller_copy"
 	old.Hosts[0].Tags["profile"] = []string{"caller_copy"}
-	check(old, "14", "28", "k", "value_uint", 1700000001)
+	check(old, "14", "28", "k", "k", 1700000001)
 	for _, factor := range []string{"3", "4"} {
 		measurement := "metrics_" + factor
 		c := &config.Config{Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}, Tags: config.Tags{"profile": {measurement}}, Items: []config.Item{
@@ -93,7 +93,7 @@ func TestProcessingCachePinsPrivateSnapshotsAcrossPublicationAndEviction(t *test
 		}
 		check(next, want, want, measurement, "count", 1700000002)
 	}
-	check(old, "14", "28", "k", "value_uint", 1700000003)
+	check(old, "14", "28", "k", "k", 1700000003)
 }
 func drainSemantic(t *testing.T, e *Engine, checkedAt ...int64) []store.Result {
 	t.Helper()

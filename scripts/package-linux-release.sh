@@ -34,7 +34,7 @@ for arch in arm64 amd64; do
         "$image" go build -mod=readonly -trimpath -buildvcs=false \
         -ldflags "-s -w -X main.version=$version -X main.revision=$revision" \
         -o /out/zabbix-proxy ./cmd/zabbix-proxy
-    cp -R "$stage/source/docs" "$stage/source/deploy" "$stage/source/examples" "$package/"
+    cp -R "$stage/source/docs" "$stage/source/deploy" "$stage/source/examples" "$stage/source/templates" "$package/"
     cp "$stage/source/README.md" "$package/"
     COPYFILE_DISABLE=1 tar --format=ustar -czf "$stage/$name.tar.gz" -C "$stage" "$name"
 done

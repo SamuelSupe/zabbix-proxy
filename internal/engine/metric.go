@@ -4,7 +4,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -24,16 +23,27 @@ type metricOutput struct {
 }
 
 func compileMetricOutput(h *config.Host, it config.Item) metricOutput {
+	measurement, field, discovered := mapMetricKey(it.Key, it.DiscoveryKey)
 	output := metricOutput{measurement: it.Measurement, field: it.Field}
 	if output.measurement == "" {
-		output.measurement = metricMeasurement(it.Key)
+		output.measurement = measurement
 	}
 	switch output.field {
-	case "", "host", "item_key":
+	case "":
+		output.field = field
+	case "host", "item_key":
+		output.field = "value_" + it.ValueType
+	}
+	if output.field == "host" || output.field == "item_key" {
 		output.field = "value_" + it.ValueType
 	}
 
 	values := tagValues(h, it)
+	for name, value := range discovered {
+		if _, exists := values[name]; !exists && name != output.field {
+			values[name] = value
+		}
+	}
 	// Put identity tags first so the point encoder retains them at its tag limit.
 	output.tags = make([]metricTag, 0, len(values))
 	output.tags = append(output.tags, metricTag{"host", values["host"]}, metricTag{"item_key", metricItemKey(it.Key)})
@@ -84,25 +94,4 @@ func metricItemKey(key string) string {
 		end--
 	}
 	return key[:end] + suffix
-}
-
-func metricMeasurement(key string) string {
-	base, _, _ := strings.Cut(key, "[")
-	if base == "" {
-		return "zabbix_item"
-	}
-	name := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'A' && r <= 'Z':
-			return r + ('a' - 'A')
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
-			return r
-		default:
-			return '_'
-		}
-	}, base)
-	if name[0] >= '0' && name[0] <= '9' {
-		return "_" + name
-	}
-	return name
 }

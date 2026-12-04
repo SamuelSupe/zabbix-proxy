@@ -48,6 +48,23 @@ SNMP has a separate **数据采集 → SNMP** console menu. See [SNMP setup and 
 
 The console can configure a single Zabbix Server as a configuration source under **管理 → Zabbix Server**. Connection settings use save, automatic change review and explicit apply. See [setup and synchronization behavior](docs/zabbix-server-sync.md).
 
+## Bundled official templates
+
+浏览器能够访问 GitHub 官方仓库 API 和模板下载地址时，控制台在「模板」页显示「模板市场」。市场支持按 Agent 大版本和关键词选择模板。「导入配置」单独用于本地文件或粘贴内容。目录清单在
+`templates/catalog.json`，分别记录 Agent 大版本、导出格式、模板名称、离线文件和固定版本的 GitHub 来源。
+5.x 提供项目维护的被动 Linux 基础模板（采用 Proxy 支持的 6.0 导出格式），
+6.x 和 7.x 提供对应 LTS 的官方 Linux、Windows 被动 Agent 模板。通用 SNMP 模板仍可从文件导入。
+页面在浏览器中读取固定提交的 GitHub 文件并核对内置副本；离线用户可通过「导入配置」读取发布包内的模板文件。
+导入前可预览，目录模板的名称带 Agent 版本，发布后在主机上绑定对应名称。
+选择大版本不会升级 Agent，也不会替换已绑定的模板。同一主机绑定不同导出版本的模板时需显式指定执行语义版本。
+
+The `templates/official/7.0/` directory contains pinned Zabbix 7.0 Linux,
+Windows and generic SNMP exports. They are available in release packages and
+at `/opt/zabbix-proxy/templates/` in the container image. They are not enabled
+automatically; import and bind a template to the target host explicitly. Agent
+version and device prerequisites still apply. See
+[template provenance and example](templates/official/7.0/README.md).
+
 ## Run with the mock DataWay
 
 `examples/proxy.yaml` includes active metrics, a text item and a Trigger. Paths are
@@ -176,29 +193,24 @@ the stored configuration revision. Unknown/disabled item failures are reported i
 Zabbix's processed/failed counts. A storage failure rejects the whole uncommitted
 batch. Duplicate session/value IDs are counted as accepted without re-enqueueing.
 
-Numeric samples use a measurement derived from the item key name. The proxy
-takes the expanded key before the first `[`, lowercases ASCII letters, and turns
-characters outside `[a-z0-9_]` into underscores. It prefixes names starting with
-a digit with `_` and uses `zabbix_item` if the key name is empty. Numeric fields
-are `value_float` or `value_uint`. The proxy retains capture timestamps and
-numeric types. It prioritizes `host` and `item_key` when the tag limit applies.
-An `item_key` longer than 1024 bytes uses a UTF-8 prefix and a hash suffix
-so long keys with the same prefix remain distinguishable. [Write API limits](https://docs.guance.com/datakit/apis/)
+Numeric samples use the item key prefix before the first dot as the measurement,
+and the key plus nonempty parameters as the field. For example,
+`system.cpu.load[all,avg1]` becomes measurement `system`, field
+`system.cpu.load.all.avg1`. Discovery prototype parameters containing LLD
+macros become tags: `net.if.in[{#IFNAME},bytes]` discovered as
+`net.if.in[eth0,bytes]` becomes measurement `net`, field `net.if.in.bytes`
+and tag `ifname=eth0`. The full actual key remains in the `item_key` tag.
+Quoted and nested parameters are parsed as a single parameter. Empty parameters
+are skipped. Host/item tags take precedence over discovered tags; explicit
+`measurement` and `field` settings override the generated names. Numeric types
+and capture timestamps are retained. Identity tags `host` and `item_key` take
+priority when tag limits apply. An `item_key` longer than 1024 bytes uses a
+UTF-8 prefix and a hash suffix. Do not place secrets in keys or labels.
 
-In Guance PromQL, query `system_cpu_load:value_float` for
-`system.cpu.load[all,avg1]` and `system_uptime:value_uint` for `system.uptime`.
-Items such as `net.if.in[eth0]` and `net.if.in[eth1]` share the `net_if_in`
-measurement. Use `net_if_in:value_uint{item_key="net.if.in[eth0]"}` to select
-one interface. Local `measurement` and `field` settings still override the
-defaults. The numeric field takes precedence over a custom tag with the same
-name. A `field` of `host` or `item_key` uses the default numeric field name
-to retain both identity tags. Set an explicit `measurement` to separate parameter
-variants that represent different quantities. [Guance PromQL reference](https://docs.guance.com/dql/promql/)
-
-After upgrading, pending inputs use the new naming when they are processed.
-The outbox sends already encoded points with their original names. Queries
-that used the old default should use `zabbix_agent` for historical points
-and old outbox deliveries, and the new measurements for newly encoded points.
+This changes the default output schema. Pending inputs use the new naming when
+processed, while already encoded outbox entries keep their original names.
+Existing dashboards and queries may need updates; explicit per-item names can
+retain a previous schema.
 
 Do not put credentials in item keys or labels. Every `log` item (including SNMP Trap)
 uses `/v1/write/logging` with `message`; `text`/`string` use keyevent `df_message`.

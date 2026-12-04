@@ -1,0 +1,42 @@
+[
+  {
+    "agentMajor": "5",
+    "exportVersion": "6.0",
+    "path": "compat/5/linux.yaml",
+    "name": "Linux baseline",
+    "sha256": "832560e066ff367a64cb10b27d2919977ac8faf6a85ba85925211ad764dfe390",
+    "github": null
+  },
+  {
+    "agentMajor": "6",
+    "exportVersion": "6.0",
+    "path": "official/6.0/linux.yaml",
+    "name": "Linux by Zabbix agent",
+    "sha256": "b787ea3232d3bdd227fa24e29e019a33e38e6b8c8ec5ff7daf563f74de1bc82b",
+    "github": "https://raw.githubusercontent.com/zabbix/zabbix/cd5d20afe2c187f44f102e7c69d8a43f71a4006c/templates/os/linux/template_os_linux.yaml"
+  },
+  {
+    "agentMajor": "6",
+    "exportVersion": "6.0",
+    "path": "official/6.0/windows.yaml",
+    "name": "Windows by Zabbix agent",
+    "sha256": "b40e3bb96d8ef3f65882f1e496a4a714a61031eb57da75bc15e859783aa40796",
+    "github": "https://raw.githubusercontent.com/zabbix/zabbix/cd5d20afe2c187f44f102e7c69d8a43f71a4006c/templates/os/windows_agent/template_os_windows_agent.yaml"
+  },
+  {
+    "agentMajor": "7",
+    "exportVersion": "7.0",
+    "path": "official/7.0/linux.yaml",
+    "name": "Linux by Zabbix agent",
+    "sha256": "6d4ebc020d78ff90791fa54e7bf2e407cfc0b8d9c5a972fbecc659d735ffa889",
+    "github": "https://raw.githubusercontent.com/zabbix/zabbix/6ef3980d31568a309e4184839128b63ab338ea74/templates/os/linux/template_os_linux.yaml"
+  },
+  {
+    "agentMajor": "7",
+    "exportVersion": "7.0",
+    "path": "official/7.0/windows.yaml",
+    "name": "Windows by Zabbix agent",
+    "sha256": "1734d3bc226b091a243260f86c97743cfb071f2f74bfeb301401f4ef08154517",
+    "github": "https://raw.githubusercontent.com/zabbix/zabbix/6ef3980d31568a309e4184839128b63ab338ea74/templates/os/windows_agent/template_os_windows_agent.yaml"
+  }
+]

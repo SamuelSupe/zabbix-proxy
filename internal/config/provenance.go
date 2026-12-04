@@ -312,7 +312,7 @@ func (c *configPass) expandEffective(h Host, inspect bool, validations *int) (Ho
 		return Host{}, err
 	}
 	if expanded.SemanticsVersion == "" {
-		expanded.SemanticsVersion, err = c.semanticProfile()
+		expanded.SemanticsVersion, err = c.semanticProfile(h)
 		if err != nil {
 			return Host{}, err
 		}

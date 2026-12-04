@@ -120,7 +120,7 @@ func TestHostObjectContractUsesAgentFactsAndRawReusableSamples(t *testing.T) {
 	dec := point.GetDecoder(point.WithDecEncoding(point.Protobuf))
 	metrics, err := dec.Decode(metric.Payload)
 	point.PutDecoder(dec)
-	if err != nil || len(metrics) != 1 || metrics[0].Get("value_uint") != uint64(400) {
+	if err != nil || len(metrics) != 1 || metrics[0].Get("system.cpu.num") != uint64(400) {
 		t.Fatal(metrics, err)
 	}
 }

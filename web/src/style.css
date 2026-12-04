@@ -447,3 +447,9 @@ summary { cursor: pointer; }
  .host-search > .button { margin-left: auto; }
  .publish-action > .button { align-self: flex-end; }
 }
+
+.template-picker{position:relative}
+.template-picker input{padding-right:2rem;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='10'%3E%3Cpath d='m2 2 5 5 5-5' fill='none' stroke='%2364748b' stroke-width='1.5'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right .7rem center}
+.template-options{position:absolute;top:100%;left:0;right:0;z-index:5;max-height:14rem;overflow:auto;background:white;color:#172033;border:1px solid #cbd5e1;border-radius:5px}
+.template-options [role=option],.template-options small{display:block;padding:.45rem .65rem;cursor:pointer}
+.template-options [role=option]:hover,.template-options .highlight{background:#e8f0ff}
