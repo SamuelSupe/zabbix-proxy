@@ -7,7 +7,7 @@ Keep the agents, network devices, and compatible templates you already operate. 
 [![Release](https://img.shields.io/github/v/release/SamuelSupe/zabbix-proxy?label=release)](https://github.com/SamuelSupe/zabbix-proxy/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-[Download](https://github.com/SamuelSupe/zabbix-proxy/releases/latest) · [Quick start](docs-site/src/content/docs/quickstart.md) · [简体中文](docs-site/src/content/docs/zh-cn/quickstart.md) · [日本語](docs-site/src/content/docs/ja/quickstart.md) · [GitLab mirror](https://gitlab.jiagouyun.com/guance/zabbix_proxy)
+[Online documentation](https://samuelsupe.github.io/zabbix-proxy/) · [Quick start](https://samuelsupe.github.io/zabbix-proxy/quickstart/) · [简体中文](https://samuelsupe.github.io/zabbix-proxy/zh-cn/) · [日本語](https://samuelsupe.github.io/zabbix-proxy/ja/) · [Download](https://github.com/SamuelSupe/zabbix-proxy/releases/latest) · [GitLab mirror](https://gitlab.jiagouyun.com/guance/zabbix_proxy)
 
 ## Why take over collection?
 

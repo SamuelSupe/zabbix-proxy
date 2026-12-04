@@ -1,5 +1,7 @@
 # zabbix-proxy 文档站 / Documentation site
 
+[English](https://samuelsupe.github.io/zabbix-proxy/) · [简体中文](https://samuelsupe.github.io/zabbix-proxy/zh-cn/) · [日本語](https://samuelsupe.github.io/zabbix-proxy/ja/)
+
 首页默认英文，简体中文位于 `/zh-cn/`，日文位于 `/ja/`。三种语言使用同一组页面路径，切换语言后保留当前页面。全文搜索使用构建时生成的 Pagefind 索引。
 
 English is the root locale, with Simplified Chinese under `/zh-cn/` and Japanese under `/ja/`. Previous English URLs under `/en/` redirect to the same topic. Pages share route names across locales, so the language picker keeps readers on the same topic. The production build includes a Pagefind full-text search index.
@@ -25,12 +27,16 @@ Open [English](http://localhost:4321/), [Chinese](http://localhost:4321/zh-cn/) 
 
 ## 静态托管 / Static hosting
 
+GitHub Pages 从 `gh-pages` 分支根目录提供站点。发布时在 OrbStack 或 Linux 中按下方配置构建和检查，将 `docs-site/dist/` 的内容发布到该分支，并在分支根目录保留一个空的 `.nojekyll` 文件。
+
+GitHub Pages serves the root of the `gh-pages` branch. Build and check with the settings below on Linux or OrbStack, then publish the contents of `docs-site/dist/` to that branch with an empty `.nojekyll` file at its root.
+
 部署 `docs-site/dist/` 到支持目录索引的静态服务器。发布在子路径时，在构建、检查和预览时保持同一 `DOCS_BASE_PATH`。可选的 `DOCS_SITE_URL` 为实际站点 origin，用于生成规范地址和站点地图。
 
 Publish `docs-site/dist/` on a static web server with directory indexes. If publishing under a subpath, set the same `DOCS_BASE_PATH` during build, checks, and preview. The optional `DOCS_SITE_URL` is the production origin used for canonical URLs and the sitemap.
 
 ```sh
-export DOCS_SITE_URL=https://docs.example.com
+export DOCS_SITE_URL=https://samuelsupe.github.io
 export DOCS_BASE_PATH=/zabbix-proxy/
 npm --prefix docs-site run build
 npm --prefix docs-site run check
