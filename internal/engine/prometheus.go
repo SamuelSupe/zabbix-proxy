@@ -196,7 +196,10 @@ func prometheusPreprocess(value, pattern, operation, output string, toJSON bool,
 		}
 	}
 	metadata := map[string][2]string{}
-	rows := []prometheusRow{}
+	var rows strings.Builder
+	if toJSON {
+		rows.WriteByte('[')
+	}
 	var first prometheusRow
 	count, lines := 0, 0
 	sum, minimum, maximum := 0.0, math.Inf(1), math.Inf(-1)
@@ -311,11 +314,25 @@ scan:
 		}
 		row := series.row
 		row.Type, row.Help = meta[0], meta[1]
-		rows = append(rows, row)
+		remaining := maxPreprocessBytes - rows.Len() - 1 // closing bracket
+		if count > 1 {
+			remaining--
+		}
+		if prometheusRowSize(row, remaining) > remaining {
+			return "", fmt.Errorf("Prometheus JSON output exceeds 32 MiB")
+		}
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			return "", err
+		}
+		if count > 1 {
+			rows.WriteByte(',')
+		}
+		rows.Write(encoded)
 	}
 	if toJSON {
-		encoded, err := json.Marshal(rows)
-		return string(encoded), err
+		rows.WriteByte(']')
+		return rows.String(), nil
 	}
 	if operation == "count" {
 		return strconv.Itoa(count), nil
@@ -346,4 +363,30 @@ scan:
 		return "", fmt.Errorf("invalid Prometheus result operation")
 	}
 	return strconv.FormatFloat(result, 'g', -1, 64), nil
+}
+
+func prometheusRowSize(row prometheusRow, limit int) int {
+	size := len(`{"name":,"value":,"line_raw":}`)
+	size += jsonSize(row.Name, limit-size)
+	size += jsonSize(row.Value, limit-size)
+	size += jsonSize(row.LineRaw, limit-size)
+	if row.Type != "" {
+		size += len(`,"type":`)
+		size += jsonSize(row.Type, limit-size)
+	}
+	if row.Help != "" {
+		size += len(`,"help":`)
+		size += jsonSize(row.Help, limit-size)
+	}
+	if len(row.Labels) > 0 {
+		size += len(`,"labels":{}`) + len(row.Labels) - 1
+		for key, value := range row.Labels {
+			size += jsonSize(key, limit-size) + 1
+			size += jsonSize(value, limit-size)
+			if size > limit {
+				break
+			}
+		}
+	}
+	return size
 }

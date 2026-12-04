@@ -44,28 +44,30 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 	bindings := map[string]string{}
 	var unbound, bound []string
 	scope := "api:" + digest([]byte(a.URL))[:16] + ":host:"
+	boundSelectors := map[string]string{}
+	if len(current) > 0 && current[0] != nil {
+		for _, h := range current[0].Hosts {
+			selector := h.APISelectionName
+			if selector == "" {
+				selector = h.Name
+			}
+			origin := h.APISourceID
+			if origin == "" {
+				origin = h.SourceID
+			}
+			if id, ok := strings.CutPrefix(origin, scope); ok {
+				if _, seen := boundSelectors[selector]; !seen {
+					boundSelectors[selector] = id
+				}
+			}
+		}
+	}
 	for _, name := range a.Hosts {
 		if requested[name] {
 			return nil, fmt.Errorf("duplicate requested API host")
 		}
 		requested[name] = true
-		id := ""
-		if len(current) > 0 && current[0] != nil {
-			for _, h := range current[0].Hosts {
-				selector := h.APISelectionName
-				if selector == "" {
-					selector = h.Name
-				}
-				origin := h.APISourceID
-				if origin == "" {
-					origin = h.SourceID
-				}
-				if selector == name && strings.HasPrefix(origin, scope) {
-					id = strings.TrimPrefix(origin, scope)
-					break
-				}
-			}
-		}
+		id := boundSelectors[name]
 		if id != "" {
 			if bindings[id] != "" {
 				return nil, fmt.Errorf("API host selected twice")
@@ -83,7 +85,7 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 		params["selectInventory"] = "extend"
 		params["selectParentTemplates"] = []string{"templateid"}
 		var values []selectedHost
-		if err := call("host.get", params, &values); err != nil {
+		if err := getAPI(ctx, client, "host.get", params, &values); err != nil {
 			return err
 		}
 		hosts = append(hosts, values...)
@@ -155,7 +157,7 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 					ID string `json:"templateid"`
 				} `json:"parentTemplates"`
 			}
-			if e := call("template.get", map[string]any{"output": []string{"templateid", "host"}, "templateids": batch, "selectParentTemplates": []string{"templateid"}}, &parents); e != nil {
+			if e := getAPI(ctx, client, "template.get", map[string]any{"output": []string{"templateid", "host"}, "templateids": batch, "selectParentTemplates": []string{"templateid"}}, &parents); e != nil {
 				return e
 			}
 			if len(parents) != len(batch) {
@@ -197,7 +199,7 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 			ID   string `json:"templateid"`
 			Name string `json:"host"`
 		}
-		if err := call("template.get", map[string]any{"output": []string{"templateid", "host"}, "filter": map[string]any{"host": missing}}, &linked); err != nil {
+		if err := getAPI(ctx, client, "template.get", map[string]any{"output": []string{"templateid", "host"}, "filter": map[string]any{"host": missing}}, &linked); err != nil {
 			return err
 		}
 		if len(linked) != len(missing) {
@@ -221,20 +223,18 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 
 	hostIDs := map[string]string{}
 	idToHost := map[string]string{}
+	selectedHosts := make(map[string]selectedHost, len(hosts))
 	for _, h := range hosts {
 		hostIDs[h.Name] = h.ID
 		idToHost[h.ID] = h.Name
+		selectedHosts[h.Name] = h
 	}
 	var base *Config
 	for round := 0; ; round++ {
 		if round >= 64 {
 			return nil, fmt.Errorf("host prototype template graph limit exceeded")
 		}
-		var exported string
-		if err := call("configuration.export", map[string]any{"format": "json", "options": map[string]any{"hosts": ids, "templates": templates}}, &exported); err != nil {
-			return nil, err
-		}
-		document, err := decodeExport([]byte(exported))
+		document, err := exportAPI(ctx, client, ids, templates)
 		if err != nil {
 			return nil, err
 		}
@@ -300,64 +300,61 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 		exportedNames[h.Name] = true
 	}
 	for i := range base.Hosts {
-		for _, h := range hosts {
-			if h.Name == base.Hosts[i].Name {
-				enabled := h.Status == "0"
-				base.Hosts[i].Enabled = &enabled
-				if base.Hosts[i].Meta == nil {
-					base.Hosts[i].Meta = &Metadata{Fields: map[string][]Location{}}
-				}
-				base.Hosts[i].Meta.Fields["enabled"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.status"}}
-				target := &base.Hosts[i]
-				for _, entry := range []struct {
-					field, value string
-					dest         *string
-				}{{"tls_issuer", h.Issuer, &target.Issuer}, {"tls_subject", h.Subject, &target.Subject}, {"tls_psk_identity", h.PSKIdentity, &target.PSKIdentity}} {
-					if entry.value != "" {
-						*entry.dest = entry.value
-						name := map[string]string{"tls_issuer": "issuer", "tls_subject": "subject", "tls_psk_identity": "psk_identity"}[entry.field]
-						target.Meta.Fields[name] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get." + entry.field}}
-					}
-				}
-				if h.TLSConnect != "" {
-					mode, err := apiTLSConnect(h.TLSConnect)
-					if err != nil {
-						return nil, err
-					}
-					target.TLSConnect = mode
-					target.Meta.Fields["tls_connect"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.tls_connect"}}
-				}
-				if h.TLSAccept != "" {
-					modes, err := apiTLSAccept(h.TLSAccept)
-					if err != nil {
-						return nil, err
-					}
-					target.TLSAccept = modes
-					target.Meta.Fields["tls_accept"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.tls_accept"}}
-				}
+		h := selectedHosts[base.Hosts[i].Name]
+		enabled := h.Status == "0"
+		base.Hosts[i].Enabled = &enabled
+		if base.Hosts[i].Meta == nil {
+			base.Hosts[i].Meta = &Metadata{Fields: map[string][]Location{}}
+		}
+		base.Hosts[i].Meta.Fields["enabled"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.status"}}
+		target := &base.Hosts[i]
+		for _, entry := range []struct {
+			field, value string
+			dest         *string
+		}{{"tls_issuer", h.Issuer, &target.Issuer}, {"tls_subject", h.Subject, &target.Subject}, {"tls_psk_identity", h.PSKIdentity, &target.PSKIdentity}} {
+			if entry.value != "" {
+				*entry.dest = entry.value
+				name := map[string]string{"tls_issuer": "issuer", "tls_subject": "subject", "tls_psk_identity": "psk_identity"}[entry.field]
+				target.Meta.Fields[name] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get." + entry.field}}
+			}
+		}
+		if h.TLSConnect != "" {
+			mode, err := apiTLSConnect(h.TLSConnect)
+			if err != nil {
+				return nil, err
+			}
+			target.TLSConnect = mode
+			target.Meta.Fields["tls_connect"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.tls_connect"}}
+		}
+		if h.TLSAccept != "" {
+			modes, err := apiTLSAccept(h.TLSAccept)
+			if err != nil {
+				return nil, err
+			}
+			target.TLSAccept = modes
+			target.Meta.Fields["tls_accept"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.tls_accept"}}
+		}
 
-				if h.InventoryMode != nil {
-					base.Hosts[i].InventoryMode = *h.InventoryMode
-					base.Hosts[i].Meta.Fields["inventory_mode"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.inventory_mode"}}
-				}
-				if len(h.Inventory) > 0 && string(h.Inventory) != "null" {
-					inventory := map[string]string{}
-					if string(h.Inventory) != "[]" {
-						if err := json.Unmarshal(h.Inventory, &inventory); err != nil {
-							var empty []any
-							if json.Unmarshal(h.Inventory, &empty) != nil || len(empty) != 0 {
-								return nil, fmt.Errorf("host %s: invalid API inventory: %w", h.Name, err)
-							}
-						}
-					}
-					delete(inventory, "hostid")
-					delete(inventory, "inventory_mode")
-					base.Hosts[i].Inventory = inventory
-					base.Hosts[i].Meta.Fields["inventory"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.inventory"}}
-					for key := range inventory {
-						base.Hosts[i].Meta.Fields["inventory."+key] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.inventory." + key}}
+		if h.InventoryMode != nil {
+			base.Hosts[i].InventoryMode = *h.InventoryMode
+			base.Hosts[i].Meta.Fields["inventory_mode"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.inventory_mode"}}
+		}
+		if len(h.Inventory) > 0 && string(h.Inventory) != "null" {
+			inventory := map[string]string{}
+			if string(h.Inventory) != "[]" {
+				if err := json.Unmarshal(h.Inventory, &inventory); err != nil {
+					var empty []any
+					if json.Unmarshal(h.Inventory, &empty) != nil || len(empty) != 0 {
+						return nil, fmt.Errorf("host %s: invalid API inventory: %w", h.Name, err)
 					}
 				}
+			}
+			delete(inventory, "hostid")
+			delete(inventory, "inventory_mode")
+			base.Hosts[i].Inventory = inventory
+			base.Hosts[i].Meta.Fields["inventory"] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.inventory"}}
+			for key := range inventory {
+				base.Hosts[i].Meta.Fields["inventory."+key] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "host.get.inventory." + key}}
 			}
 		}
 	}
@@ -403,7 +400,7 @@ func Fetch(ctx context.Context, c *Config, current ...*Snapshot) (*Config, error
 		}
 	}
 	if a.SyncCorrelations {
-		if err := fetchCorrelations(base, call, version); err != nil {
+		if err := fetchCorrelations(ctx, base, client); err != nil {
 			return nil, err
 		}
 	}

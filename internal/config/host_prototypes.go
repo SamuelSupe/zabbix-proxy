@@ -2,6 +2,8 @@ package config
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net"
 	"reflect"
@@ -10,18 +12,26 @@ import (
 )
 
 type HostPrototype struct {
-	SourceID         string            `yaml:"source_id" json:"source_id,omitempty"`
-	ID               string            `yaml:"id" json:"id"`
-	Host             Host              `yaml:"configuration" json:"configuration"`
-	CustomInterfaces bool              `yaml:"custom_interfaces" json:"custom_interfaces"`
-	Discover         *bool             `yaml:"discover" json:"discover,omitempty"`
-	TLS              TLS               `yaml:"-" json:"tls"`
-	Timezone         string            `yaml:"-" json:"timezone"`
-	Templates        []Template        `yaml:"-" json:"template_catalog,omitempty"`
-	Macros           map[string]string `yaml:"-" json:"global_macros,omitempty"`
+	SourceID         string `yaml:"source_id" json:"source_id,omitempty"`
+	ID               string `yaml:"id" json:"id"`
+	Host             Host   `yaml:"configuration" json:"configuration"`
+	CustomInterfaces bool   `yaml:"custom_interfaces" json:"custom_interfaces"`
+	Discover         *bool  `yaml:"discover" json:"discover,omitempty"`
+	TLS              TLS    `yaml:"-" json:"tls"`
+	Timezone         string `yaml:"-" json:"timezone"`
+	// Runtime catalogs are read-only and may be shared by several prototypes.
+	Templates []Template        `yaml:"-" json:"template_catalog,omitempty"`
+	Macros    map[string]string `yaml:"-" json:"global_macros,omitempty"`
 }
 
-func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int, validations *int) error {
+type validatedPrototype struct {
+	descendants int
+	catalog     []Template
+}
+
+const maxHostPrototypeValidations = 1000
+
+func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int, validations *int, runtime bool) error {
 	if depth > 8 {
 		return fmt.Errorf("nested host prototype depth exceeds eight")
 	}
@@ -39,7 +49,7 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 				return err
 			}
 			*validations++
-			if *validations > 1000 {
+			if *validations > maxHostPrototypeValidations {
 				return fmt.Errorf("host prototype validation limit of 1000 exceeded")
 			}
 			prototype := &d.Hosts[j]
@@ -61,8 +71,8 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 			child.Macros = inherited
 			if !prototype.CustomInterfaces {
 				child.Address = owner.Address
-				child.AgentInterfaces = owner.AgentInterfaces
-				child.SNMPInterfaces = owner.SNMPInterfaces
+				child.AgentInterfaces = cloneSlice(owner.AgentInterfaces, (hostClone{metadata: true}).agentInterface)
+				child.SNMPInterfaces = cloneSlice(owner.SNMPInterfaces, (hostClone{metadata: true}).snmpInterface)
 			}
 			child.Allowed = append([]string(nil), owner.Allowed...)
 			child.Transport = owner.Transport
@@ -73,34 +83,9 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 			child.Issuer = owner.Issuer
 			child.Subject = owner.Subject
 			child.SemanticsVersion = owner.SemanticsVersion
-			if err := c.validateTemplateLinks(child); err != nil {
-				return err
-			}
-			expanded, err := c.expandHost(child)
-			if err != nil {
-				return fmt.Errorf("host prototype %s: %w", child.Name, err)
-			}
-			if err = c.resolveSecrets(&expanded, inspect); err != nil {
-				return err
-			}
-			if err = c.prepareHostPrototypes(&expanded, inspect, depth+1, validations); err != nil {
-				return err
-			}
-			catalog, err := c.prototypeCatalog(child, d.Overrides)
+			catalog, err := c.validatePrototype(child, d.Overrides, owner.RegularExpressions, inspect, depth, validations, runtime)
 			if err != nil {
 				return err
-			}
-			for k := range catalog {
-				macros := Host{Name: child.Name, Macros: copyMacros(catalog[k].Macros)}
-				if err = c.resolveSecrets(&macros, inspect); err != nil {
-					return err
-				}
-				catalog[k].Macros = macros.Macros
-				if inspect {
-					if err := c.redactPrototypeDefinitions(catalog[k].Items); err != nil {
-						return err
-					}
-				}
 			}
 			child.Macros = copyMacros(child.Macros)
 			if err = c.resolveSecrets(&child, inspect); err != nil {
@@ -119,7 +104,7 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 			prototype.Templates = catalog
 			prototype.Macros = globals.Macros
 			prototype.TLS = c.TLS
-			prototype.Host.RegularExpressions = expanded.RegularExpressions
+			prototype.Host.RegularExpressions = owner.RegularExpressions
 			prototype.Timezone = owner.Timezone
 		}
 		for i := range d.Prototypes {
@@ -146,7 +131,24 @@ func (c *configPass) redactPrototypeDefinitions(items []Item) error {
 			continue
 		}
 		for i := range d.Hosts {
-			h := &d.Hosts[i].Host
+			p := &d.Hosts[i]
+			h := &p.Host
+			globals := Host{Name: h.Name, Macros: p.Macros}
+			if err := c.resolveSecrets(&globals, true); err != nil {
+				return err
+			}
+			p.Macros = globals.Macros
+			for j := range p.Templates {
+				t := &p.Templates[j]
+				definition := Host{Name: h.Name, Macros: t.Macros}
+				if err := c.resolveSecrets(&definition, true); err != nil {
+					return err
+				}
+				t.Macros = definition.Macros
+				if err := c.redactPrototypeDefinitions(t.Items); err != nil {
+					return err
+				}
+			}
 			if err := c.resolveSecrets(h, true); err != nil {
 				return err
 			}
@@ -159,6 +161,77 @@ func (c *configPass) redactPrototypeDefinitions(items []Item) error {
 		}
 	}
 	return nil
+}
+
+func (c *configPass) validatePrototype(child Host, overrides []DiscoveryOverride, regex map[string][]RegularExpression, inspect bool, depth int, validations *int, runtime bool) ([]Template, error) {
+	var key [32]byte
+	// Without inline objects the linked, immutable templates determine the
+	// subtree. Inline declarations can depend on explicit field provenance.
+	memoize := len(child.Items)+len(child.Triggers)+len(child.apiItems)+len(child.apiTriggers) == 0
+	if memoize {
+		signature, err := json.Marshal(struct {
+			Name, Profile string
+			Templates     []string
+			Macros        map[string]string
+			Overrides     []DiscoveryOverride
+			Depth         int
+			Inspect       bool
+		}{child.Name, child.SemanticsVersion, child.Templates, child.Macros, overrides, depth, inspect})
+		if err != nil {
+			return nil, err
+		}
+		key = sha256.Sum256(signature)
+		if entry, ok := c.prototypes[key]; ok {
+			*validations += entry.descendants
+			if *validations > maxHostPrototypeValidations {
+				return nil, fmt.Errorf("host prototype validation limit of 1000 exceeded")
+			}
+			if runtime {
+				return entry.catalog, nil
+			}
+			return cloneSlice(entry.catalog, (hostClone{}).template), nil
+		}
+	}
+	start := *validations
+	if err := c.validateTemplateLinks(child); err != nil {
+		return nil, err
+	}
+	expanded, err := c.expandHostWithRegex(child, regex, true)
+	if err != nil {
+		return nil, fmt.Errorf("host prototype %s: %w", child.Name, err)
+	}
+	if err := c.resolveSecrets(&expanded, inspect); err != nil {
+		return nil, err
+	}
+	if err := c.prepareHostPrototypes(&expanded, inspect, depth+1, validations, runtime); err != nil {
+		return nil, err
+	}
+	catalog, err := c.prototypeCatalog(child, overrides)
+	if err != nil {
+		return nil, err
+	}
+	for k := range catalog {
+		macros := Host{Name: child.Name, Macros: copyMacros(catalog[k].Macros)}
+		if err := c.resolveSecrets(&macros, inspect); err != nil {
+			return nil, err
+		}
+		catalog[k].Macros = macros.Macros
+		if inspect {
+			if err := c.redactPrototypeDefinitions(catalog[k].Items); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if memoize {
+		if c.prototypes == nil {
+			c.prototypes = make(map[[32]byte]validatedPrototype)
+		}
+		c.prototypes[key] = validatedPrototype{*validations - start, catalog}
+		if !runtime {
+			return cloneSlice(catalog, (hostClone{}).template), nil
+		}
+	}
+	return catalog, nil
 }
 
 func copyMacros(source map[string]string) map[string]string {
@@ -266,7 +339,9 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 		}
 	}
 	clone := hostClone{}
-	host := clone.host(prototype.Host)
+	definition := prototype.Host
+	definition.RegularExpressions = nil
+	host := clone.host(definition)
 	templates := cloneSlice(prototype.Templates, clone.template)
 	expand := func(value string) (string, error) {
 		return ExpandLLD(value, macros, false, prototype.Host.SemanticsVersion)
@@ -321,7 +396,9 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 	enabled := host.Enabled
 	host.Enabled = nil
 	c := &Config{Timezone: prototype.Timezone, TLS: prototype.TLS, Templates: templates, Macros: prototype.Macros, Hosts: []Host{host}, RegularExpressions: prototype.Host.RegularExpressions}
-	snap, err := c.Compile()
+	pass := newConfigPass(context.Background(), c)
+	defer pass.close()
+	snap, err := pass.compile(false)
 	if err != nil {
 		return host, err
 	}
@@ -403,7 +480,7 @@ func (c *Config) PrepareHostPrototypes(owner *Host) error {
 	owner.Items = cloneSlice(owner.Items, (hostClone{metadata: true}).item)
 	p := newConfigPass(context.Background(), c)
 	defer p.close()
-	return p.prepareHostPrototypes(owner, false, 0, &p.validated)
+	return p.prepareHostPrototypes(owner, false, 0, new(int), false)
 }
 
 func expandPrototypeStrings(v reflect.Value, expand func(string) (string, error)) error {
@@ -449,15 +526,13 @@ func expandPrototypeStrings(v reflect.Value, expand func(string) (string, error)
 				return err
 			}
 			k := reflect.ValueOf(name)
-			if out.MapIndex(k).IsValid() || name == "discovery" && key != name {
+			if out.MapIndex(k).IsValid() {
 				return fmt.Errorf("duplicate field after discovery macro expansion")
 			}
 			val := reflect.New(v.Type().Elem()).Elem()
 			val.Set(iter.Value())
-			if key != "discovery" {
-				if err := expandPrototypeStrings(val, expand); err != nil {
-					return err
-				}
+			if err := expandPrototypeStrings(val, expand); err != nil {
+				return err
 			}
 			out.SetMapIndex(k, val)
 		}

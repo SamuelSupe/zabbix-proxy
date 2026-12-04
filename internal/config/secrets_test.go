@@ -221,3 +221,70 @@ func TestInspectionRedactsNestedPrototypeCatalogWithoutSecretIO(t *testing.T) {
 		t.Fatal("inspection modified source configuration")
 	}
 }
+
+func TestCanceledVaultRequestCanRetryWithinPreparation(t *testing.T) {
+	started := make(chan struct{})
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"data":{"data":{"key":"available"}}}`)
+	}))
+	defer server.Close()
+	c := Config{Vault: &Vault{URL: server.URL}, SecretMacros: map[string]SecretReference{"{$X}": {Vault: "app:key"}}}
+	view, finish := c.BeginPreparation(context.Background())
+	defer finish()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	h := Host{Name: "h"}
+	if _, err := view.ExpandHostContext(ctx, h); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	host, err := view.ExpandHost(h)
+	if err != nil || host.Macros["{$X}"] != "available" || calls.Load() != 2 {
+		t.Fatal(host, calls.Load(), err)
+	}
+}
+
+func TestCyberArkRejectsMalformedRelativeURLs(t *testing.T) {
+	for _, tc := range []struct{ prefix, selector string }{
+		{"//other.example/", "account"},
+		{"/api/", "../account"},
+		{"/api/", "%2e%2e/account"},
+		{"/api?", "AppID=proxy#fragment"},
+		{"/api?", "AppID=proxy%0A"},
+		{"/api?", "AppID=proxy\r"},
+	} {
+		c := Config{Vault: &Vault{Provider: "cyberark", URL: "http://127.0.0.1:1", Prefix: tc.prefix},
+			SecretMacros: map[string]SecretReference{"{$X}": {Vault: tc.selector + ":Content"}}}
+		if _, err := c.ExpandHost(Host{Name: "h"}); err == nil || !strings.Contains(err.Error(), "invalid CyberArk query") {
+			t.Errorf("%q %q: %v", tc.prefix, tc.selector, err)
+		}
+	}
+}
+
+func TestRedactPrototypeDefinitionsIncludesNestedCatalogMacros(t *testing.T) {
+	macros := func() map[string]string { return map[string]string{"{$SECRET}": "private"} }
+	secondGeneration := Item{Discovery: &Discovery{Hosts: []HostPrototype{{Host: Host{Macros: macros()}, Macros: macros()}}}}
+	rule := Item{Discovery: &Discovery{Hosts: []HostPrototype{{Macros: macros(), Templates: []Template{
+		{Macros: macros(), Items: []Item{secondGeneration}},
+	}}}}}
+	p := newConfigPass(context.Background(), &Config{})
+	if err := p.redactPrototypeDefinitions([]Item{rule}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(rule)
+	if err != nil || strings.Contains(string(b), "private") || strings.Count(string(b), "<redacted>")+strings.Count(string(b), `\u003credacted\u003e`) != 4 {
+		t.Fatal("nested prototype secrets were not redacted", err)
+	}
+}

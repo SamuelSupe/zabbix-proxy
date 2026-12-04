@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 	"zabbix-proxy/internal/config"
@@ -46,6 +47,23 @@ func TestGlobalCorrelationClosesCrossHostFaultAtomicallyAfterRestart(t *testing.
 		t.Fatal(open, err)
 	}
 	fault := open[0].Fault
+	const oldKey = "trigger:old:t"
+	raw, err := s.State(ctx, oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state triggerState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		t.Fatal(err)
+	}
+	state.ExpressionOK = true
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AcceptCollected(ctx, snap, "old", nil, map[string]string{oldKey: string(encoded)}, ""); err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	e.Close()
 	s, err = store.Open(path, 1000)
@@ -84,6 +102,9 @@ func TestGlobalCorrelationClosesCrossHostFaultAtomicallyAfterRestart(t *testing.
 	again, err := e.Process(ctx, replay)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if raw := again.State[oldKey]; !closedTriggerState(raw) {
+		t.Fatalf("closed correlation state misses the fast path: %s", raw)
 	}
 	if len(again.Outputs) != len(result.Outputs) {
 		t.Fatal(again)

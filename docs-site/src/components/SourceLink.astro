@@ -3,7 +3,7 @@ import { Icon } from '@astrojs/starlight/components';
 import config from 'virtual:starlight/user-config';
 
 const [source] = config.social;
-const label = Astro.locals.starlightRoute.lang === 'zh-CN' ? '源码' : 'Source';
+const label = ({ 'zh-CN': '源码', ja: 'ソースコード' } as Record<string, string>)[Astro.locals.starlightRoute.lang] ?? 'Source';
 ---
 
 <a class="source-link" href={source.href}>

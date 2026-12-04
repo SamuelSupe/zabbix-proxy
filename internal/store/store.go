@@ -110,10 +110,15 @@ type Store struct {
 	replicaSending            chan struct{}
 	replicaMaintenance        chan struct{}
 	replicaCheckpointWanted   bool
+	replicaCompactWanted      bool
 	channels                  map[string]*journalWriter
 	MaxPending                int
 	mu                        sync.Mutex
-	readerLifetime            sync.RWMutex
+	readerPinMu               sync.Mutex
+	readerCond                *sync.Cond
+	readerEpoch               uint64
+	activeReaders             map[uint64]int
+	closeDone                 chan struct{}
 	readerMu                  sync.Mutex
 	readerOrder               list.List
 	readerFiles               map[string]*list.Element
@@ -138,6 +143,7 @@ type Store struct {
 	trendKeys                 map[int64][]trendKey
 	nonTrendState             map[string]struct{}
 	activeSnapshot            *config.Snapshot
+	identityGeneration        uint64
 	computationGeneration     uint64
 }
 
@@ -213,6 +219,8 @@ type deliveryUpdate struct {
 
 // Each transaction is one checksummed WAL record and exactly one durability boundary.
 type transaction struct {
+	historySizes   []uint32
+	snapshotRaw    json.RawMessage
 	EncryptionCopy bool                        `json:",omitempty"`
 	Maintenance    bool                        `json:",omitempty"`
 	Replica        *replicaHead                `json:",omitempty"`
@@ -320,6 +328,13 @@ func openState(path string, max int, replica *ReplicaOptions, migration bool) (*
 			return nil, err
 		}
 	}
+	if s.activeSnapshot == nil && s.data.Snapshots[s.data.Revision] != nil {
+		s.activeSnapshot, err = decodeSnapshot(s.data.Snapshots[s.data.Revision])
+		if err != nil {
+			s.Close()
+			return nil, fmt.Errorf("active snapshot: %w", err)
+		}
+	}
 	s.online = true
 	return s, nil
 }
@@ -339,16 +354,24 @@ func (s *Store) Close() {
 		s.mu.Lock()
 	}
 	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
 		return
 	}
 	s.closed = true
-	s.readerLifetime.Lock()
+	s.closeDone = make(chan struct{})
+	defer close(s.closeDone)
+	epoch := s.advanceReaderEpoch()
+	s.mu.Unlock()
+	s.waitReaders(epoch)
+	s.mu.Lock()
 	for entry := s.readerOrder.Front(); entry != nil; entry = entry.Next() {
 		entry.Value.(*readerHandle).file.Close()
 	}
 	s.readerOrder.Init()
 	s.readerFiles = nil
-	s.readerLifetime.Unlock()
 	for _, channel := range s.channels {
 		if channel.journal != nil {
 			channel.journal.Close()
@@ -393,232 +416,6 @@ func (s *Store) readyRead(ctx context.Context) error {
 	}
 	return nil
 }
-func (s *Store) snapshot(rev int64) (*config.Snapshot, error) {
-	if rev == 0 {
-		rev = s.data.Revision
-	}
-	b, ok := s.data.Snapshots[rev]
-	if !ok {
-		return nil, ErrEmpty
-	}
-	var snap config.Snapshot
-	if err := json.Unmarshal(b, &snap); err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
-func (s *Store) Snapshot(ctx context.Context, rev int64) (*config.Snapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.readyRead(ctx); err != nil {
-		return nil, err
-	}
-	return s.snapshot(rev)
-}
-
-func (s *Store) activeView() (*config.Snapshot, error) {
-	if s.activeSnapshot != nil && s.activeSnapshot.Revision == s.data.Revision {
-		return s.activeSnapshot, nil
-	}
-	snap, err := s.snapshot(0)
-	if err == nil {
-		s.activeSnapshot = snap
-	}
-	return snap, err
-}
-
-// ActiveSnapshotView returns the shared, read-only active configuration.
-// Use Snapshot when a detached copy is needed.
-func (s *Store) ActiveSnapshotView(ctx context.Context) (*config.Snapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.readyRead(ctx); err != nil {
-		return nil, err
-	}
-	return s.activeView()
-}
-
-// AcquireSnapshot pins a shared, read-only revision while a request may enqueue
-// work under it. Release the pin after enqueueing or abandoning the work.
-func (s *Store) AcquireSnapshot(ctx context.Context) (*config.Snapshot, func(), error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.readyRead(ctx); err != nil {
-		return nil, nil, err
-	}
-	snap, err := s.activeView()
-	if err != nil {
-		return nil, nil, err
-	}
-	return snap, s.pinRevision(snap.Revision), nil
-}
-
-// PinRevision lets the poller dispatch a job only if its selected revision is
-// still available. No network collection starts before it owns the pin.
-func (s *Store) PinRevision(ctx context.Context, rev int64) (func(), error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
-		return nil, err
-	}
-	if _, ok := s.data.Snapshots[rev]; !ok {
-		return nil, ErrEmpty
-	}
-	return s.pinRevision(rev), nil
-}
-
-func (s *Store) pinRevision(rev int64) func() {
-	s.snapshotPins[rev]++
-	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.snapshotPins[rev] == 1 {
-			delete(s.snapshotPins, rev)
-			s.evictAdmission(rev)
-		} else {
-			s.snapshotPins[rev]--
-		}
-	}
-}
-func identityKey(host, key string) string {
-	b, _ := json.Marshal([2]string{host, key})
-	return string(b)
-}
-
-func itemIdentityKey(item config.Item) string {
-	if item.HostObjectItem {
-		return "\x00host-object:" + item.Key
-	}
-	if item.OriginalKey != "" {
-		return item.OriginalKey
-	}
-	return item.Key
-}
-func (s *Store) itemID(t *transaction, host, key string) int64 {
-	k := identityKey(host, key)
-	if id := s.data.Identity[k]; id != 0 {
-		return id
-	}
-	if id := t.Identity[k]; id != 0 {
-		return id
-	}
-	if t.Identity == nil {
-		t.Identity = map[string]int64{}
-	}
-	id := s.data.NextItem + int64(len(t.Identity)) + 1
-	t.Identity[k] = id
-	return id
-}
-func (s *Store) Apply(ctx context.Context, snap *config.Snapshot) error {
-	return s.applyConfiguration(ctx, snap, nil)
-}
-
-// ApplyExpected refuses a stale preview without changing IDs or the active graph.
-func (s *Store) ApplyExpected(ctx context.Context, snap *config.Snapshot, revision int64) error {
-	return s.applyConfiguration(ctx, snap, &revision)
-}
-func (s *Store) applyConfiguration(ctx context.Context, snap *config.Snapshot, expected *int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
-		return err
-	}
-	if expected != nil && s.data.Revision != *expected {
-		return fmt.Errorf("configuration changed since preview; regenerate the preview")
-	}
-	old, err := s.snapshot(0)
-	if err != nil && err != ErrEmpty {
-		return err
-	}
-	if old != nil && old.Hash == snap.Hash {
-		a, _ := json.Marshal([]any{old.Sources, old.Origins, old.Dataway})
-		b, _ := json.Marshal([]any{snap.Sources, snap.Origins, snap.Dataway})
-		if string(a) == string(b) {
-			*snap = *old
-			return nil
-		}
-		next := *old
-		next.Sources = snap.Sources
-		next.Origins = snap.Origins
-		next.Dataway = snap.Dataway
-		next.Revision++
-		if err := s.append(ctx, transaction{Snapshot: &next}); err != nil {
-			return err
-		}
-		*snap = next
-		return nil
-	}
-	// Projection is detached; failed writes cannot publish IDs or drop discovery.
-	projected, _, err := config.ProjectConfiguration(old, snap)
-	if err != nil {
-		return err
-	}
-	next := *projected
-	t := transaction{}
-	priorItems := map[string]map[int64]string{}
-	if old != nil {
-		for _, host := range old.Hosts {
-			items := map[int64]string{}
-			for _, item := range host.Items {
-				items[item.ID] = item.Key
-			}
-			priorItems[config.HostIdentity(host)] = items
-		}
-	}
-	for hi := range next.Hosts {
-		h := &next.Hosts[hi]
-		for ii := range h.Items {
-			it := &h.Items[ii]
-			key := itemIdentityKey(*it)
-			_, preserved := priorItems[config.HostIdentity(*h)][it.ID]
-			preserved = preserved && it.ID != 0
-			if preserved {
-				if t.Identity == nil {
-					t.Identity = map[string]int64{}
-				}
-				t.Identity[identityKey(config.HostIdentity(*h), key)] = it.ID
-			} else if old != nil {
-				if t.Identity == nil {
-					t.Identity = map[string]int64{}
-				}
-				it.ID = s.data.NextItem + int64(len(t.Identity)) + 1
-				t.Identity[identityKey(config.HostIdentity(*h), key)] = it.ID
-			} else {
-				it.ID = s.itemID(&t, config.HostIdentity(*h), key)
-			}
-		}
-	}
-	next.Revision = s.data.Revision + 1
-	if old != nil {
-		remaining := map[string]bool{}
-		for _, h := range next.Hosts {
-			for _, tr := range h.Triggers {
-				remaining[config.HostIdentity(h)+":"+tr.ID] = true
-			}
-		}
-		for _, h := range old.Hosts {
-			for _, tr := range h.Triggers {
-				key := config.HostIdentity(h) + ":" + tr.ID
-				if remaining[key] {
-					continue
-				}
-				if t.State == nil {
-					t.State = map[string]*string{}
-				}
-				t.State["trigger:"+key] = nil
-				retired := strconv.FormatInt(s.data.NextInput, 10) + "/" + strconv.FormatInt(next.Revision, 10)
-				t.State["trigger:retired:"+key] = &retired
-			}
-		}
-	}
-	t.Snapshot = &next
-	if err = s.append(ctx, t); err != nil {
-		return err
-	}
-	*snap = next
-	return nil
-}
-
 func (s *Store) apply(t transaction, ref recordRef) {
 	d := &s.data
 	if t.EncryptionCopy {
@@ -646,8 +443,8 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		d.Replica = t.Replica
 	}
 	if t.Snapshot != nil {
-		b, _ := json.Marshal(t.Snapshot)
-		d.Snapshots[t.Snapshot.Revision] = b
+		d.Snapshots[t.Snapshot.Revision] = t.snapshotRaw
+		s.activeSnapshot = t.Snapshot
 		previous := d.Revision
 		d.Revision = t.Snapshot.Revision
 		s.evictAdmission(previous)
@@ -665,6 +462,9 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		} else {
 			d.RetiredRetention[id] = *policy
 		}
+	}
+	if len(t.Identity) != 0 {
+		s.identityGeneration++
 	}
 	for k, id := range t.Identity {
 		if id == 0 {
@@ -746,7 +546,13 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	if !t.HistoryCopy {
 		s.historyCount += int64(len(t.History))
 		for i, v := range t.History {
-			s.addHistory(v.ItemID, historyRef{Ref: valueRef{ref, i}, Clock: v.Clock, NS: v.NS, Bytes: historySampleSize(v)})
+			var size uint32
+			if t.historySizes != nil {
+				size = t.historySizes[i]
+			} else {
+				size = historySampleSize(v)
+			}
+			s.addHistory(v.ItemID, historyRef{Ref: valueRef{ref, i}, Clock: v.Clock, NS: v.NS, Bytes: size})
 		}
 	}
 	for i, v := range t.Outputs {
@@ -762,7 +568,9 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			q = &outputIndex{}
 			s.outboxOrder[v.Category] = q
 		}
-		q.ids = append(q.ids, v.ID)
+		if !q.block(v.Stream, v.ID) {
+			q.ids = append(q.ids, v.ID)
+		}
 		q.pending++
 		if v.ID > d.NextOutput {
 			d.NextOutput = v.ID
@@ -803,7 +611,21 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			d.Hosts[host][k] = v
 		}
 	}
-	var membership map[string][]int64
+	var membership map[*outputIndex]*outputMembership
+	barrierChange := func(q *outputIndex, stream string) *outputMembership {
+		if membership == nil {
+			membership = make(map[*outputIndex]*outputMembership)
+		}
+		change := membership[q]
+		if change == nil {
+			change = &outputMembership{barriers: make(map[string]int64)}
+			membership[q] = change
+		}
+		if _, exists := change.barriers[stream]; !exists && stream != "" {
+			change.barriers[stream] = q.barrier(stream)
+		}
+		return change
+	}
 	for _, u := range t.Updates {
 		v, ok := d.Outbox[u.ID]
 		if !ok {
@@ -814,12 +636,15 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		switch u.Action {
 		case "delivered":
 			if v.Failed {
+				barrierChange(q, v.Stream)
 				q.removeFailed(v.Stream, u.ID)
 				s.failedCount--
 				q.failed--
 			} else {
 				q.pending--
-				q.stale++
+				if !q.removeBlocked(v.Stream, u.ID) {
+					q.stale++
+				}
 			}
 			delete(d.Outbox, u.ID)
 			continue
@@ -829,6 +654,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			v.Error = u.Error
 		case "failed":
 			if !v.Failed {
+				change := barrierChange(q, v.Stream)
+				if !q.removeBlocked(v.Stream, u.ID) {
+					change.refresh = true
+				}
 				q.addFailed(v.Stream, u.ID)
 				s.failedCount++
 				q.failed++
@@ -838,6 +667,9 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			v.Error = u.Error
 		case "replay":
 			if v.Failed {
+				change := barrierChange(q, v.Stream)
+				change.replayed = append(change.replayed, u.ID)
+				change.refresh = true
 				q.removeFailed(v.Stream, u.ID)
 				s.failedCount--
 				q.failed--
@@ -848,16 +680,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 			v.Next = 0
 			v.Error = ""
 		}
-		if v.Failed != d.Outbox[u.ID].Failed {
-			if membership == nil {
-				membership = make(map[string][]int64)
-			}
-			membership[v.Category] = append(membership[v.Category], u.ID)
-		}
 		d.Outbox[u.ID] = v
 	}
-	for category, ids := range membership {
-		s.updateOutputIndex(category, ids)
+	for q, change := range membership {
+		s.updateOutputIndex(q, change)
 	}
 	for id, cutoff := range t.Prune {
 		rows := d.History[id]

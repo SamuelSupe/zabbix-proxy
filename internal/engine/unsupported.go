@@ -2,8 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/native"
@@ -40,8 +38,11 @@ func unsupportedValue(it config.Item, problem string) (value string, discard boo
 			continue
 		}
 		replacement := step.ErrorValue
-		for i := len(groups) - 1; it.SemanticsVersion != "6.0" && i >= 0; i-- {
-			replacement = strings.ReplaceAll(replacement, "\\"+strconv.Itoa(i), groups[i])
+		if it.SemanticsVersion != "6.0" {
+			replacement, err = config.RegexOutputChecked(replacement, groups)
+			if err != nil {
+				return "", false, "", err
+			}
 		}
 		switch step.OnFail {
 		case "value":

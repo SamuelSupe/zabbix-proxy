@@ -6,9 +6,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
-var locations sync.Map
+var locations = struct {
+	sync.RWMutex
+	zones map[string]*time.Location
+}{zones: make(map[string]*time.Location)}
 
 // LoadLocation returns the configured server zone. An empty zone defaults to UTC.
 func LoadLocation(zone string) (*time.Location, error) {
@@ -18,15 +22,30 @@ func LoadLocation(zone string) (*time.Location, error) {
 	case "Local":
 		return time.Local, nil
 	}
-	if loc, ok := locations.Load(zone); ok {
-		return loc.(*time.Location), nil
+	if zone != strings.TrimSpace(zone) || strings.IndexFunc(zone, unicode.IsControl) >= 0 ||
+		strings.Contains(zone, "/.") || strings.HasPrefix(zone, "./") || strings.Contains(zone, "//") ||
+		strings.HasPrefix(zone, "/") || strings.HasSuffix(zone, "/") {
+		return nil, fmt.Errorf("invalid timezone name")
+	}
+	locations.RLock()
+	loc := locations.zones[zone]
+	locations.RUnlock()
+	if loc != nil {
+		return loc, nil
 	}
 	loc, err := time.LoadLocation(zone)
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := locations.LoadOrStore(zone, loc)
-	return actual.(*time.Location), nil
+	locations.Lock()
+	defer locations.Unlock()
+	if cached := locations.zones[zone]; cached != nil {
+		return cached, nil
+	}
+	if len(locations.zones) < 1024 {
+		locations.zones[zone] = loc
+	}
+	return loc, nil
 }
 
 func formatMacroTime(value string, args []string) (string, error) {

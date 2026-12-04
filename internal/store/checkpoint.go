@@ -14,16 +14,87 @@ import (
 
 const chunkedCheckpointMagic = "ZPC1"
 
+const checkpointChunkBytes = 1 << 20
+
+// A nil Maps field identifies ZPC1 roots written before the shared maps
+// were split into frames. Those roots still carry the maps in Data.
 type checkpointRoot struct {
 	Data        diskState
 	HistoryRows int64
 	StateKeys   int
+	Maps        *checkpointMapCounts `json:",omitempty"`
+}
+
+type checkpointMapCounts struct {
+	Outbox, Inbox, Snapshots, Identity, AgentReceipts int
 }
 
 type checkpointChunk struct {
-	Item    int64             `json:",omitempty"`
-	History []historyRef      `json:",omitempty"`
-	State   map[string]string `json:",omitempty"`
+	Item          int64                     `json:",omitempty"`
+	History       []historyRef              `json:",omitempty"`
+	State         map[string]string         `json:",omitempty"`
+	Outbox        map[int64]delivery        `json:",omitempty"`
+	Inbox         map[int64]valueRef        `json:",omitempty"`
+	Snapshots     map[int64]json.RawMessage `json:",omitempty"`
+	Identity      map[string]int64          `json:",omitempty"`
+	AgentReceipts map[string]receiptIDs     `json:",omitempty"`
+}
+
+func stateCheckpointSize(key, value string) int { return 8 + 6*(len(key)+len(value)) }
+func outboxCheckpointSize(_ int64, v delivery) int {
+	return 384 + 6*(len(v.Category)+len(v.Stream)+len(v.Error)+len(v.Ref.Record.Channel))
+}
+func inboxCheckpointSize(_ int64, v valueRef) int           { return 224 + 6*len(v.Record.Channel) }
+func snapshotCheckpointSize(_ int64, v json.RawMessage) int { return 32 + len(v) }
+func identityCheckpointSize(k string, _ int64) int          { return 32 + 6*len(k) }
+func receiptCheckpointSize(k string, v receiptIDs) int      { return 8 + 6*len(k) + 45*len(v) }
+
+func checkpointMapLarge[K comparable, V any](values map[K]V, size func(K, V) int) bool {
+	if len(values) > 4096 {
+		return true
+	}
+	bytes := 0
+	for k, v := range values {
+		bytes += size(k, v)
+		if bytes >= checkpointChunkBytes {
+			return true
+		}
+	}
+	return false
+}
+
+func writeCheckpointMap[K comparable, V any](values map[K]V, size func(K, V) int, write func(map[K]V) error) error {
+	if len(values) == 0 {
+		return nil
+	}
+	chunk := make(map[K]V, min(512, len(values)))
+	bytes := 0
+	for k, v := range values {
+		entry := size(k, v)
+		if len(chunk) != 0 && (len(chunk) >= 512 || bytes+entry > checkpointChunkBytes) {
+			if err := write(chunk); err != nil {
+				return err
+			}
+			clear(chunk)
+			bytes = 0
+		}
+		chunk[k] = v
+		bytes += entry
+	}
+	return write(chunk)
+}
+
+func mergeCheckpointMap[K comparable, V any](target, chunk map[K]V, limit int) error {
+	if target == nil || len(chunk) > limit-len(target) {
+		return fmt.Errorf("unexpected checkpoint map entries")
+	}
+	for k, v := range chunk {
+		if _, exists := target[k]; exists {
+			return fmt.Errorf("duplicate checkpoint map key")
+		}
+		target[k] = v
+	}
+	return nil
 }
 
 // The captured history slices can be read while in-order samples append beyond
@@ -77,7 +148,7 @@ func freezeState(d diskState) diskState {
 
 // WALs are sealed before capture. Only segments covered by this durable index
 // may be reclaimed; newer transactions replay from the following segments.
-func (s *Store) publishCheckpoint(data diskState) error {
+func (s *Store) publishCheckpoint(data diskState, epoch uint64) error {
 	dir := s.dir
 	name := filepath.Join(dir, "checkpoint.tmp")
 	f, e := os.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
@@ -120,11 +191,11 @@ func (s *Store) publishCheckpoint(data diskState) error {
 			mark(r.Ref.Record)
 		}
 	}
-	if err := s.reclaim(&s.journalWriter, live[""], data.Sequence); err != nil {
+	if err := s.reclaim(&s.journalWriter, live[""], data.Sequence, epoch); err != nil {
 		return err
 	}
 	for cat, seq := range data.ChannelSequences {
-		if err := s.reclaim(s.channels[cat], live[cat], seq); err != nil {
+		if err := s.reclaim(s.channels[cat], live[cat], seq, epoch); err != nil {
 			return err
 		}
 	}
@@ -152,14 +223,21 @@ func (s *Store) writeCheckpoint(f *os.File, data diskState) error {
 	for _, history := range data.History {
 		rows += int64(len(history))
 	}
-	if rows <= 8192 && len(data.State) <= 4096 {
+	if rows <= 8192 && !checkpointMapLarge(data.State, stateCheckpointSize) &&
+		!checkpointMapLarge(data.Outbox, outboxCheckpointSize) && !checkpointMapLarge(data.Inbox, inboxCheckpointSize) &&
+		!checkpointMapLarge(data.Snapshots, snapshotCheckpointSize) && !checkpointMapLarge(data.Identity, identityCheckpointSize) &&
+		!checkpointMapLarge(data.AgentReceipts, receiptCheckpointSize) {
 		return write("checkpoint", data)
 	}
 	if _, err := io.WriteString(f, chunkedCheckpointMagic); err != nil {
 		return err
 	}
-	root := checkpointRoot{Data: data, HistoryRows: rows, StateKeys: len(data.State)}
+	root := checkpointRoot{Data: data, HistoryRows: rows, StateKeys: len(data.State), Maps: &checkpointMapCounts{
+		Outbox: len(data.Outbox), Inbox: len(data.Inbox), Snapshots: len(data.Snapshots),
+		Identity: len(data.Identity), AgentReceipts: len(data.AgentReceipts),
+	}}
 	root.Data.History, root.Data.State = nil, nil
+	root.Data.Outbox, root.Data.Inbox, root.Data.Snapshots, root.Data.Identity, root.Data.AgentReceipts = nil, nil, nil, nil, nil
 	if err := write("checkpoint:root", root); err != nil {
 		return err
 	}
@@ -175,23 +253,34 @@ func (s *Store) writeCheckpoint(f *os.File, data diskState) error {
 			}
 		}
 	}
-	state := make(map[string]string, 512)
-	size := 0
-	for key, value := range data.State {
-		state[key] = value
-		size += len(key) + len(value)
-		if len(state) >= 512 || size >= 1<<20 {
-			if err := writeChunk(checkpointChunk{State: state}); err != nil {
-				return err
-			}
-			clear(state)
-			size = 0
-		}
+	if err := writeCheckpointMap(data.State, stateCheckpointSize, func(m map[string]string) error {
+		return writeChunk(checkpointChunk{State: m})
+	}); err != nil {
+		return err
 	}
-	if len(state) != 0 {
-		return writeChunk(checkpointChunk{State: state})
+	if err := writeCheckpointMap(data.Outbox, outboxCheckpointSize, func(m map[int64]delivery) error {
+		return writeChunk(checkpointChunk{Outbox: m})
+	}); err != nil {
+		return err
 	}
-	return nil
+	if err := writeCheckpointMap(data.Inbox, inboxCheckpointSize, func(m map[int64]valueRef) error {
+		return writeChunk(checkpointChunk{Inbox: m})
+	}); err != nil {
+		return err
+	}
+	if err := writeCheckpointMap(data.Snapshots, snapshotCheckpointSize, func(m map[int64]json.RawMessage) error {
+		return writeChunk(checkpointChunk{Snapshots: m})
+	}); err != nil {
+		return err
+	}
+	if err := writeCheckpointMap(data.Identity, identityCheckpointSize, func(m map[string]int64) error {
+		return writeChunk(checkpointChunk{Identity: m})
+	}); err != nil {
+		return err
+	}
+	return writeCheckpointMap(data.AgentReceipts, receiptCheckpointSize, func(m map[string]receiptIDs) error {
+		return writeChunk(checkpointChunk{AgentReceipts: m})
+	})
 }
 
 func (s *Store) loadCheckpoint(f *os.File) (uint64, error) {
@@ -245,27 +334,64 @@ func (s *Store) loadCheckpoint(f *os.File) (uint64, error) {
 	d := root.Data
 	d.History = make(map[int64][]historyRef)
 	d.State = make(map[string]string)
+	counts := root.Maps
+	if counts != nil {
+		if d.Outbox != nil || d.Inbox != nil || d.Snapshots != nil || d.Identity != nil || d.AgentReceipts != nil ||
+			min(counts.Outbox, counts.Inbox, counts.Snapshots, counts.Identity, counts.AgentReceipts) < 0 {
+			return 0, fmt.Errorf("invalid checkpoint map counts")
+		}
+		d.Outbox = make(map[int64]delivery)
+		d.Inbox = make(map[int64]valueRef)
+		d.Snapshots = make(map[int64]json.RawMessage)
+		d.Identity = make(map[string]int64)
+		d.AgentReceipts = make(map[string]receiptIDs)
+	}
 	rows := int64(0)
 	for index := 1; offset < info.Size(); index++ {
 		var chunk checkpointChunk
 		if err := read("checkpoint:"+strconv.Itoa(index), &chunk); err != nil {
 			return 0, err
 		}
-		if len(chunk.History) != 0 && len(chunk.State) == 0 && chunk.Item > 0 {
-			d.History[chunk.Item] = append(d.History[chunk.Item], chunk.History...)
-			rows += int64(len(chunk.History))
-		} else if len(chunk.State) != 0 && len(chunk.History) == 0 && chunk.Item == 0 {
-			for key, value := range chunk.State {
-				if _, exists := d.State[key]; exists {
-					return 0, fmt.Errorf("duplicate state key in checkpoint chunks")
-				}
-				d.State[key] = value
+		sections := 0
+		for _, present := range [...]bool{len(chunk.History) != 0, len(chunk.State) != 0, len(chunk.Outbox) != 0,
+			len(chunk.Inbox) != 0, len(chunk.Snapshots) != 0, len(chunk.Identity) != 0, len(chunk.AgentReceipts) != 0} {
+			if present {
+				sections++
 			}
-		} else {
+		}
+		if sections != 1 || (chunk.Item > 0) != (len(chunk.History) != 0) || chunk.Item < 0 {
 			return 0, fmt.Errorf("invalid checkpoint chunk")
 		}
+		var err error
+		switch {
+		case len(chunk.History) != 0:
+			d.History[chunk.Item] = append(d.History[chunk.Item], chunk.History...)
+			rows += int64(len(chunk.History))
+			if rows > root.HistoryRows {
+				return 0, fmt.Errorf("unexpected checkpoint history rows")
+			}
+		case len(chunk.State) != 0:
+			err = mergeCheckpointMap(d.State, chunk.State, root.StateKeys)
+		case counts == nil:
+			return 0, fmt.Errorf("unexpected checkpoint map chunk")
+		case len(chunk.Outbox) != 0:
+			err = mergeCheckpointMap(d.Outbox, chunk.Outbox, counts.Outbox)
+		case len(chunk.Inbox) != 0:
+			err = mergeCheckpointMap(d.Inbox, chunk.Inbox, counts.Inbox)
+		case len(chunk.Snapshots) != 0:
+			err = mergeCheckpointMap(d.Snapshots, chunk.Snapshots, counts.Snapshots)
+		case len(chunk.Identity) != 0:
+			err = mergeCheckpointMap(d.Identity, chunk.Identity, counts.Identity)
+		case len(chunk.AgentReceipts) != 0:
+			err = mergeCheckpointMap(d.AgentReceipts, chunk.AgentReceipts, counts.AgentReceipts)
+		}
+		if err != nil {
+			return 0, err
+		}
 	}
-	if rows != root.HistoryRows || len(d.State) != root.StateKeys {
+	if rows != root.HistoryRows || len(d.State) != root.StateKeys || counts != nil && *counts != (checkpointMapCounts{
+		len(d.Outbox), len(d.Inbox), len(d.Snapshots), len(d.Identity), len(d.AgentReceipts),
+	}) {
 		return 0, fmt.Errorf("incomplete checkpoint chunks")
 	}
 	s.data = d
@@ -284,16 +410,22 @@ func (s *Store) checkpoint() error {
 	if err := s.sealCheckpoint(); err != nil {
 		return err
 	}
-	if err := s.publishCheckpoint(s.data); err != nil {
+	if err := s.publishCheckpoint(s.data, s.advanceReaderEpoch()); err != nil {
 		return err
 	}
 	s.published(s.data)
-	s.bytesSinceCheckpoint = 0
-	for _, channel := range s.channels {
-		channel.bytesSinceCheckpoint = 0
-	}
+	s.resetCheckpointCadence()
 	return nil
 }
+func (s *Store) resetCheckpointCadence() {
+	s.recordsSinceCheckpoint.Store(0)
+	s.bytesSinceCheckpoint.Store(0)
+	for _, w := range s.channels {
+		w.recordsSinceCheckpoint.Store(0)
+		w.bytesSinceCheckpoint.Store(0)
+	}
+}
+
 func (s *Store) startCheckpoint() error {
 	if s.checkpointDone != nil {
 		return nil
@@ -303,21 +435,22 @@ func (s *Store) startCheckpoint() error {
 		return err
 	}
 	data := freezeState(s.data)
+	epoch := s.advanceReaderEpoch()
 	s.checkpointHistory = data.History
 	done := make(chan struct{})
 	s.checkpointDone = done
-	s.bytesSinceCheckpoint = 0
-	for _, w := range s.channels {
-		w.bytesSinceCheckpoint = 0
-	}
+	s.resetCheckpointCadence()
 	go func() {
-		err := s.publishCheckpoint(data)
+		err := s.publishCheckpoint(data, epoch)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if err != nil {
 			s.fault = err
 		} else {
 			s.published(data)
+			// Writes during publication are still replayable. Give the next
+			// automatic checkpoint a fresh window to avoid continuous captures.
+			s.resetCheckpointCadence()
 		}
 		s.checkpointHistory = nil
 		s.checkpointDone = nil

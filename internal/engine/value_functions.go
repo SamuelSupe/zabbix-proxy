@@ -137,17 +137,20 @@ func evaluateValueFunction(name string, values []val) val {
 		if count.n < 0 || count.n != math.Trunc(count.n) || count.n > 1<<20 {
 			return val{}
 		}
-		text := []rune(valueString(values[0]))
+		text := valueString(values[0])
 		n := int(count.n)
-		if n > len(text) {
-			n = len(text)
-		}
 		if name == "left" {
-			text = text[:n]
-		} else {
-			text = text[len(text)-n:]
+			return boundedRuneText(runePrefix(text, n), "", "")
 		}
-		return val{s: string(text), str: true, known: true}
+		start := len(text)
+		for range n {
+			if start == 0 || len(text)-start > maxStringFunctionBytes {
+				break
+			}
+			_, size := utf8.DecodeLastRuneInString(text[:start])
+			start -= size
+		}
+		return boundedRuneText(text[start:], "", "")
 	}
 	numbers := make([]float64, len(values))
 	for i, value := range values {

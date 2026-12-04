@@ -1,35 +1,35 @@
 ---
-title: 存储与恢复
-description: 了解本地 WAL 的提交语义、完整备份、状态加密和升级恢复。
+title: Storage & recovery
+description: Understand WAL commits, complete backups, state encryption, and recovery across upgrades.
 ---
 
-网关使用独占写入、带校验的分段 WAL。主 WAL 保存接收、配置快照和计算状态，四个 `outbox` 子目录分别保存对应类别的输出。本地磁盘需覆盖输入、历史、趋势、积压和失败队列，`max_pending` 只限制接入记录数。
+The gateway uses a segmented, checksummed WAL with an exclusive writer. The main WAL stores admission, configuration snapshots, and computation state. Four `outbox` directories store category-specific outputs. Local disks must accommodate input, history, trends, backlog, and failures. `max_pending` limits admitted records.
 
-## 提交与恢复
+## Commit and recover
 
-| 阶段 | 持久化内容 |
+| Stage | Durable data |
 | --- | --- |
-| 接收 | 样本、配置修订、去重记录和日志游标先提交，再确认 Agent。 |
-| 计算 | 先同步输出准备记录，再由主事务原子发布引用、历史和计算状态。 |
-| 投递 | DataWay 确认后提交对应通道的出队状态。 |
+| Admission | Samples, configuration revision, deduplication records, and log cursors are committed before agent acknowledgment. |
+| Computation | Output preparations are synced first. The main transaction atomically publishes their references, history, and computation state. |
+| Delivery | The gateway commits the appropriate outbox removal after DataWay acknowledgment. |
 
-重启先读检查点，再重放后续事务。仅最后一段的未完整尾帧可截断。校验失败、序号断裂或引用段缺失会阻止启动或冻结写入。检查日志并保全状态；不要手工删除引用段。恢复之后仍应检查待投递积压。
+On restart, the gateway loads its checkpoint and replays later transactions. Only an incomplete frame at the end of the last segment can be truncated. A bad checksum, sequence gap, or missing referenced segment prevents startup or freezes writes. Check the logs and preserve the files. After recovery, check the remaining delivery backlog.
 
-## 备份和版本
+## Backups and versions
 
-停止写入后复制完整 `state_dir`，包括 `checkpoint`、主 WAL 和四个输出目录。备份主配置、导入、凭据和对应二进制；恢复使用匹配的一组。当前源码使用 v28 检查点，旧二进制无法读取升级后的状态。离线 `status` 可触发旧检查点升级，检查历史备份前先保留原件。早期 SQLite 和官方 Zabbix Proxy 数据库需在原系统处理。
+Stop writes and copy the whole `state_dir`, including the checkpoint, main WAL segments, and four output directories. Back up the main configuration, imports, credentials, and matching binary. Restore a matching set. The current source uses v28 checkpoints, which older binaries cannot read. Offline `status` can upgrade an old checkpoint, so preserve the original before inspecting a historical backup. Drain or recover early SQLite and official Zabbix Proxy databases using their original software.
 
-## 状态加密
+## State encryption
 
-外部环境、文件或 Vault 秘密宏需要设置 `ZABBIX_PROXY_STATE_KEY_FILE`，文件包含十六进制编码的 32 字节密钥，权限 0600 或 0400。文件放在状态目录外，仅服务账号可读。同一主备域使用同一把密钥。密钥丢失会导致加密状态无法恢复。
+External secret macros from environment, files, or Vault require `ZABBIX_PROXY_STATE_KEY_FILE`. The file contains a 32-byte hex-encoded key with mode 0600 or 0400. Keep it outside the state directory, readable by the service user. Both replicas of a domain require the same key. Losing it makes encrypted state unrecoverable.
 
-对已有状态先停写并完整备份，再离线迁移。主备需分别迁移本地目录。
+Stop writes and take a full backup before migrating existing state offline. Migrate each replica's local directory separately.
 
 ```sh
 ZABBIX_PROXY_STATE_KEY_FILE=/path/to/state.key \
   zabbix-proxy encrypt-state -state-dir /path/to/state
 ```
 
-迁移中断后可用同一密钥重试。完成后用同一环境变量启动并检查就绪。历史未加密备份应按凭据管理。
+An interrupted migration can be retried with the same key. Start the service with that environment variable and verify readiness. Treat unencrypted historical backups as credential material.
 
-[WAL 格式、保留策略与故障验证](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/blob/main/docs/storage.md)
+[WAL format, retention, and fault validation](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/storage.md)

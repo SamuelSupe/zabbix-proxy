@@ -45,7 +45,14 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 	if revision == s.data.Revision {
 		snap, err = s.activeView()
 	} else {
-		snap, err = s.snapshot(revision)
+		raw := s.data.Snapshots[revision]
+		err = s.outsideWriteLock(func() error {
+			snap, err = decodeSnapshot(raw)
+			return err
+		})
+		if _, exists := s.data.Snapshots[revision]; !exists {
+			return nil, ErrEmpty
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -119,6 +126,7 @@ type outputIndex struct {
 	ids             []int64
 	head, stale     int
 	failedStreams   map[string][]int64
+	blocked         map[string]map[int64]struct{}
 }
 
 func (q *outputIndex) addFailed(stream string, id int64) {
@@ -151,19 +159,75 @@ func (q *outputIndex) removeFailed(stream string, id int64) {
 	}
 }
 
-// Change index membership once per delivery transaction, preserving ID order.
-func (s *Store) updateOutputIndex(category string, changed []int64) {
-	q := s.outboxOrder[category]
-	active := q.ids[q.head:]
-	restored := changed[:0]
-	for _, id := range changed {
-		if v, ok := s.data.Outbox[id]; ok && !v.Failed {
+func (q *outputIndex) barrier(stream string) int64 {
+	if ids := q.failedStreams[stream]; len(ids) != 0 {
+		return ids[0]
+	}
+	return 0
+}
+
+func (q *outputIndex) block(stream string, id int64) bool {
+	barrier := q.barrier(stream)
+	if barrier == 0 || id <= barrier {
+		return false
+	}
+	if q.blocked == nil {
+		q.blocked = make(map[string]map[int64]struct{})
+	}
+	if q.blocked[stream] == nil {
+		q.blocked[stream] = make(map[int64]struct{})
+	}
+	q.blocked[stream][id] = struct{}{}
+	return true
+}
+
+func (q *outputIndex) removeBlocked(stream string, id int64) bool {
+	ids := q.blocked[stream]
+	if _, ok := ids[id]; !ok {
+		return false
+	}
+	delete(ids, id)
+	if len(ids) == 0 {
+		delete(q.blocked, stream)
+	}
+	return true
+}
+
+type outputMembership struct {
+	barriers map[string]int64
+	replayed []int64
+	refresh  bool
+}
+
+// Reclassify only streams whose first failure changed. Healthy deliveries use
+// the normal stale-prefix path and never touch a quarantined stream's backlog.
+func (s *Store) updateOutputIndex(q *outputIndex, change *outputMembership) {
+	restored := change.replayed[:0]
+	for _, id := range change.replayed {
+		if v, ok := s.data.Outbox[id]; ok && !v.Failed && !q.block(v.Stream, id) {
 			restored = append(restored, id)
 		}
 	}
-	active = slices.DeleteFunc(active, func(id int64) bool {
+	for stream, before := range change.barriers {
+		after := q.barrier(stream)
+		switch {
+		case after != 0 && (before == 0 || after < before):
+			change.refresh = true
+		case before != 0 && (after == 0 || after > before):
+			for id := range q.blocked[stream] {
+				if after == 0 || id <= after {
+					restored = append(restored, id)
+					q.removeBlocked(stream, id)
+				}
+			}
+		}
+	}
+	if !change.refresh && len(restored) == 0 {
+		return
+	}
+	active := slices.DeleteFunc(q.ids[q.head:], func(id int64) bool {
 		v, ok := s.data.Outbox[id]
-		return !ok || v.Failed
+		return !ok || v.Failed || q.block(v.Stream, id)
 	})
 	if len(restored) != 0 {
 		active = append(active, restored...)
@@ -207,8 +271,12 @@ func (s *Store) rebuildIndexes() {
 			s.failedCount++
 			q.failed++
 		} else {
-			q.ids = append(q.ids, id)
 			q.pending++
+		}
+	}
+	for id, v := range s.data.Outbox {
+		if q := s.outboxOrder[v.Category]; !v.Failed && !q.block(v.Stream, id) {
+			q.ids = append(q.ids, id)
 		}
 	}
 	for _, q := range s.outboxOrder {
@@ -265,7 +333,7 @@ func (s *Store) outputIDs(category string) []int64 {
 		q.stale = 0
 		return nil
 	}
-	// An earlier blocked stream can remain pending while later streams deliver.
+	// Reserved or backed-off records can remain pending while later streams deliver.
 	// Compact those holes as well as the normal consumed prefix, keeping index memory
 	// proportional to remaining records instead of the lifetime delivery count.
 	if q.stale >= 4096 && q.stale*2 >= len(q.ids)-q.head {

@@ -1,31 +1,31 @@
 ---
-title: CLI 参考
-description: 查阅运行、配置检查、预览、队列、告警和发现管理命令。
+title: CLI reference
+description: Look up run, configuration inspection, preview, queue, problem, and discovery commands.
 ---
 
-运行普通命令时显式指定配置：`zabbix-proxy COMMAND -config /etc/zabbix-proxy/proxy.yaml`。以下标志按命令使用。状态目录的 Unix 套接字 `control.sock` 权限为 0600。在线操作应由有权限访问套接字的本地账户执行。
+For commands taking configuration, use `zabbix-proxy COMMAND -config /etc/zabbix-proxy/proxy.yaml`. The flags below belong to their respective commands. The Unix control socket `control.sock` has mode 0600. Use a local account with access for online operations.
 
-## 运行与配置
+## Run and configure
 
-| 命令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `version` | 显示版本、系统、架构、构建提交。 |
-| `run` / `run-cluster` | 启动独立模式 / 读取集群 YAML 启动节点。 |
-| `check-config` | 检查候选可否运行。 |
-| `compatibility-report` | 输出迁移诊断，支持 `-format json\|text`，缺省 JSON。 |
-| `inspect-config` | 检查候选的字段来源；`-active -state-dir DIR` 查看运行中的活动快照。 |
-| `preview-config` | 输出影响、阻断原因和 `plan_hash`。离线基线通过 `-against FILE` 指定。 |
-| `reload-config` | 通过运行实例应用配置，可用 `-expected-hash HASH` 要求精确计划。 |
+| `version` | Print version, operating system, architecture, and build revision. |
+| `run` / `run-cluster` | Start a standalone gateway or a cluster node using cluster YAML. |
+| `check-config` | Check whether a candidate can run. |
+| `compatibility-report` | Print migration diagnostics. Use `-format json\|text` (JSON by default). |
+| `inspect-config` | Inspect candidate provenance. Use `-active -state-dir DIR` for the live active snapshot. |
+| `preview-config` | Show impacts, blockers, and `plan_hash`. Use `-against FILE` for a file baseline offline. |
+| `reload-config` | Apply via the live instance. Use `-expected-hash HASH` to require the exact plan. |
 
-## 队列、告警与发现
+## Manage queues, problems, and discovery
 
-| 命令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `status` | 查看积压、失败和配置状态。 |
-| `replay-failed` | 把失败队列重新入队。 |
-| `problems` | 列出开放问题，需服务在线。 |
-| `close-problem -host HOST -trigger ID -fault FAULT` | 使用 `df_fault_id` 关闭允许手动关闭的指定问题，需服务在线。 |
-| `set-discovered-state -host HOST -item KEY -enabled false` | 调整已发现检查项的启停。可改用 `-trigger ID` 指定已发现 Trigger；仅传一种对象。需服务在线。 |
-| `encrypt-state -state-dir DIR` | 用环境变量指定的密钥离线迁移，见 [存储与恢复](../storage/)。 |
+| `status` | Inspect backlog, failures, and configuration status. |
+| `replay-failed` | Requeue failed data. |
+| `problems` | List open problems. Requires a live service. |
+| `close-problem -host HOST -trigger ID -fault FAULT` | Close a specific manually closable problem by `df_fault_id`. Requires a live service. |
+| `set-discovered-state -host HOST -item KEY -enabled false` | Set the state of a discovered item. Use `-trigger ID` instead for a discovered trigger. Specify one resource and run against a live service. |
+| `encrypt-state -state-dir DIR` | Migrate offline using the configured state key. See [Storage & recovery](../storage/). |
 
-`status` 与 `replay-failed` 优先使用在线套接字，离线需要取得独占写锁。它们也可直接传 `-state-dir`，例如配置文件无法解析时。存储升级可能发生在离线打开期间。
+`status` and `replay-failed` prefer the live socket and use the exclusive writer lock offline. Both take `-state-dir` directly if needed, for example when YAML cannot be parsed. Offline opens can upgrade storage format.

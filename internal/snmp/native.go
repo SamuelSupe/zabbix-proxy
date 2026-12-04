@@ -79,6 +79,8 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"math"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -164,9 +166,16 @@ var standardOIDs = map[string]string{
 }
 
 func ResolveOID(name string) (string, error) {
+	return resolveOID(name, true)
+}
+
+func resolveOID(name string, lookupMIB bool) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 4096 || strings.ContainsRune(name, '\x00') {
 		return "", fmt.Errorf("invalid SNMP OID")
+	}
+	if value, ok := numericOID(name); ok {
+		return value, nil
 	}
 	label := name
 	module := ""
@@ -181,9 +190,19 @@ func ResolveOID(name string) (string, error) {
 		if suffix != "" {
 			name += "." + suffix
 		}
+		if value, ok := numericOID(name); ok {
+			return value, nil
+		}
 	}
-	if value, ok := numericOID(name); ok {
-		return value, nil
+	if !lookupMIB {
+		// Net-SNMP still parses quoted indexes on numeric roots without MIBs.
+		root, _, quoted := strings.Cut(name, ".\"")
+		if !quoted {
+			root, _, quoted = strings.Cut(name, ".'")
+		}
+		if _, ok := numericOID(root); !quoted || !ok {
+			return "", errUnresolvedOID
+		}
 	}
 	if value, ok := symbolicOIDs.get(name); ok {
 		if value == "" {
@@ -209,6 +228,9 @@ func ResolveOID(name string) (string, error) {
 
 func numericOID(name string) (string, bool) {
 	remaining := strings.TrimPrefix(name, ".")
+	if len(remaining) == 0 || remaining[0] < '0' || remaining[0] > '9' {
+		return "", false
+	}
 	var out strings.Builder
 	for count := 1; ; count++ {
 		arc, tail, more := strings.Cut(remaining, ".")
@@ -216,16 +238,40 @@ func numericOID(name string) (string, bool) {
 		if err != nil || count > 128 {
 			return "", false
 		}
-		out.WriteByte('.')
-		out.WriteString(strconv.FormatUint(value, 10))
+		if out.Cap() == 0 && len(arc) > 1 && arc[0] == '0' {
+			out.Grow(len(name) + 1)
+			if name[0] != '.' && count > 1 {
+				out.WriteByte('.')
+			}
+			prefixLen := len(name) - len(remaining)
+			if prefixLen > 0 {
+				out.WriteString(name[:prefixLen-1])
+			}
+		}
+		if out.Cap() != 0 {
+			out.WriteByte('.')
+			var digits [10]byte
+			out.Write(strconv.AppendUint(digits[:0], value, 10))
+		}
 		if !more {
-			return out.String(), true
+			switch {
+			case out.Cap() != 0:
+				return out.String(), true
+			case name[0] == '.':
+				return name, true
+			default:
+				return "." + name, true
+			}
 		}
 		remaining = tail
 	}
 }
 
 func FormatPDU(p gosnmp.SnmpPDU, whole bool) (string, error) {
+	return formatPDU(p, whole, !mibsEnabled)
+}
+
+func formatPDU(p gosnmp.SnmpPDU, whole, fast bool) (string, error) {
 	name, err := ResolveOID(p.Name)
 	if err != nil {
 		return "", err
@@ -255,6 +301,11 @@ func FormatPDU(p gosnmp.SnmpPDU, whole bool) (string, error) {
 	case nil:
 	default:
 		return "", fmt.Errorf("unsupported SNMP value representation")
+	}
+	if fast {
+		if text, ok := formatNumericPDU(name, p.Type, raw, integer, real, whole); ok {
+			return text, nil
+		}
 	}
 	if p.Type == gosnmp.IPAddress {
 		ip := strings.Split(string(raw), ".")
@@ -295,4 +346,98 @@ func FormatPDU(p gosnmp.SnmpPDU, whole bool) (string, error) {
 		}
 	}
 	return formatted, nil
+}
+
+// formatNumericPDU matches the default Net-SNMP rendering for numeric walks.
+// The native formatter handles MIB display hints and uncommon representations.
+func formatNumericPDU(name string, kind gosnmp.Asn1BER, raw []byte, number uint64, real float64, whole bool) (string, bool) {
+	prefix := ""
+	if whole {
+		prefix = name + " = "
+	}
+	switch kind {
+	case gosnmp.Integer:
+		value := int64(number)
+		if value > math.MaxUint32 {
+			value = int64(uint32(value))
+		}
+		return prefix + "INTEGER: " + strconv.FormatInt(value, 10), true
+	case gosnmp.Gauge32:
+		return prefix + "Gauge32: " + strconv.FormatUint(uint64(uint32(number)), 10), true
+	case gosnmp.Counter32:
+		return prefix + "Counter32: " + strconv.FormatUint(uint64(uint32(number)), 10), true
+	case gosnmp.Counter64:
+		return prefix + "Counter64: " + strconv.FormatUint(number, 10), true
+	case gosnmp.TimeTicks, gosnmp.Uinteger32:
+		if int64(number) > math.MaxUint32 {
+			number = uint64(uint32(number))
+		}
+		return prefix + strconv.FormatUint(number, 10), true
+	case gosnmp.ObjectIdentifier:
+		if oid, ok := numericOID(string(raw)); ok {
+			return prefix + "OID: " + oid, true
+		}
+	case gosnmp.IPAddress:
+		if addr, err := netip.ParseAddr(string(raw)); err == nil && addr.Is4() {
+			return prefix + "IpAddress: " + string(raw), true
+		}
+	case gosnmp.Null:
+		return prefix + "NULL", true
+	case gosnmp.NoSuchObject:
+		return prefix + "No Such Object available on this agent at this OID", true
+	case gosnmp.NoSuchInstance:
+		return prefix + "No Such Instance currently exists at this OID", true
+	case gosnmp.EndOfMibView:
+		return prefix + "No more variables left in this MIB View (It is past the end of the MIB tree)", true
+	case gosnmp.OpaqueFloat, gosnmp.OpaqueDouble:
+		if kind == gosnmp.OpaqueFloat {
+			real = float64(float32(real))
+		}
+		if math.IsNaN(real) || math.Abs(real) >= 1e119 {
+			return "", false
+		}
+		return prefix + "Opaque: Float: " + strconv.FormatFloat(real, 'f', 6, 64), true
+	case gosnmp.OctetString, gosnmp.Opaque:
+		// Leave unusually large values to the native formatter's buffer limit.
+		if len(raw) > 64<<10 {
+			return "", false
+		}
+		if kind == gosnmp.Opaque {
+			return formatHex(prefix+"OPAQUE: ", raw), true
+		}
+		if len(raw) == 0 {
+			return prefix + `""`, true
+		}
+		for _, b := range raw {
+			if (b < 32 || b >= 127) && (b < '\t' || b > '\r') {
+				return formatHex(prefix+"Hex-STRING: ", raw), true
+			}
+		}
+		var text strings.Builder
+		text.Grow(len(prefix) + len("STRING: ") + len(raw) + 2)
+		text.WriteString(prefix)
+		text.WriteString("STRING: \"")
+		for _, b := range raw {
+			if b == '\\' || b == '"' {
+				text.WriteByte('\\')
+			}
+			text.WriteByte(b)
+		}
+		text.WriteByte('"')
+		return text.String(), true
+	}
+	return "", false
+}
+
+func formatHex(prefix string, raw []byte) string {
+	const digits = "0123456789ABCDEF"
+	var text strings.Builder
+	text.Grow(len(prefix) + 3*len(raw))
+	text.WriteString(prefix)
+	for _, b := range raw {
+		text.WriteByte(digits[b>>4])
+		text.WriteByte(digits[b&15])
+		text.WriteByte(' ')
+	}
+	return text.String()
 }

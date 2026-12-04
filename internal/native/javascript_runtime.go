@@ -117,6 +117,9 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 			}
 		}()
 	}
+	deadline, _ := ctx.Deadline()
+	req.TimeoutMS = time.Until(deadline).Milliseconds()
+	req.DeadlineUnixMS = deadline.UnixMilli()
 	request, err := json.Marshal(req)
 	if err == nil && len(request) > 32<<20 {
 		return "", false, fmt.Errorf("JavaScript input exceeds 32 MiB")

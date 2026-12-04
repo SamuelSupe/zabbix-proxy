@@ -1,11 +1,12 @@
 package assessment
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
-	"strconv"
+	"strings"
+	"sync"
 	"zabbix-proxy/internal/engine"
 
 	"zabbix-proxy/internal/config"
@@ -66,68 +67,49 @@ func RestartFields(current, next *config.Config) []string {
 	return fields
 }
 
-type comparableObject struct {
-	kind, host, key string
-	fields          map[string]any
+type objectKey struct{ kind, host, key string }
+
+type diffIdentity struct {
+	objectKey
+	itemID int64
 }
 
-func objects(s *config.Snapshot) map[string]comparableObject {
-	out := map[string]comparableObject{}
+type comparableObject struct {
+	key   objectKey
+	value any
+}
+
+func objects(s *config.Snapshot) map[diffIdentity]comparableObject {
 	if s == nil {
-		return out
+		return nil
 	}
-	hostIDs := map[string]string{}
+	count := len(s.Hosts) + len(s.Correlations) + 2
 	for _, h := range s.Hosts {
-		hostIDs[h.Name] = config.HostIdentity(h)
+		count += len(h.Items) + len(h.Triggers)
 	}
-	add := func(kind, host, key string, v any) {
-		identity := host
-		if value, exists := hostIDs[host]; exists {
-			identity = value
-		}
-		indexKey := key
-		if kind == "host" {
-			indexKey = identity
-		}
-		if item, ok := v.(config.Item); ok && item.ID != 0 {
-			indexKey = "item:" + strconv.FormatInt(item.ID, 10)
-		}
-		b, _ := json.Marshal(v)
-		var fields map[string]any
-		json.Unmarshal(b, &fields)
-		delete(fields, "id")
-		delete(fields, "original_key")
-		delete(fields, "discovery_seen")
-		delete(fields, "discovery_parent")
-		delete(fields, "discovery_key")
-		delete(fields, "discovery_macros")
-		delete(fields, "discovery_prototype")
-		delete(fields, "auto_id")
-		delete(fields, "manual_enabled")
-		out[Hash([]string{kind, identity, indexKey})] = comparableObject{kind, host, key, fields}
+	out := make(map[diffIdentity]comparableObject, count)
+	add := func(kind, host, key, identity, indexKey string, id int64, v any) {
+		out[diffIdentity{objectKey{kind, identity, indexKey}, id}] = comparableObject{objectKey{kind, host, key}, v}
 	}
-	for _, rule := range s.Correlations {
-		add("correlation", "", rule.Name, rule)
+	for i := range s.Correlations {
+		rule := &s.Correlations[i]
+		add("correlation", "", rule.Name, "", rule.Name, 0, rule)
 	}
 	if s.HostObjects != nil {
-		add("service", "", "host_objects", s.HostObjects)
+		add("service", "", "host_objects", "", "host_objects", 0, s.HostObjects)
 	}
 	if s.SNMPObjects != nil {
-		add("service", "", "snmp_objects", s.SNMPObjects)
+		add("service", "", "snmp_objects", "", "snmp_objects", 0, s.SNMPObjects)
 	}
-	for _, h := range s.Hosts {
-		metadata := h
-		metadata.DeclaredMacroKeys = nil
-		metadata.DiscoveryMacros = nil
+	for i := range s.Hosts {
+		h := &s.Hosts[i]
+		identity := config.HostIdentity(*h)
+		metadata := *h
+		metadata.Items, metadata.Triggers = nil, nil
 		metadata.DiscoveryDefinition = nil
-		metadata.DiscoveryIdentity = ""
-		metadata.StateIdentity = ""
-		metadata.APISelectionName = ""
-		metadata.APISourceID = ""
-		metadata.Items = nil
-		metadata.Triggers = nil
-		add("host", h.Name, h.Name, metadata)
-		for _, it := range h.Items {
+		add("host", h.Name, h.Name, identity, identity, 0, &metadata)
+		for j := range h.Items {
+			it := &h.Items[j]
 			if it.HostObjectItem {
 				continue
 			}
@@ -135,68 +117,174 @@ func objects(s *config.Snapshot) map[string]comparableObject {
 			if key == "" {
 				key = it.Key
 			}
-			add("item", h.Name, key, it)
+			indexKey := key
+			if it.ID != 0 {
+				indexKey = ""
+			}
+			add("item", h.Name, key, identity, indexKey, it.ID, it)
 		}
-		for _, tr := range h.Triggers {
-			add("trigger", h.Name, tr.ID, tr)
+		for j := range h.Triggers {
+			tr := &h.Triggers[j]
+			add("trigger", h.Name, tr.ID, identity, tr.ID, 0, tr)
 		}
 	}
 	return out
 }
-func Diff(current *config.Snapshot, next *config.Snapshot) []Change {
-	a, b := objects(current), objects(next)
-	keys := map[string]bool{}
-	for k := range a {
-		keys[k] = true
+
+type diffField struct {
+	index     int
+	name      string
+	omitEmpty bool
+}
+
+var diffTypeFields sync.Map
+
+func jsonFields(t reflect.Type) []diffField {
+	if cached, ok := diffTypeFields.Load(t); ok {
+		return cached.([]diffField)
 	}
-	for k := range b {
-		keys[k] = true
+	fields := make([]diffField, 0, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name, flags, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		fields = append(fields, diffField{i, name, strings.Contains(flags, "omitempty")})
 	}
-	var out []Change
-	for k := range keys {
-		old, was := a[k]
-		new, exists := b[k]
-		v := new
-		action := "update"
-		if !was {
-			action = "add"
+	diffTypeFields.Store(t, fields)
+	return fields
+}
+
+func (f diffField) value(v reflect.Value) reflect.Value {
+	value := v.Field(f.index)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map:
+		if value.IsNil() {
+			return reflect.Value{}
 		}
-		if !exists {
-			action = "remove"
-			v = old
+		if f.omitEmpty && (value.Kind() == reflect.Slice || value.Kind() == reflect.Map) && value.Len() == 0 {
+			return reflect.Value{}
 		}
-		ch := Change{Ref: Hash([]string{v.kind, v.host, v.key})[:24], Kind: v.kind, Host: v.host, Object: SafeKey(v.key), Action: action}
-		if v.kind == "correlation" && (!was || !exists) {
-			for _, field := range []string{"filter", "operations", "status"} {
-				var before, after any
-				if was {
-					before = old.fields[field]
-				}
-				if exists {
-					after = new.fields[field]
-				}
-				ch.Fields = append(ch.Fields, FieldChange{field, SafeValue(field, before), SafeValue(field, after)})
+	default:
+		if f.omitEmpty && value.IsZero() {
+			return reflect.Value{}
+		}
+	}
+	return value
+}
+
+func diffValue(v reflect.Value) any {
+	if v.IsValid() {
+		return v.Interface()
+	}
+	return nil
+}
+
+func equivalentFields(a, b reflect.Value) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	switch a.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return equivalentFields(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for _, field := range jsonFields(a.Type()) {
+			if !equivalentFields(field.value(a), field.value(b)) {
+				return false
 			}
 		}
-		if was && exists {
-			fields := map[string]bool{}
-			for f := range old.fields {
-				fields[f] = true
+		return true
+	case reflect.Slice:
+		if a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !equivalentFields(a.Index(i), b.Index(i)) {
+				return false
 			}
-			for f := range new.fields {
-				fields[f] = true
-			}
-			for f := range fields {
-				if Hash(old.fields[f]) != Hash(new.fields[f]) {
-					ch.Fields = append(ch.Fields, FieldChange{f, SafeValue(f, old.fields[f]), SafeValue(f, new.fields[f])})
-				}
-			}
-			if len(ch.Fields) == 0 {
+		}
+		return true
+	default:
+		return reflect.DeepEqual(a.Interface(), b.Interface())
+	}
+}
+
+func (old comparableObject) changedFields(next comparableObject) []FieldChange {
+	if reflect.DeepEqual(old.value, next.value) {
+		return nil
+	}
+	a, b := reflect.ValueOf(old.value).Elem(), reflect.ValueOf(next.value).Elem()
+	var changes []FieldChange
+	for _, f := range jsonFields(a.Type()) {
+		switch f.name {
+		case "id", "original_key", "discovery_seen", "discovery_parent", "discovery_key", "discovery_macros",
+			"discovery_prototype", "auto_id", "manual_enabled", "declared_macro_keys", "discovery_definition",
+			"discovery_identity", "state_identity", "api_selection_name":
+			continue
+		case "api_source_id":
+			if old.key.kind == "host" {
 				continue
 			}
-			sort.Slice(ch.Fields, func(i, j int) bool { return ch.Fields[i].Field < ch.Fields[j].Field })
 		}
-		out = append(out, ch)
+		before, after := f.value(a), f.value(b)
+		if !equivalentFields(before, after) {
+			changes = append(changes, FieldChange{f.name, SafeValue(f.name, diffValue(before)), SafeValue(f.name, diffValue(after))})
+		}
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].Field < changes[j].Field })
+	return changes
+}
+
+func Diff(current, next *config.Snapshot) []Change {
+	return diff(current, next, newPreviewRedactor(current, next, nil))
+}
+
+func diff(current, next *config.Snapshot, redact *previewRedactor) []Change {
+	a, b := objects(current), objects(next)
+	var out []Change
+	add := func(old, next comparableObject, action string) {
+		v := next
+		if action == "remove" {
+			v = old
+		}
+		var fields []FieldChange
+		if action == "update" {
+			fields = old.changedFields(next)
+			if len(fields) == 0 {
+				return
+			}
+		} else if v.key.kind == "correlation" {
+			rule := v.value.(*config.Correlation)
+			for _, f := range []FieldChange{{Field: "filter", After: rule.Filter}, {Field: "operations", After: rule.Operations}, {Field: "status", After: rule.Status}} {
+				if action == "remove" {
+					f.Before, f.After = f.After, nil
+				}
+				fields = append(fields, f)
+			}
+		}
+		kind, host, key := v.key.kind, v.key.host, v.key.key
+		change := Change{Ref: Hash([]string{kind, host, key})[:24], Kind: kind, Host: host, Object: SafeKey(key), Action: action, Fields: fields}
+		redact.change(&change, old.key, next.key)
+		out = append(out, change)
+	}
+	for k, old := range a {
+		if next, ok := b[k]; ok {
+			add(old, next, "update")
+		} else {
+			add(old, comparableObject{}, "remove")
+		}
+	}
+	for k, next := range b {
+		if _, ok := a[k]; !ok {
+			add(comparableObject{}, next, "add")
+		}
 	}
 	for _, name := range []string{"agent_availability", "snmp_availability"} {
 		beforePolicy, afterPolicy := config.AgentAvailability{}, config.AgentAvailability{}
@@ -224,6 +312,7 @@ func Diff(current *config.Snapshot, next *config.Snapshot) []Change {
 			}
 		}
 		if len(policyChange.Fields) > 0 {
+			redact.change(&policyChange, objectKey{}, objectKey{})
 			out = append(out, policyChange)
 		}
 	}
@@ -245,10 +334,8 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 	}
 	if candidate.Error() == nil {
 		p.CanHotReload = current != nil && len(p.RestartRequired) == 0
-		next, impact, err := config.ProjectConfiguration(current, candidate.Snapshot)
-		if err == nil {
-			err = engine.Validate(next)
-		}
+		next, impact, err := candidate.project(current)
+		redact := newPreviewRedactor(current, next, candidate.Merged)
 		if err != nil {
 			d := config.Diagnostic{Severity: "error", Code: "projected_graph_invalid", Message: err.Error(), Action: "Correct the discovery/static object conflict or linked dependencies, then regenerate the preview."}
 			var conflict *config.ProjectionConflict
@@ -262,6 +349,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			p.Report.Diagnostics = append(append([]config.Diagnostic(nil), p.Report.Diagnostics...), d)
 			redactReport(&p.Report, candidate.Merged)
 			p.CanHotReload = false
+			newPreviewRedactor(current, candidate.Snapshot, candidate.Merged).review(&p)
 			return p
 		}
 		p.DynamicReset = impact.Reset
@@ -270,7 +358,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			change.Rule = SafeKey(change.Rule)
 			p.DiscoveryChanges = append(p.DiscoveryChanges, change)
 		}
-		p.Changes = Diff(current, next)
+		p.Changes = diff(current, next, redact)
 		if boot != nil {
 			before := boot.Dataway
 			if current != nil && current.Dataway != nil {
@@ -288,6 +376,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 						change.Fields = append(change.Fields, FieldChange{field.name, field.before, field.after})
 					}
 				}
+				redact.change(&change, objectKey{}, objectKey{})
 				p.Changes = append(p.Changes, change)
 			}
 		}
@@ -297,6 +386,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			for _, field := range p.RestartRequired {
 				ch.Fields = append(ch.Fields, FieldChange{Field: field, Before: SafeValue(field, before[field]), After: SafeValue(field, after[field])})
 			}
+			redact.change(&ch, objectKey{}, objectKey{})
 			p.Changes = append(p.Changes, ch)
 		}
 
@@ -305,8 +395,26 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			Revision  int64
 			Baseline  string
 		}{candidate.Report.CandidateHash, p.Revision, baseline})
+		redact.review(&p)
+	} else {
+		newPreviewRedactor(current, candidate.Snapshot, candidate.Merged).review(&p)
 	}
 	return p
+}
+
+func (candidate *Candidate) project(current *config.Snapshot) (*config.Snapshot, config.ProjectionImpact, error) {
+	if p := candidate.projection; p != nil && p.Snapshot != nil {
+		if current == nil && p.Current == nil || current != nil && p.Current != nil &&
+			current.Revision == p.Revision && current.Hash == p.Hash &&
+			(current == p.Current || p.Revision != 0 && p.Hash != "") {
+			return p.Snapshot, p.Impact, nil
+		}
+	}
+	next, impact, err := config.ProjectConfiguration(current, candidate.Snapshot)
+	if err == nil {
+		err = engine.Validate(next)
+	}
+	return next, impact, err
 }
 
 func (p Preview) ValidationError() error {

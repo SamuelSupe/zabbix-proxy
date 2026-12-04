@@ -35,7 +35,7 @@ func bindAPINestedRules(ctx context.Context, client *apiClient, hosts, roots []s
 	query["hostids"], query["filter"] = hosts, map[string]int{"flags": 3}
 	query["selectFilter"], query["selectLLDMacroPaths"], query["selectOverrides"], query["selectPreprocessing"] = "extend", "extend", "extend", "extend"
 	var rows []apiNestedRule
-	if err := client.call(ctx, "discoveryruleprototype.get", query, &rows); err != nil {
+	if err := getAPI(ctx, client, "discoveryruleprototype.get", query, &rows); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(rows, func(a, b apiNestedRule) int { return strings.Compare(a.ID, b.ID) })
@@ -194,7 +194,7 @@ func apiNestedOverrideTemplates(ctx context.Context, client *apiClient, rules []
 		ID   string `json:"templateid"`
 		Host string
 	}
-	if err := client.call(ctx, "template.get", map[string]any{"templateids": ids, "output": []string{"templateid", "host"}}, &rows); err != nil {
+	if err := getAPI(ctx, client, "template.get", map[string]any{"templateids": ids, "output": []string{"templateid", "host"}}, &rows); err != nil {
 		return nil, err
 	}
 	for _, row := range rows {

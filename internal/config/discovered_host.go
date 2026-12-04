@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -17,29 +19,125 @@ func HostIdentity(h Host) string {
 	return h.Name
 }
 
-// DiscoveredHostIndex identifies the prior instance from the old naming pattern
-// evaluated with the current row. Descriptive row changes do not create hosts.
+type discoveredHostFamily struct {
+	owner, prototype string
+	parent           int64
+}
+
+func hostFamily(h Host) discoveredHostFamily {
+	return discoveredHostFamily{h.DiscoveryOwner, h.DiscoveryPrototype, h.DiscoveryParent}
+}
+
+type discoveredHostPattern struct {
+	name, profile string
+}
+
+type discoveredHostNames struct {
+	first int
+	names map[string]int
+}
+
+type discoveredHostGroup struct {
+	identities, legacy map[string]int
+	order              []discoveredHostPattern
+	patterns           map[discoveredHostPattern]discoveredHostNames
+}
+
+// DiscoveredHosts indexes prior instances for repeated row matching.
+type DiscoveredHosts struct {
+	groups map[discoveredHostFamily]*discoveredHostGroup
+}
+
+func IndexDiscoveredHosts(hosts []Host) *DiscoveredHosts {
+	index := &DiscoveredHosts{groups: map[discoveredHostFamily]*discoveredHostGroup{}}
+	remember := func(m map[string]int, key string, position int) {
+		if _, exists := m[key]; !exists {
+			m[key] = position
+		}
+	}
+	for i, h := range hosts {
+		family := hostFamily(h)
+		group := index.groups[family]
+		if group == nil {
+			group = &discoveredHostGroup{identities: map[string]int{}, legacy: map[string]int{}, patterns: map[discoveredHostPattern]discoveredHostNames{}}
+			index.groups[family] = group
+		}
+		remember(group.identities, HostIdentity(h), i)
+		if h.DiscoveryDefinition == nil {
+			remember(group.legacy, h.Name, i)
+			continue
+		}
+		pattern := discoveredHostPattern{h.DiscoveryDefinition.Name, h.SemanticsVersion}
+		entry, exists := group.patterns[pattern]
+		if !exists {
+			entry = discoveredHostNames{i, map[string]int{}}
+			group.order = append(group.order, pattern)
+			group.patterns[pattern] = entry
+		}
+		remember(entry.names, h.Name, i)
+	}
+	return index
+}
+
+func (d *DiscoveredHosts) Match(fresh Host) (int, error) {
+	group := d.groups[hostFamily(fresh)]
+	if group == nil {
+		return -1, nil
+	}
+	if i, ok := group.identities[fresh.DiscoveryIdentity]; ok && fresh.DiscoveryIdentity != "" {
+		return i, nil
+	}
+	match, ok := group.legacy[fresh.Name]
+	if !ok {
+		match = -1
+	}
+	for _, pattern := range group.order {
+		entry := group.patterns[pattern]
+		if match >= 0 && entry.first >= match {
+			break
+		}
+		name, err := ExpandLLD(pattern.name, fresh.DiscoveryMacros, false, pattern.profile)
+		if err != nil {
+			return -1, err
+		}
+		if i, ok := entry.names[strings.TrimSpace(name)]; ok && (match < 0 || i < match) {
+			match = i
+		}
+	}
+	return match, nil
+}
+
+// DiscoveredHostIndex identifies the prior instance using its original naming pattern.
 func DiscoveredHostIndex(hosts []Host, fresh Host) (int, error) {
+	family := hostFamily(fresh)
 	if fresh.DiscoveryIdentity != "" {
-		for i, old := range hosts {
-			if HostIdentity(old) == fresh.DiscoveryIdentity && old.DiscoveryOwner == fresh.DiscoveryOwner && old.DiscoveryParent == fresh.DiscoveryParent && old.DiscoveryPrototype == fresh.DiscoveryPrototype {
+		for i, h := range hosts {
+			if hostFamily(h) == family && HostIdentity(h) == fresh.DiscoveryIdentity {
 				return i, nil
 			}
 		}
 	}
-	for i, old := range hosts {
-		if old.DiscoveryOwner != fresh.DiscoveryOwner || old.DiscoveryParent != fresh.DiscoveryParent || old.DiscoveryPrototype != fresh.DiscoveryPrototype {
+	expanded := map[discoveredHostPattern]string{}
+	for i, h := range hosts {
+		if hostFamily(h) != family {
 			continue
 		}
-		match := old.Name == fresh.Name
-		if old.DiscoveryDefinition != nil {
-			name, err := ExpandLLD(old.DiscoveryDefinition.Name, fresh.DiscoveryMacros, false, old.SemanticsVersion)
-			if err != nil {
-				return -1, err
+		name := fresh.Name
+		if h.DiscoveryDefinition != nil {
+			pattern := discoveredHostPattern{h.DiscoveryDefinition.Name, h.SemanticsVersion}
+			var ok bool
+			name, ok = expanded[pattern]
+			if !ok {
+				var err error
+				name, err = ExpandLLD(pattern.name, fresh.DiscoveryMacros, false, pattern.profile)
+				if err != nil {
+					return -1, err
+				}
+				name = strings.TrimSpace(name)
+				expanded[pattern] = name
 			}
-			match = strings.TrimSpace(name) == old.Name
 		}
-		if match {
+		if name == h.Name {
 			return i, nil
 		}
 	}
@@ -83,8 +181,9 @@ func ReconcileDiscoveredHosts(hosts, fresh []Host) ([]DiscoveredHostUpdate, []er
 	}
 	// Match against the original graph, never against a partially renamed set.
 	fresh = append([]Host(nil), fresh...)
+	prior := IndexDiscoveredHosts(hosts)
 	for i := range fresh {
-		index, err := DiscoveredHostIndex(hosts, fresh[i])
+		index, err := prior.Match(fresh[i])
 		indices[i] = index
 		if err != nil {
 			errs = append(errs, err)
@@ -108,27 +207,29 @@ func ReconcileDiscoveredHosts(hosts, fresh []Host) ([]DiscoveredHostUpdate, []er
 	for i, h := range hosts {
 		occupied[h.Name] = i
 	}
-	for {
-		moving := map[int]bool{}
-		for i := range fresh {
-			if active[i] && indices[i] >= 0 && hosts[indices[i]].Name != fresh[i].Name {
-				moving[indices[i]] = true
+	moving := map[int]bool{}
+	for i, next := range fresh {
+		if active[i] && indices[i] >= 0 && hosts[indices[i]].Name != next.Name {
+			moving[indices[i]] = true
+		}
+	}
+	// A blocked move leaves its old name occupied. Propagate that conflict
+	// only to rows waiting for that name, preserving independent rename cycles.
+	waiting := map[int][]int{}
+	var blocked []int
+	for i, next := range fresh {
+		if target, exists := occupied[next.Name]; active[i] && exists && target != indices[i] {
+			if moving[target] {
+				waiting[target] = append(waiting[target], i)
+			} else {
+				blocked = append(blocked, i)
 			}
 		}
-		blocked := false
-		for i := range fresh {
-			if !active[i] {
-				continue
-			}
-			index, exists := occupied[fresh[i].Name]
-			if exists && index != indices[i] && !moving[index] {
-				rollback(i, fmt.Errorf("discovered host name collides with existing host %s", fresh[i].Name))
-				blocked = true
-			}
-		}
-		if !blocked {
-			break
-		}
+	}
+	for i := 0; i < len(blocked); i++ {
+		row := blocked[i]
+		rollback(row, fmt.Errorf("discovered host name collides with existing host %s", fresh[row].Name))
+		blocked = append(blocked, waiting[indices[row]]...)
 	}
 	var result []DiscoveredHostUpdate
 	renames := map[string]string{}
@@ -171,6 +272,18 @@ func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string
 	fresh.DiscoveryIdentity = HostIdentity(old)
 	fresh.Enabled = RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
 	fresh.DiscoveryDisabled = false
+	if len(renames) == 0 && old.DiscoveryIdentity != "" && unchangedDiscoveredHost(old, fresh) {
+		fresh.Enabled = clonePtr(fresh.Enabled)
+		fresh.Items = slices.Clone(fresh.Items)
+		j := 0
+		for _, prior := range old.Items {
+			if !prior.HostObjectItem {
+				fresh.Items[j].ID = prior.ID
+				j++
+			}
+		}
+		return fresh, nil
+	}
 	if err := (definitionWalk{}).host(&old); err != nil {
 		return Host{}, err
 	}
@@ -180,6 +293,39 @@ func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string
 	RebindHostReferences(prior, renames)
 	old = prior[0]
 	return RefreshDiscoveredHost(old, fresh)
+}
+
+// Hosts with materialized descendants still require projection to reconcile
+// those descendants, including checkpoints missing prototype identities.
+func unchangedDiscoveredHost(old, fresh Host) bool {
+	beforeItems, afterItems := old.Items, fresh.Items
+	if !reflect.DeepEqual(old.Triggers, fresh.Triggers) {
+		return false
+	}
+	for _, tr := range old.Triggers {
+		if tr.DiscoveryParent != 0 {
+			return false
+		}
+	}
+	old.Items, fresh.Items, old.Triggers, fresh.Triggers = nil, nil, nil, nil
+	if !reflect.DeepEqual(old, fresh) {
+		return false
+	}
+	j := 0
+	for _, it := range beforeItems {
+		if it.HostObjectItem {
+			continue
+		}
+		if it.DiscoveryParent != 0 || j == len(afterItems) || afterItems[j].HostObjectItem {
+			return false
+		}
+		it.ID = afterItems[j].ID
+		if !reflect.DeepEqual(it, afterItems[j]) {
+			return false
+		}
+		j++
+	}
+	return j == len(afterItems)
 }
 
 // Rebind only expression host references, never collected keys, row data or

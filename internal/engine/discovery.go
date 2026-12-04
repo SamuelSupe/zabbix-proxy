@@ -14,7 +14,12 @@ import (
 	"zabbix-proxy/internal/store"
 )
 
-func discover(h *config.Host, rule config.Item, value string, clock int64, existing []config.Host, inputID int64) (*store.DiscoveryResult, error) {
+type discoveryExpansion struct {
+	*store.DiscoveryResult
+	bytes int
+}
+
+func discover(h *config.Host, rule config.Item, value string, clock int64, existing []config.Host, inputID int64) (*discoveryExpansion, error) {
 	var rows []map[string]any
 	decode := func(target any) error {
 		d := json.NewDecoder(strings.NewReader(value))
@@ -39,7 +44,11 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 	if rows == nil {
 		return nil, fmt.Errorf("LLD expects a JSON array, not null")
 	}
-	d := &store.DiscoveryResult{Host: h.Name, Rule: rule}
+	d := &discoveryExpansion{DiscoveryResult: &store.DiscoveryResult{Host: h.Name, Rule: rule}}
+	var diagnostics discoveryErrors
+	defer func() {
+		d.Errors = diagnostics.messages()
+	}()
 	var items *config.DiscoveredItems
 	if len(rule.Discovery.Prototypes) != 0 {
 		items = config.IndexDiscoveredItems(h.Items)
@@ -89,7 +98,6 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			priorTriggers[prototype+"\x00"+discoveryTriggerBindings(refs, h.Name, priorIDs)] = tr.ID
 		}
 	}
-	expandedBytes := 0
 	if len(rows) > 10000 {
 		return nil, fmt.Errorf("LLD row limit exceeded")
 	}
@@ -103,8 +111,8 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		}
 	}
 	appendNested := func(host, key, row string, rowBytes int) error {
-		expandedBytes += jsonSize(host, maxPreprocessBytes) + jsonSize(key, maxPreprocessBytes) + rowBytes + 64
-		if expandedBytes > maxPreprocessBytes {
+		d.bytes += jsonSize(host, maxPreprocessBytes) + jsonSize(key, maxPreprocessBytes) + rowBytes + 64
+		if d.bytes > maxPreprocessBytes {
 			return fmt.Errorf("LLD nested expansion resource limit exceeded")
 		}
 		d.Nested = append(d.Nested, store.NestedInput{Host: host, Key: key, Value: row, Clock: clock})
@@ -160,7 +168,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		if e != nil {
 			var unknown *lldFilterUnknown
 			if errors.As(e, &unknown) {
-				d.Errors = append(d.Errors, e.Error())
+				diagnostics.add(e.Error())
 				continue
 			}
 			return nil, e
@@ -168,11 +176,10 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		if !allowed {
 			continue
 		}
-		ops, warnings, err := rowOverrides(h, ordered, macros)
+		ops, err := rowOverrides(h, ordered, macros, &diagnostics)
 		if err != nil {
 			return nil, err
 		}
-		d.Errors = append(d.Errors, warnings...)
 		var expansionError error
 		replace := func(value string) string {
 			if expansionError != nil {
@@ -233,7 +240,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, fmt.Errorf("unresolved LLD key %s", it.OriginalKey)
 			}
 			if seen[it.Key] {
-				d.Errors = append(d.Errors, fmt.Sprintf("Cannot create item %q: item with the same key already exists", it.Key))
+				diagnostics.collision(it.Key, "item with the same key already exists")
 				suppressed[it.Key] = true
 				continue
 			}
@@ -242,14 +249,14 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, err
 			}
 			if items.Collides(it.Key, index) {
-				d.Errors = append(d.Errors, fmt.Sprintf("Cannot create item %q: item with the same key already exists", it.Key))
+				diagnostics.collision(it.Key, "item with the same key already exists")
 				suppressed[it.Key] = true
 				continue
 			}
 			if index >= 0 {
 				prior := h.Items[index]
 				if prior.ID != 0 && claimedItems[prior.ID] {
-					d.Errors = append(d.Errors, fmt.Sprintf("Cannot create item %q: discovery rows claim the same prior item", it.Key))
+					diagnostics.collision(it.Key, "discovery rows claim the same prior item")
 					suppressed[it.Key] = true
 					continue
 				}
@@ -285,8 +292,8 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if err != nil {
 				return nil, err
 			}
-			expandedBytes += size
-			if size > 1<<20 || expandedBytes > 32<<20 || len(d.Items) >= 10000 {
+			d.bytes += size
+			if size > 1<<20 || d.bytes > 32<<20 || len(d.Items) >= 10000 {
 				return nil, fmt.Errorf("LLD expansion resource limit exceeded")
 			}
 			d.Items = append(d.Items, it)
@@ -384,8 +391,8 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if err != nil {
 				return nil, err
 			}
-			expandedBytes += size
-			if len(rowTriggers)+len(d.Triggers) >= 10000 || expandedBytes > 32<<20 {
+			d.bytes += size
+			if len(rowTriggers)+len(d.Triggers) >= 10000 || d.bytes > 32<<20 {
 				return nil, fmt.Errorf("LLD trigger expansion resource limit exceeded")
 			}
 			rowTriggers = append(rowTriggers, tr)
@@ -430,7 +437,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				if !errors.As(err, &conflict) {
 					return nil, err
 				}
-				d.Errors = append(d.Errors, err.Error())
+				diagnostics.add(err.Error())
 				// Native LLD unlinks obsolete templates before trying new links.
 				// If linking fails, only the intersection remains on an existing
 				// host; a newly created host remains without template items.
@@ -464,8 +471,8 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if err != nil {
 				return nil, err
 			}
-			expandedBytes += size
-			if len(d.Hosts) >= 10000 || expandedBytes > 32<<20 {
+			d.bytes += size
+			if len(d.Hosts) >= 10000 || d.bytes > 32<<20 {
 				return nil, fmt.Errorf("LLD host expansion limit exceeded")
 			}
 			d.Hosts = append(d.Hosts, child)
@@ -498,7 +505,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 	}
 	updates, errs := config.ReconcileDiscoveredHosts(relevant, d.Hosts)
 	for _, err := range errs {
-		d.Errors = append(d.Errors, err.Error())
+		diagnostics.add(err.Error())
 	}
 	d.Hosts = nil
 	for _, update := range updates {

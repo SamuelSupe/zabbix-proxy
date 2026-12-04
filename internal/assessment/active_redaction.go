@@ -10,48 +10,69 @@ import (
 )
 
 // Older snapshots only recorded whether external secrets were used. Without
-// their field provenance even a fragment returned by regsub can be sensitive.
-func redactActiveObjects(r *Report, s *config.Snapshot) {
-	legacy := s.Sensitive && len(s.SecretMacroNames) == 0
-	names := make(map[string]bool, len(s.SecretMacroNames))
-	for _, name := range s.SecretMacroNames {
-		names[name] = true
+// field provenance even a fragment returned by regsub can be sensitive.
+func snapshotSecrets(s *config.Snapshot) (map[string]bool, map[string]bool, bool) {
+	values, sensitiveHosts := map[string]bool{}, map[string]bool{}
+	if s == nil {
+		return values, sensitiveHosts, false
 	}
-	values := map[string]bool{}
+	var scopes *map[string][]string
+	for _, origin := range s.Origins {
+		if origin.SecretMacroScopes != nil {
+			scopes = origin.SecretMacroScopes
+			break
+		}
+	}
+	legacy := s.Sensitive && scopes == nil && len(s.SecretMacroNames) == 0
 	add := func(value string) {
 		if value != "" {
 			values[value] = true
 		}
 	}
-	addMacros := func(macros map[string]string) bool {
+	addMacros := func(scope string, macros map[string]string) bool {
+		names := s.SecretMacroNames
+		if scopes != nil {
+			names = (*scopes)[scope]
+		}
 		sensitive := false
 		for name, value := range macros {
-			if names[name] || legacy || config.SensitiveMacroName(name) {
+			if legacy || slices.Contains(names, name) || config.SensitiveMacroName(name) {
 				add(value)
 				sensitive = true
 			}
 		}
 		return sensitive
 	}
+	type scopedTemplate struct {
+		scope    string
+		template *config.Template
+	}
+	visited := map[scopedTemplate]bool{}
 	var host func(config.Host) bool
 	var items func([]config.Item)
 	items = func(list []config.Item) {
 		for _, it := range list {
 			if d := it.Discovery; d != nil {
 				items(d.Prototypes)
-				for _, p := range d.Hosts {
+				for i := range d.Hosts {
+					p := &d.Hosts[i]
 					host(p.Host)
-					addMacros(p.Macros)
-					for _, t := range p.Templates {
-						addMacros(t.Macros)
-						items(t.Items)
+					addMacros(p.Host.Name, p.Macros)
+					for j := range p.Templates {
+						t := &p.Templates[j]
+						key := scopedTemplate{p.Host.Name, t}
+						if !visited[key] {
+							visited[key] = true
+							addMacros(p.Host.Name, t.Macros)
+							items(t.Items)
+						}
 					}
 				}
 			}
 		}
 	}
 	host = func(h config.Host) bool {
-		sensitive := addMacros(h.Macros)
+		sensitive := addMacros(h.Name, h.Macros)
 		for _, iface := range h.SNMPInterfaces {
 			add(iface.Community)
 			add(iface.AuthPassphrase)
@@ -59,14 +80,35 @@ func redactActiveObjects(r *Report, s *config.Snapshot) {
 		}
 		items(h.Items)
 		if h.DiscoveryDefinition != nil {
-			host(*h.DiscoveryDefinition)
+			sensitive = host(*h.DiscoveryDefinition) || sensitive
 		}
 		return sensitive
 	}
+	for _, h := range s.Hosts {
+		sensitiveHosts[h.Name] = host(h)
+	}
+	// Derived hosts can carry inherited credentials under a newly expanded
+	// hostname. Match their stored values against credentials already scoped
+	// and collected from the static graph.
+	for _, h := range s.Hosts {
+		if h.DiscoveryParent != 0 && !sensitiveHosts[h.Name] {
+			for _, value := range h.Macros {
+				if values[value] {
+					sensitiveHosts[h.Name] = true
+					break
+				}
+			}
+		}
+	}
+	return values, sensitiveHosts, legacy
+}
+
+func redactActiveObjects(r *Report, s *config.Snapshot) {
+	values, sensitiveHosts, legacy := snapshotSecrets(s)
 	derivedHosts := map[string]bool{}
 	derivedItems := map[string]bool{}
 	for _, h := range s.Hosts {
-		if !host(h) || legacy {
+		if legacy || !sensitiveHosts[h.Name] && !sensitiveHosts[h.DiscoveryOwner] {
 			continue
 		}
 		// LLD rows can outlive the prototype and overrides that produced them.
@@ -115,7 +157,8 @@ func markDerivedItem(refs map[string]bool, host, key, kind string, it config.Ite
 func secretReplacer(values []string) func(string) string {
 	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
 	seen := make(map[string]bool, len(values))
-	pairs := make([]string, 0, 2*len(values))
+	pairs := make([]string, 0, 2*len(values)+2)
+	pairs = append(pairs, "<redacted>", "<redacted>")
 	for _, v := range values {
 		if v != "" && !seen[v] {
 			seen[v] = true
@@ -130,16 +173,7 @@ func scrubObjects(r *Report, scrub func(string) string) {
 		o := &r.Objects[i]
 		o.Name, o.Host = scrub(o.Name), scrub(o.Host)
 		for field, value := range o.Effective {
-			switch v := value.(type) {
-			case string:
-				o.Effective[field] = scrub(v)
-			case []string:
-				list := slices.Clone(v)
-				for j, s := range list {
-					list[j] = scrub(s)
-				}
-				o.Effective[field] = list
-			}
+			o.Effective[field] = scrubPreviewValue(value, scrub)
 		}
 		for j := range o.Fields {
 			f := &o.Fields[j]

@@ -459,3 +459,37 @@ func TestQuotedTriggerMacroKeepsDependencyAndEscapedResult(t *testing.T) {
 		t.Fatal(tr)
 	}
 }
+
+func TestSNMPAddressMacroWithIPv6AndHostnameValidation(t *testing.T) {
+	for _, tc := range []struct{ address, value, want string }{
+		{"{$SNMP_IP}:161", "2001:db8::5", "[2001:db8::5]:161"},
+		{"[{$SNMP_IP}]:161", "2001:db8::5", "[2001:db8::5]:161"},
+		{"[2001:db8::5]:161", "", "[2001:db8::5]:161"},
+		{"{$SNMP_IP}", "router.example:161", "router.example:161"},
+		{":161", "", ""},
+		{"{$SNMP_IP}:161", "", ""},
+		{"{$SNMP_IP}:161", "router\x00.example", ""},
+		{"{$SNMP_IP}:161", "router\r\n.example", ""},
+	} {
+		host := Host{Name: "h", Macros: map[string]string{"{$SNMP_IP}": tc.value},
+			SNMPInterfaces: []SNMPInterface{{Address: tc.address, Community: "public"}}}
+		err := ExpandSNMP(&host, "")
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("accepted invalid hostname in %q", tc.address)
+			}
+		} else if err != nil || host.SNMPInterfaces[0].Address != tc.want {
+			t.Errorf("%q gave %q: %v", tc.address, host.SNMPInterfaces[0].Address, err)
+		}
+	}
+}
+
+func TestMergeTriggersPreservesFirstNameMatchAfterRename(t *testing.T) {
+	base := []Trigger{{ID: "a", Name: "duplicate"}, {ID: "b", Name: "duplicate"}}
+	over := []Trigger{{ID: "a", Name: "renamed"}, {Name: "duplicate", Expression: "2"},
+		{ID: "a", Name: "duplicate"}, {Name: "duplicate", Expression: "1"}}
+	got := mergeTriggers(base, over)
+	if len(got) != 2 || got[0].ID != "a" || got[0].Expression != "1" || got[1].ID != "b" || got[1].Expression != "2" {
+		t.Fatal(got)
+	}
+}

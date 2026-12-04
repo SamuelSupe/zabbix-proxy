@@ -1,3 +1,4 @@
+import {msg} from './i18n.js';
 import {useEffect,useRef,useState} from 'react';
 import {parseRoute,routeHash,sameValue,scopedPages} from './api';
 
@@ -10,7 +11,7 @@ export default function useConsoleRoute({dirty,confirm,onLeave}){
   if(pending.current)return false;
   pending.current=true;
   try{
-   if(latest.current.dirty&&!await latest.current.confirm('表单尚未保存，放弃修改并离开？')){
+   if(latest.current.dirty&&!await latest.current.confirm(msg("表单尚未保存，放弃修改并离开？"))){
     if(fromHistory)window.history.replaceState(null,'',routeHash(before));
     return false;
    }

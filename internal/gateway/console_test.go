@@ -719,3 +719,135 @@ func BenchmarkReleaseSummary(b *testing.B) {
 		})
 	}
 }
+
+type observedConsoleUpload struct {
+	io.Reader
+	started chan struct{}
+	once    sync.Once
+}
+
+func (r *observedConsoleUpload) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.Reader.Read(p)
+}
+
+func TestConsolePreviewUploadAndZabbixSyncLeaveWorkspaceAvailable(t *testing.T) {
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	zabbix := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Method string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		var result any = []any{}
+		switch req.Method {
+		case "apiinfo.version":
+			result = "7.4.16"
+		case "host.get":
+			result = []any{map[string]any{"hostid": "1", "host": "h", "name": "Fixture", "status": "0", "parentTemplates": []any{}}}
+		case "item.get":
+			result = []any{map[string]string{"itemid": "11", "hostid": "1", "key_": "k"}}
+		case "configuration.export":
+			result = `{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","items":[{"key":"k","type":"ZABBIX_ACTIVE","value_type":"UNSIGNED","delay":"30s"}]}]}}`
+		}
+		json.NewEncoder(w).Encode(map[string]any{"result": result})
+	}))
+	defer zabbix.Close()
+	path := filepath.Join(t.TempDir(), "proxy.yaml")
+	if err := os.WriteFile(path, []byte(configBody("manual", 1, "console: {probe_urls: ["+zabbix.URL+"/api_jsonrpc.php]}")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(c.StateDir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	g, err := New(t.Context(), c, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := g.consoleDraft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := &config.API{URL: zabbix.URL, Hosts: []string{"h"}}
+	if err := g.saveConsoleZabbix(draft, settings, "fixture-zabbix-token"); err != nil {
+		t.Fatal(err)
+	}
+	draft, err = g.consoleDraft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, writer := io.Pipe()
+	upload := &observedConsoleUpload{Reader: body, started: make(chan struct{})}
+	preview := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.consoleAPI(preview, httptest.NewRequestWithContext(t.Context(), "POST", "/console/api/preview", upload))
+	}()
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer func() { writer.Close(); release(); <-done }()
+	wait := func(ch <-chan struct{}, phase string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s did not start", phase)
+		}
+	}
+	workspace := func(phase string) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			w := httptest.NewRecorder()
+			g.consoleAPI(w, httptest.NewRequestWithContext(ctx, "GET", "/console/api/workspace", nil))
+			result <- w
+		}()
+		select {
+		case w := <-result:
+			if w.Code != http.StatusOK {
+				t.Fatalf("workspace returned HTTP %d during %s: %s", w.Code, phase, w.Body)
+			}
+		case <-time.After(3 * time.Second):
+			// Unblock the preview before waiting for the workspace goroutine.
+			writer.Close()
+			release()
+			cancel()
+			<-result
+			t.Fatalf("preview blocked the workspace during %s", phase)
+		}
+	}
+	// The workspace prepares the same draft, so reserve the fixture's one
+	// blocked upstream call for the preview after the upload completes.
+	first.Store(true)
+	wait(upload.started, "preview upload")
+	workspace("body upload")
+	first.Store(false)
+	if err := json.NewEncoder(writer).Encode(map[string]string{"expected": draft.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	wait(entered, "Zabbix API call")
+	workspace("Zabbix API call")
+	release()
+	wait(done, "preview completion")
+	if preview.Code != http.StatusOK {
+		t.Fatalf("preview returned HTTP %d: %s", preview.Code, preview.Body)
+	}
+}

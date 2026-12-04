@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -204,16 +205,23 @@ func (w *journalWriter) replay(apply func(transaction, recordRef) error) error {
 				f.Close()
 				return e
 			}
-			var t transaction
-			if e = json.Unmarshal(p, &t); e != nil {
+			var wire transactionWire
+			if e = json.Unmarshal(p, &wire); e != nil {
 				f.Close()
 				return e
 			}
-			if e = apply(t, recordRef{Segment: id, Offset: offset, Size: uint32(size), Sequence: seq}); e != nil {
+			t, err := wire.transaction()
+			if err != nil {
+				f.Close()
+				return err
+			}
+			if e = apply(*t, recordRef{Segment: id, Offset: offset, Size: uint32(size), Sequence: seq}); e != nil {
 				f.Close()
 				return e
 			}
 			w.sequence = seq
+			w.recordsSinceCheckpoint.Add(1)
+			w.bytesSinceCheckpoint.Add(size)
 			offset += size
 		}
 		f.Close()
@@ -308,7 +316,7 @@ func (s *Store) validateLiveRecords() error {
 	})
 }
 func (w *journalWriter) appendRecord(t transaction) (recordRef, error) {
-	p, e := json.Marshal(t)
+	p, e := marshalTransaction(t)
 	if e != nil {
 		return recordRef{}, e
 	}
@@ -352,14 +360,69 @@ func (w *journalWriter) appendRecord(t transaction) (recordRef, error) {
 	}
 	ref := recordRef{Segment: w.segment, Offset: w.offset, Size: uint32(len(b)), Sequence: seq}
 	w.offset += int64(len(b))
-	w.bytesSinceCheckpoint += int64(len(b))
+	w.bytesSinceCheckpoint.Add(int64(len(b)))
+	w.recordsSinceCheckpoint.Add(1)
 	w.sequence = seq
 	return ref, nil
 }
+
+// Pin while capturing references under mu. A published checkpoint only
+// reclaims segments that were already unreferenced at its capture epoch.
+func (s *Store) pinReader() uint64 {
+	s.readerPinMu.Lock()
+	defer s.readerPinMu.Unlock()
+	if s.activeReaders == nil {
+		s.activeReaders = make(map[uint64]int)
+	}
+	epoch := s.readerEpoch
+	s.activeReaders[epoch]++
+	return epoch
+}
+
+func (s *Store) unpinReader(epoch uint64) {
+	s.readerPinMu.Lock()
+	defer s.readerPinMu.Unlock()
+	if s.activeReaders[epoch]--; s.activeReaders[epoch] == 0 {
+		delete(s.activeReaders, epoch)
+		if s.readerCond != nil {
+			s.readerCond.Broadcast()
+		}
+	}
+}
+
+func (s *Store) advanceReaderEpoch() uint64 {
+	s.readerPinMu.Lock()
+	defer s.readerPinMu.Unlock()
+	s.readerEpoch++
+	return s.readerEpoch
+}
+
+func (s *Store) waitReaders(epoch uint64) {
+	s.readerPinMu.Lock()
+	defer s.readerPinMu.Unlock()
+	for {
+		pinned := false
+		for active := range s.activeReaders {
+			if active < epoch {
+				pinned = true
+				break
+			}
+		}
+		if !pinned {
+			return
+		}
+		if s.readerCond == nil {
+			s.readerCond = sync.NewCond(&s.readerPinMu)
+		}
+		s.readerCond.Wait()
+	}
+}
+
+// Startup and migration callers own the store exclusively.
 func (s *Store) read(ref recordRef) (t transaction, err error) {
-	s.readerLifetime.RLock()
+	epoch := s.pinReader()
 	t, err = s.readPinned(ref)
-	s.readerLifetime.RUnlock()
+	s.unpinReader(epoch)
 	if err != nil {
 		err = s.readFailure(err)
 	}
@@ -436,7 +499,7 @@ func (s *Store) acquireReader(path string) (*readerHandle, error) {
 	return h, nil
 }
 
-// Called under readerMu or an exclusive lifetime pin.
+// Called under readerMu.
 func (s *Store) evictReader(path string) *os.File {
 	if entry := s.readerFiles[path]; entry != nil {
 		h := entry.Value.(*readerHandle)
@@ -551,23 +614,28 @@ func (w *journalWriter) seal() error {
 	}
 	return nil
 }
-func (s *Store) reclaim(w *journalWriter, live map[uint64]bool, through uint64) error {
+func (s *Store) reclaim(w *journalWriter, live map[uint64]bool, through, epoch uint64) error {
 	ids, err := w.segments()
 	if err != nil {
 		return err
 	}
+	waited := false
 	for _, id := range ids {
 		if live[id] || id > through {
 			continue
 		}
+		if !waited {
+			s.waitReaders(epoch)
+			waited = true
+		}
 		path := filepath.Join(w.dir, segmentName(id))
-		s.readerLifetime.Lock()
-		if f := s.evictReader(path); f != nil {
+		s.readerMu.Lock()
+		f := s.evictReader(path)
+		s.readerMu.Unlock()
+		if f != nil {
 			f.Close()
 		}
-		err := os.Remove(path)
-		s.readerLifetime.Unlock()
-		if err != nil {
+		if err := os.Remove(path); err != nil {
 			return err
 		}
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -189,5 +190,82 @@ func TestLocationCacheAndEmptyMacroContext(t *testing.T) {
 	}
 	if got, err := Expand("{$X:}", values, ""); err != nil || got != "empty" {
 		t.Fatal(got, err)
+	}
+}
+
+func TestCalculatedFormulaSkipsQuotedAndMacroFunctionArguments(t *testing.T) {
+	macros := map[string]string{"{$M}": "/foo", "{$N}": "2"}
+	for input, want := range map[string]string{
+		`find(/h/k,,"regexp","(/var/log|/tmp)") + {$N}`:         `find(/h/k,,"regexp","(/var/log|/tmp)") + 2`,
+		`count(/h/k,10m,"regexp","x\"(/error|/warn)\\") + {$N}`: `count(/h/k,10m,"regexp","x\"(/error|/warn)\\") + 2`,
+		`{{$M}.regsub("(/foo)","\\1")} + last(/h/k)`:            `/foo + last(/h/k)`,
+		`last(/h/k],{$N})`: `last(/h/k],2)`,
+	} {
+		got, err := expandFormula(input, macros, "h", "7.4")
+		if err != nil || got != want {
+			t.Errorf("%s got %q, want %q: %v", input, got, want, err)
+		}
+	}
+}
+
+func TestWindowsLLDContextAndExpansionNesting(t *testing.T) {
+	for _, key := range []string{`{$VFS.FS.PUSED.MAX.CRIT:C:\}`, `{$VFS.FS.PUSED.MAX.CRIT:"C:\\"}`} {
+		userMacros, err := normalizeMacros(map[string]string{key: "85"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := ExpandLLD(`{$VFS.FS.PUSED.MAX.CRIT:"{#FSNAME}"}`, map[string]string{"{#FSNAME}": `C:\`}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Expand(token, userMacros, "windows")
+		if err != nil || got != "85" {
+			t.Fatal(token, got, err)
+		}
+	}
+	deep := strings.Repeat("{$A:", 25) + "{#FSNAME}" + strings.Repeat("}", 25)
+	if _, err := ExpandLLD(deep, map[string]string{"{#FSNAME}": `C:\`}, false); err == nil || !strings.Contains(err.Error(), "context nesting") {
+		t.Fatal(err)
+	}
+}
+
+func TestLocationRejectsNonCanonicalNames(t *testing.T) {
+	for _, name := range []string{"America///New_York", "./UTC", "America/./New_York", "America/New_York/", "/UTC", " UTC", "UTC ", "UTC\x00"} {
+		if _, err := LoadLocation(name); err == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if loc, err := LoadLocation("America/New_York"); err != nil || loc.String() != "America/New_York" {
+				t.Errorf("canonical lookup: %v, %v", loc, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestLocationCacheStopsGrowingAtCapacity(t *testing.T) {
+	locations.Lock()
+	before := locations.zones
+	locations.zones = make(map[string]*time.Location, 1024)
+	for i := range 1024 {
+		locations.zones[fmt.Sprintf("cached/%d", i)] = time.UTC
+	}
+	locations.Unlock()
+	defer func() {
+		locations.Lock()
+		locations.zones = before
+		locations.Unlock()
+	}()
+	if loc, err := LoadLocation("Pacific/Chatham"); err != nil || loc.String() != "Pacific/Chatham" {
+		t.Fatal(loc, err)
+	}
+	locations.RLock()
+	size := len(locations.zones)
+	locations.RUnlock()
+	if size != 1024 {
+		t.Fatalf("cache grew beyond capacity to %d entries", size)
 	}
 }

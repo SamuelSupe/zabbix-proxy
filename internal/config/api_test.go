@@ -591,3 +591,139 @@ func TestFetchBoundsTemplateParentsBeforeExport(t *testing.T) {
 		})
 	}
 }
+
+func TestBulkAPISelectorsAndExportsAreBatched(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string                     `json:"method"`
+			Params map[string]json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var result any
+		if req.Method == "configuration.export" {
+			var opts struct{ Hosts, Templates []string }
+			if err := json.Unmarshal(req.Params["options"], &opts); err != nil ||
+				len(opts.Hosts) > apiExportBatchSize || len(opts.Templates) > apiExportBatchSize {
+				t.Errorf("invalid export batch: %v, %v", opts, err)
+			}
+			hosts, templates := []map[string]string{}, []map[string]string{}
+			for _, id := range opts.Hosts {
+				hosts = append(hosts, map[string]string{"host": id})
+			}
+			for _, id := range opts.Templates {
+				templates = append(templates, map[string]string{"template": id})
+			}
+			body, err := json.Marshal(map[string]any{"zabbix_export": map[string]any{
+				"version": "7.4", "hosts": hosts, "templates": templates,
+				"triggers": []map[string]string{{"name": "cross-host", "expression": "last(/host-0/k)>0"}},
+			}})
+			if err != nil {
+				t.Error(err)
+			}
+			result = string(body)
+		} else {
+			var ids []string
+			for _, key := range []string{"hostids", "templateids", "discoveryids", "triggerids", "groupids"} {
+				if raw, ok := req.Params[key]; ok {
+					if err := json.Unmarshal(raw, &ids); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if raw, ok := req.Params["filter"]; ok {
+				var filter map[string][]string
+				if err := json.Unmarshal(raw, &filter); err != nil {
+					t.Error(err)
+				}
+				ids = filter["host"]
+			}
+			if len(ids) == 0 || len(ids) > apiGetBatchSize {
+				t.Errorf("invalid %s batch of %d selectors", req.Method, len(ids))
+			}
+			result = ids
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"result": result}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client := &apiClient{endpoint: server.URL, http: server.Client(), version: "7.4.0"}
+	ctx := context.Background()
+	ids := make([]string, 2*apiGetBatchSize+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("host-%d", i)
+	}
+	for _, tc := range []struct{ method, selector string }{
+		{"host.get", "filter.host"}, {"host.get", "hostids"}, {"template.get", "templateids"},
+		{"item.get", "hostids"}, {"trigger.get", "hostids"}, {"trigger.get", "triggerids"},
+		{"discoveryrule.get", "hostids"}, {"discoveryruleprototype.get", "hostids"},
+		{"itemprototype.get", "discoveryids"}, {"triggerprototype.get", "discoveryids"},
+		{"hostprototype.get", "discoveryids"}, {"hostgroup.get", "groupids"},
+	} {
+		t.Run(tc.method+"/"+tc.selector, func(t *testing.T) {
+			query := map[string]any{tc.selector: ids}
+			if tc.selector == "filter.host" {
+				query = map[string]any{"filter": map[string]any{"host": ids}}
+			}
+			var got []string
+			if err := getAPI(ctx, client, tc.method, query, &got); err != nil || !reflect.DeepEqual(got, ids) {
+				t.Fatalf("merged %d of %d selectors: %v", len(got), len(ids), err)
+			}
+		})
+	}
+	templates := make([]string, apiExportBatchSize+1)
+	for i := range templates {
+		templates[i] = fmt.Sprintf("template-%d", i)
+	}
+	doc, err := exportAPI(ctx, client, ids, templates)
+	if err != nil || len(doc.Hosts) != len(ids) || len(doc.Templates) != len(templates) || len(doc.Triggers) != 1 {
+		t.Fatalf("incomplete merged export: %d hosts, %d templates, %d triggers: %v", len(doc.Hosts), len(doc.Templates), len(doc.Triggers), err)
+	}
+	for i, host := range doc.Hosts {
+		if host.Host != ids[i] {
+			t.Fatalf("unexpected host order at %d: %s", i, host.Host)
+		}
+	}
+}
+
+func TestExpandHostDetachesNestedAPIPolicyValues(t *testing.T) {
+	disabled := false
+	filter := &DiscoveryFilter{Conditions: []FilterCondition{{Macro: "{#N}", Value: "original"}}}
+	c := Config{Hosts: []Host{{
+		Name: "h",
+		Items: []Item{{Key: "rule", SourceID: "source-rule", Discovery: &Discovery{
+			Prototypes: []Item{{Key: "child", SourceID: "source-child", Discovery: &Discovery{}}},
+		}}},
+		apiItems: map[string]apiObjectBinding{
+			"rule": {definition: "source-rule", native: "api-rule", prototypes: &apiPrototypeBindings{
+				items: map[string]apiObjectBinding{
+					"child": {definition: "source-child", native: "api-child", policy: &apiHostPolicy{
+						enabled:   &disabled,
+						discovery: &apiDiscoveryPolicy{replaceFilter: true, filter: filter},
+					}},
+				},
+			}},
+		},
+	}}}
+	a, err := c.ExpandHost(c.Hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &a.Items[0].Discovery.Prototypes[0]
+	if Active(child.Enabled) || child.Discovery.Filter.Conditions[0].Value != "original" {
+		t.Fatal("policy was not applied")
+	}
+	*child.Enabled = true
+	child.Discovery.Filter.Conditions[0].Value = "changed"
+	b, err := c.ExpandHost(c.Hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := b.Items[0].Discovery.Prototypes[0]
+	if Active(again.Enabled) || again.Discovery.Filter.Conditions[0].Value != "original" || disabled {
+		t.Fatal("expansion wrote into the shared policy")
+	}
+}

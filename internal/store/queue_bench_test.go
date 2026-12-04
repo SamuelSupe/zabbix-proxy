@@ -222,3 +222,31 @@ func BenchmarkMaintenanceWithLiveTrends(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkBatchBesideQuarantinedStream(b *testing.B) {
+	for _, size := range []int{1, 10000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			s, snap := benchmarkStore(b)
+			ctx := context.Background()
+			blocked := make([]Output, size+1)
+			for i := range blocked {
+				blocked[i] = Output{Category: "keyevent", Stream: "blocked", Payload: []byte("event")}
+			}
+			benchmarkOutputs(b, s, snap, blocked)
+			if err := s.Fail(ctx, []int64{1}, "barrier"); err != nil {
+				b.Fatal(err)
+			}
+			// Keep the healthy record in a separate WAL transaction so this
+			// benchmark measures candidate selection with equivalent read work.
+			benchmarkOutputs(b, s, snap, []Output{{Category: "keyevent", Stream: "healthy", Payload: []byte("event")}})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				batch, err := s.Batch(ctx, "keyevent", 1)
+				if err != nil || len(batch.IDs) != 1 || batch.IDs[0] != int64(size+2) {
+					b.Fatal(batch.IDs, err)
+				}
+			}
+		})
+	}
+}

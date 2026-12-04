@@ -83,35 +83,6 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		consoleJSON(w, 200, assessment.ActiveReport(snap))
 		return
 	}
-	g.consoleMu.Lock()
-	unlock := sync.OnceFunc(g.consoleMu.Unlock)
-	defer unlock()
-	if r.URL.Path == "/console/api/releases" && r.Method == "GET" {
-		releases, err := g.consoleReleases()
-		unlock()
-		if err != nil {
-			consoleError(w, 500, err)
-			return
-		}
-		consoleJSON(w, 200, releases)
-		return
-	}
-	draft, err := g.consoleDraft()
-	if err != nil {
-		consoleError(w, 500, err)
-		return
-	}
-	if r.URL.Path == "/console/api/workspace" && r.Method == "GET" {
-		unlock()
-		candidate, cleanup, err := g.prepareConsole(ctx, draft)
-		if err != nil {
-			consoleJSON(w, 200, map[string]any{"draft": draft, "configuration": g.ConfigurationStatus(ctx), "error": err.Error()})
-			return
-		}
-		defer cleanup()
-		consoleJSON(w, 200, map[string]any{"draft": draft, "effective": consoleEffective(candidate), "report": candidate.Report, "configuration": g.ConfigurationStatus(ctx)})
-		return
-	}
 	var request struct {
 		Zabbix         *config.API         `json:"zabbix"`
 		Query          string              `json:"query"`
@@ -126,14 +97,47 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		Dataway        *config.Dataway     `json:"dataway"`
 		ConfirmDataway bool                `json:"confirm_dataway"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
-	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(&request); err != nil {
-		consoleError(w, 400, fmt.Errorf("invalid console request: %w", err))
+	releases := r.Method == http.MethodGet && r.URL.Path == "/console/api/releases"
+	workspace := r.Method == http.MethodGet && r.URL.Path == "/console/api/workspace"
+	if !releases && !workspace {
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			consoleError(w, 400, fmt.Errorf("invalid console request: %w", err))
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			consoleError(w, 400, fmt.Errorf("trailing JSON"))
+			return
+		}
+	}
+	g.consoleMu.Lock()
+	unlock := sync.OnceFunc(g.consoleMu.Unlock)
+	defer unlock()
+	if releases {
+		releases, err := g.consoleReleases()
+		unlock()
+		if err != nil {
+			consoleError(w, 500, err)
+			return
+		}
+		consoleJSON(w, 200, releases)
 		return
 	}
-	if err = decoder.Decode(new(any)); err != io.EOF {
-		consoleError(w, 400, fmt.Errorf("trailing JSON"))
+	draft, err := g.consoleDraft()
+	if err != nil {
+		consoleError(w, 500, err)
+		return
+	}
+	if workspace {
+		unlock()
+		candidate, cleanup, err := g.prepareConsole(ctx, draft)
+		if err != nil {
+			consoleJSON(w, 200, map[string]any{"draft": draft, "configuration": g.ConfigurationStatus(ctx), "error": err.Error()})
+			return
+		}
+		defer cleanup()
+		consoleJSON(w, 200, map[string]any{"draft": draft, "effective": consoleEffective(candidate), "report": candidate.Report, "configuration": g.ConfigurationStatus(ctx)})
 		return
 	}
 	if request.Expected == "" || request.Expected != draft.Revision {
@@ -235,6 +239,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			err = nil
 		}
 	case "POST /console/api/preview":
+		unlock()
 		p, _, previewErr := g.consolePreview(ctx, draft)
 		if previewErr != nil && p.Report.SchemaVersion == 0 {
 			consoleError(w, 422, previewErr)

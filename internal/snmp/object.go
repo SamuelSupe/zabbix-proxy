@@ -39,21 +39,43 @@ type DeviceAddress struct {
 	PrefixLen int
 }
 
+var inventoryCollector Collector
+
 // CollectDevice reads standard MIB inventory through the configured endpoint.
 // A successful scalar read can refresh the device even if an optional table is unavailable.
 func CollectDevice(ctx context.Context, iface config.SNMPInterface, maxBytes int) *DeviceObservation {
+	return inventoryCollector.CollectDevice(ctx, iface, maxBytes)
+}
+
+// CollectDevice reuses idle SNMPv3 sessions from the collector.
+func (c *Collector) CollectDevice(ctx context.Context, iface config.SNMPInterface, maxBytes int) *DeviceObservation {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	x, err := Client(ctx, iface, "3s")
 	if err != nil {
 		return nil
 	}
-	if x.Connect() != nil || x.Conn == nil {
+	var identity [32]byte
+	pooled := c != nil && x.Version == gosnmp.Version3
+	if pooled {
+		identity = sessionIdentity(x)
+		x = c.borrow(x, identity)
+	} else if c != nil {
+		c.PruneIdle()
+	}
+	if x.Conn == nil && (x.Connect() != nil || x.Conn == nil) {
 		x.Close()
 		return nil
 	}
-	defer x.Close()
-	defer watchSession(x)()
+	healthy, reachable := true, false
+	finish := watchSession(x)
+	defer func() {
+		if finish() && pooled && healthy && reachable && ctx.Err() == nil {
+			c.release(x, identity)
+		} else {
+			x.Close()
+		}
+	}()
 	peer, _, err := net.SplitHostPort(x.Conn.RemoteAddr().String())
 	ip, parseErr := netip.ParseAddr(peer)
 	if err != nil || parseErr != nil {
@@ -62,16 +84,16 @@ func CollectDevice(ctx context.Context, iface config.SNMPInterface, maxBytes int
 	oids := []string{".1.3.6.1.2.1.1.1.0", ".1.3.6.1.2.1.1.2.0", ".1.3.6.1.2.1.1.3.0", ".1.3.6.1.2.1.1.5.0", ".1.3.6.1.2.1.1.6.0", ".1.3.6.1.2.1.2.1.0"}
 	values := make([]Result, len(oids))
 	if config.Active(iface.Combined) {
-		getMany(x, oids, values, 0)
+		healthy = getMany(x, oids, values, 0)
 	} else {
 		for i := range oids {
-			getMany(x, oids[i:i+1], values[i:i+1], 0)
+			healthy = getMany(x, oids[i:i+1], values[i:i+1], 0)
 			if !values[i].Reachable {
 				return nil
 			}
 		}
 	}
-	var reachable, hasValue bool
+	var hasValue bool
 	for _, v := range values {
 		reachable = reachable || v.Reachable
 		hasValue = hasValue || v.Err == nil
@@ -93,21 +115,45 @@ func CollectDevice(ctx context.Context, iface config.SNMPInterface, maxBytes int
 	}
 	remaining := min(maxBytes, 512<<10)
 	bulk := config.Active(iface.Combined)
-	readColumns := func(table string, first, last int) []gosnmp.SnmpPDU {
-		if remaining <= 0 || ctx.Err() != nil || x.Conn == nil {
-			return nil
+	readColumns := func(table string, first, last int) ([]gosnmp.SnmpPDU, error) {
+		if !healthy || x.Conn == nil {
+			return nil, errWalkTransport
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if remaining <= 0 {
+			return nil, errWalkBudget
 		}
 		start, end := table+"."+strconv.Itoa(first), table+"."+strconv.Itoa(last+1)
-		rows, size, _ := collectWalk(x, table, start, end, remaining, bulk, inventoryPDUSize)
+		rows, size, err := collectWalk(x, table, start, end, remaining, bulk, inventoryPDUSize)
+		switch err {
+		case errWalkTransport:
+			healthy = false
+		case errWalkBudget:
+			remaining = 0
+		}
 		remaining -= size
-		return rows
+		return rows, err
 	}
-	base := readColumns(ifTable, 2, 8)
-	extended := append(readColumns(ifXTable, 1, 1), readColumns(ifXTable, 15, 15)...)
-	extended = append(extended, readColumns(ifXTable, 18, 18)...)
-	d.Interfaces = deviceInterfaces(base, extended)
-	if len(d.Interfaces) > 0 {
-		d.Addresses = deviceAddresses(readColumns(ipTable, 2, 3))
+	base, err := readColumns(ifTable, 2, 8)
+	if err == nil && len(base) > 0 {
+		var extended []gosnmp.SnmpPDU
+		for _, column := range [...]int{1, 15, 18} {
+			rows, err := readColumns(ifXTable, column, column)
+			if err == nil {
+				extended = append(extended, rows...)
+			}
+			if !healthy || ctx.Err() != nil || remaining <= 0 {
+				break
+			}
+		}
+		d.Interfaces = deviceInterfaces(base, extended)
+		if len(d.Interfaces) > 0 && healthy && ctx.Err() == nil && remaining > 0 {
+			if rows, err := readColumns(ipTable, 2, 3); err == nil {
+				d.Addresses = deviceAddresses(rows)
+			}
+		}
 	}
 	if !hasValue && len(d.Interfaces) == 0 {
 		return nil

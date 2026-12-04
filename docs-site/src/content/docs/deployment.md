@@ -1,16 +1,16 @@
 ---
-title: Linux 部署
-description: 校验 Linux 发布包、配置 systemd，并规划升级和回退。
+title: Linux deployment
+description: Verify a Linux release, configure systemd, and plan upgrades and rollbacks.
 ---
 
-发布包面向 Debian 12 的 `arm64` 和 `amd64`，包含动态链接的网关、systemd 单元、配置示例和离线文档。
+The release targets Debian 12 on `arm64` and `amd64`. It includes a dynamically linked gateway, a systemd unit, sample configuration, and offline documentation.
 
-## 安装
+## Install the binary
 
-从 [GitLab 发布页](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/releases) 下载对应版本的归档和 `SHA256SUMS`，将下例的版本号替换为实际下载版本。先校验，再解压。
+Download the matching archive and `SHA256SUMS` from [GitHub releases](https://github.com/SamuelSupe/zabbix-proxy/releases). Set the version to the one you downloaded. Verify the archive before extracting it.
 
 ```sh
-version=v0.2.0
+version=v1.0.0
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -28,9 +28,9 @@ sudo install -m 0644 deploy/zabbix-proxy.service /etc/systemd/system/
 zabbix-proxy version
 ```
 
-## 配置并启动
+## Configure and start
 
-首次安装执行以下初始化。升级时继续使用现有配置和凭据。
+Initialize the configuration on first install. Keep existing configuration and credentials on upgrades.
 
 ```sh
 sudo install -d -m 0750 -o root -g zabbix-proxy /etc/zabbix-proxy
@@ -40,7 +40,7 @@ sudoedit /etc/zabbix-proxy/dataway.token
 sudoedit /etc/zabbix-proxy/proxy.yaml
 ```
 
-填写工作空间 Token 和 DataWay 基地址。将示例主机换成实际技术主机名，配置可信来源或 TLS 认证。按部署网络限制 Agent 接入端口，将管理端口留在环回或专用管理网络。保留持久的 `state_dir`。随包 systemd 单元允许写入 `/var/lib/zabbix-proxy`。
+Set the workspace token and DataWay base URL. Replace the example host with the actual technical name and configure trusted sources or TLS. Restrict agent ingress to the deployment network and keep the admin listener on loopback or a dedicated management network. Put `state_dir` on persistent storage. The bundled unit allows writes to `/var/lib/zabbix-proxy`.
 
 ```sh
 sudo -u zabbix-proxy zabbix-proxy check-config -config /etc/zabbix-proxy/proxy.yaml
@@ -51,17 +51,17 @@ sudo -u zabbix-proxy zabbix-proxy status -config /etc/zabbix-proxy/proxy.yaml
 sudo journalctl -u zabbix-proxy -n 100 --no-pager
 ```
 
-最后在目标工作空间查询对应样本。网络模板使用 ICMP 时，核对进程组在 `net.ipv4.ping_group_range` 中，并以服务账号执行 `ping -n -c 1 127.0.0.1`。需要 Web 发布时，按 [Web 控制台](../console/) 配置可写的主配置目录。
+Query the corresponding samples in the target workspace. For ICMP templates, confirm the service group is in `net.ipv4.ping_group_range` and run `ping -n -c 1 127.0.0.1` as the service user. For Web publishing, configure a writable main configuration directory as described in [Web console](../console/).
 
-## 容器运行
+## Run in a container
 
-在 Linux 中执行 `make dev-image` 和 `make image` 构建 `zabbix-proxy:dev`。镜像使用 UID 10001。为该 UID 挂载可写的持久状态目录，以及可读的配置与凭据目录。容器端口和 YAML 中的监听地址要匹配。将管理端口仅发布到受信接口。构建二进制文件和打包镜像使用同一架构。
+Run `make dev-image` and `make image` on Linux to build `zabbix-proxy:dev`. The image runs as UID 10001. Mount writable persistent state and make the configuration and credentials readable by that UID. Match the container ports to the YAML listeners and publish the admin port only on a trusted interface. Use the same architecture for the binary and image builds.
 
-## 升级和回退
+## Upgrade and roll back
 
-1. 校验新包，记录当前版本，停止服务。冷备份完整状态目录、配置、外部凭据、导入文件和旧二进制。
-2. 安装新二进制。涉及外部宏密钥时按 [状态迁移](../storage/#状态加密) 执行；涉及同步主备时在同一窗口更新双方。
-3. 用服务账号执行 `check-config`，启动服务，核对就绪、队列和工作空间数据。systemd 单元有变更时执行 `daemon-reload`。
-4. 回退前保全新版本状态，再还原相匹配的旧二进制和状态备份。单独更换二进制会遇到 WAL 格式不兼容；备份后确认的样本可能仅存在于新状态。
+1. Verify the new archive, record the current version, and stop the service. Take a cold backup of the full state directory, configuration, imports, external credentials, and old binary.
+2. Install the new binary. Follow [state migration](../storage/#state-encryption) when using external secret macros. Upgrade both members of a synchronous pair in the same window.
+3. Run `check-config` as the service user. Start the service and verify readiness, queues, and workspace data. Run `daemon-reload` if the unit changed.
+4. Before rolling back, preserve the new state, then restore the matching old binary and state backup. Older binaries may reject the new WAL format. Samples acknowledged after the backup may exist only in the new state.
 
-从已提交的源代码运行 `make release VERSION=v0.2.0` 可构建双架构归档与校验和，输出目录为 `dist/release/v0.2.0/`。源码安装单元见 [deploy 目录](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/tree/main/deploy)。
+Run `make release VERSION=v1.0.0` from committed source to produce both architecture archives and checksums in `dist/release/v1.0.0/`. See the [deployment files](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy).

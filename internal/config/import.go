@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -684,6 +685,9 @@ func bindExport(h *exportHost, source Source, path string) {
 }
 
 func decodeExport(b []byte) (export, error) {
+	if bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) && json.Valid(b) {
+		return decodeJSONExport(b)
+	}
 	if bytes.HasPrefix(bytes.TrimSpace(b), []byte("<")) {
 		m, e := xmlMap(b)
 		if e != nil {
@@ -694,18 +698,19 @@ func decodeExport(b []byte) (export, error) {
 			return export{}, e
 		}
 	}
-	var doc struct {
-		Export export `yaml:"zabbix_export"`
-	}
+	var doc exportDocument
 
 	var node yaml.Node
 	if err := yaml.Unmarshal(b, &node); err != nil {
 		return export{}, err
 	}
+	if err := validateYAMLNode(&node); err != nil {
+		return export{}, err
+	}
 	if err := node.Decode(&doc); err != nil {
 		return export{}, err
 	}
-	if issues := auditExport(&node, reflect.TypeOf(doc), "", "", "", 0); len(issues) > 0 {
+	if issues := auditExport(&node, reflect.TypeOf(doc), "", "", "", 1, new(int)); len(issues) > 0 {
 		return doc.Export, &importAuditError{Issues: issues}
 	}
 	return doc.Export, nil

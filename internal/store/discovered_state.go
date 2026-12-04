@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 type DiscoveredStateRequest struct {
@@ -23,21 +24,22 @@ func (s *Store) SetDiscoveredState(ctx context.Context, r DiscoveredStateRequest
 	if r.Host == "" || r.Item != "" && r.Trigger != "" {
 		return fmt.Errorf("select one discovered host, item or trigger")
 	}
-	snap, err := s.snapshot(0)
+	active, err := s.activeView()
 	if err != nil {
 		return err
 	}
+	snap := *active
 	found := false
-	for hi := range snap.Hosts {
-		h := &snap.Hosts[hi]
+	for hi, h := range active.Hosts {
 		if h.Name != r.Host {
 			continue
 		}
 		switch {
 		case r.Item != "":
 			for i := range h.Items {
-				it := &h.Items[i]
-				if it.Key == r.Item && it.DiscoveryParent != 0 {
+				if h.Items[i].Key == r.Item && h.Items[i].DiscoveryParent != 0 {
+					h.Items = slices.Clone(h.Items)
+					it := &h.Items[i]
 					it.ManualEnabled = &r.Enabled
 					it.Enabled = &r.Enabled
 					it.DiscoveryDisabled = false
@@ -47,8 +49,9 @@ func (s *Store) SetDiscoveredState(ctx context.Context, r DiscoveredStateRequest
 			}
 		case r.Trigger != "":
 			for i := range h.Triggers {
-				tr := &h.Triggers[i]
-				if tr.ID == r.Trigger && tr.DiscoveryParent != 0 {
+				if h.Triggers[i].ID == r.Trigger && h.Triggers[i].DiscoveryParent != 0 {
+					h.Triggers = slices.Clone(h.Triggers)
+					tr := &h.Triggers[i]
 					tr.ManualEnabled = &r.Enabled
 					tr.Enabled = &r.Enabled
 					tr.DiscoveryDisabled = false
@@ -63,11 +66,15 @@ func (s *Store) SetDiscoveredState(ctx context.Context, r DiscoveredStateRequest
 				found = true
 			}
 		}
+		if found {
+			snap.Hosts = slices.Clone(active.Hosts)
+			snap.Hosts[hi] = h
+		}
 		break
 	}
 	if !found {
 		return fmt.Errorf("discovered object not found; edit configured objects in the source configuration")
 	}
 	snap.Revision++
-	return s.append(ctx, transaction{Snapshot: snap})
+	return s.append(ctx, transaction{Snapshot: &snap})
 }

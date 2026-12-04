@@ -362,7 +362,7 @@ summary { cursor: pointer; }
 
 /* Keep routine configuration controls visible; diagnostics stay on demand. */
 .sidebar nav { margin-top: 12px; }
-.header-config-state { display: flex; gap: 18px; align-items: center; white-space: nowrap; color: #768d99; }
+.header-config-state { display: flex; gap: .5rem; align-items: center; white-space: nowrap; color: #768d99; }
 .header-config-state .button { font-size: 12px; }
 .workspace-state { padding-block: 8px; margin-top: 8px; }
 .workspace-state > span { display: inline-flex; align-items: center; gap: 8px; }
@@ -453,3 +453,6 @@ summary { cursor: pointer; }
 .template-options{position:absolute;top:100%;left:0;right:0;z-index:5;max-height:14rem;overflow:auto;background:white;color:#172033;border:1px solid #cbd5e1;border-radius:5px}
 .template-options [role=option],.template-options small{display:block;padding:.45rem .65rem;cursor:pointer}
 .template-options [role=option]:hover,.template-options .highlight{background:#e8f0ff}
+
+.language-picker { width: auto; max-width: 9rem; min-height: 32px; font: inherit; }
+.login-screen .language-picker { display: block; margin: 0 0 1rem auto; }

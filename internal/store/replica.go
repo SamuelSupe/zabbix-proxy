@@ -216,11 +216,33 @@ func (s *Store) decodeReplicaRecord(body []byte) (*replicaRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	var r replicaRecord
-	if err := json.Unmarshal(plain, &r); err != nil {
+	// Only envelopes near the record limit need an explicit payload length
+	// check. The normal decode retains raw bytes for the snapshot field alone.
+	if len(plain) > maxRecord-1024 {
+		var bounded struct{ Tx json.RawMessage }
+		if err := json.Unmarshal(plain, &bounded); err != nil {
+			return nil, err
+		}
+		if len(bounded.Tx) > maxRecord-1024 {
+			return nil, ErrRecordTooLarge
+		}
+	}
+	var wire struct {
+		replicaPosition
+		Tx *transactionWire
+	}
+	if err := json.Unmarshal(plain, &wire); err != nil {
 		return nil, err
 	}
-	if r.Sequence == 0 || r.Tx == nil || r.Tx.Replica != nil || r.Tx.HistoryCopy || r.Tx.EncryptionCopy || len(r.Tx.Relocations) != 0 {
+	if wire.Sequence == 0 || wire.Tx == nil {
+		return nil, fmt.Errorf("invalid logical replica transaction")
+	}
+	t, err := wire.Tx.transaction()
+	if err != nil {
+		return nil, err
+	}
+	r := replicaRecord{replicaPosition: wire.replicaPosition, Tx: t}
+	if t.Replica != nil || t.HistoryCopy || t.EncryptionCopy || len(t.Relocations) != 0 {
 		return nil, fmt.Errorf("invalid logical replica transaction")
 	}
 	for _, out := range r.Tx.Outputs {
@@ -265,7 +287,7 @@ func (s *Store) replicate(ctx context.Context, t transaction) error {
 func (s *Store) encodeReplicaRecord(position replicaPosition, t transaction) (*replicaRecord, error) {
 	// Check the frame budget before writing the durable intent. A transaction
 	// that cannot fit on disk must not pin the replica forever.
-	payload, err := json.Marshal(t)
+	payload, err := marshalTransaction(t)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +356,9 @@ func (s *Store) finishReplication(ctx context.Context, t *transaction) error {
 	if t == nil {
 		// After an uncertain reply the caller can reuse its inputs. Commit
 		// from the durable bytes so both replicas apply the same transaction.
+		s.mu.Unlock()
 		pending, err := s.decodeReplicaRecord(r.body)
+		s.mu.Lock()
 		if err != nil {
 			s.fault = err
 			return err
@@ -386,6 +410,7 @@ func (s *Store) ApplyReplica(ctx context.Context, from string, body []byte) erro
 		return err
 	}
 	if r.Tx.Maintenance {
+		s.replicaCompactWanted = true
 		s.replicaCheckpointWanted = s.replicaCheckpointWanted || len(r.Tx.DropSnapshots) != 0
 		if s.replicaMaintenance == nil {
 			s.replicaMaintenance = make(chan struct{})
@@ -403,19 +428,25 @@ func (s *Store) runReplicaMaintenance() {
 	if err := s.ready(ctx); err != nil {
 		return
 	}
-	moved, err := s.compactHistory(ctx)
-	if err != nil {
-		if s.fault == nil && !errors.Is(err, ErrRecordTooLarge) {
-			s.readFailure(err)
+	for s.replicaCompactWanted || s.replicaCheckpointWanted {
+		moved := false
+		if s.replicaCompactWanted {
+			s.replicaCompactWanted = false
+			var err error
+			moved, err = s.compactHistory(ctx)
+			if err != nil {
+				if s.fault == nil && !errors.Is(err, ErrRecordTooLarge) {
+					s.readFailure(err)
+				}
+				return
+			}
 		}
-		return
-	}
-	for moved || s.replicaCheckpointWanted {
-		s.replicaCheckpointWanted = false
-		if err := s.checkpointLocked(ctx); err != nil {
-			return
+		if moved || s.replicaCheckpointWanted {
+			s.replicaCheckpointWanted = false
+			if err := s.checkpointLocked(ctx); err != nil {
+				return
+			}
 		}
-		moved = false
 	}
 	_ = s.maybeCheckpoint()
 }

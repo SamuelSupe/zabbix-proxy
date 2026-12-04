@@ -1,14 +1,40 @@
+import {msg} from './i18n.js';
 export async function api(path,method='GET',body){
  const response=await fetch('/console/api/'+path,{method,credentials:'same-origin',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
  const value=await response.json();
- if(!response.ok){const error=new Error(value.error||'请求失败');error.status=response.status;error.preview=value.preview;throw error;}
+ if(!response.ok){const error=new Error(value.error||"请求失败");error.status=response.status;error.preview=value.preview;throw error;}
  return value;
 }
 export const clone=value=>structuredClone(value);
 export const pretty=value=>JSON.stringify(value,null,2);
-export const modes={active:'Agent 主动',passive:'Agent 被动',icmp:'ICMP',snmp:'SNMP agent',snmptrap:'SNMP trap',dependent:'依赖项',calculated:'计算项',internal:'内部可用性',nested:'嵌套发现'};
-export const transports={unencrypted:'明文',psk:'TLS-PSK',cert:'证书'};
-export const titles={hosts:'主机',snmp:'SNMP',templates:'模板',items:'检查项',discovery:'发现规则',triggers:'触发器',correlations:'事件关联',publish:'配置更改',dataway:'目标 DataWay',zabbix:'Zabbix Server'};
+export const modes={
+ active: "Agent 主动",
+ passive: "Agent 被动",
+ icmp:'ICMP',
+ snmp:'SNMP agent',
+ snmptrap:'SNMP trap',
+ dependent: "依赖项",
+ calculated: "计算项",
+ internal: "内部可用性",
+ nested: "嵌套发现"
+};
+export const transports={
+ unencrypted: "明文",
+ psk:'TLS-PSK',
+ cert: "证书"
+};
+export const titles={
+ hosts: "主机",
+ snmp:'SNMP',
+ templates: "模板",
+ items: "检查项",
+ discovery: "发现规则",
+ triggers: "触发器",
+ correlations: "事件关联",
+ publish: "配置更改",
+ dataway: "目标 DataWay",
+ zabbix:'Zabbix Server'
+};
 export const hasSNMP=host=>Boolean(host?.snmp_interfaces?.length);
 export const hasAgent=host=>!hasSNMP(host)||Boolean(host.agent_interfaces?.length||host.address||host.allowed_ips?.length||(host.items||[]).some(it=>!it.mode||['active','passive'].includes(it.mode)));
 export const ownerPage=(workspace,host)=>hasSNMP(workspace.effective?.hosts?.find(h=>h.host===host))?'snmp':'hosts';
@@ -45,7 +71,35 @@ export function removeObject(document,page,row){
  else {const host=row.template?(doc.templates||[]).find(t=>t.name===row.template):(doc.hosts||[]).find(h=>h.host===row.host),collection=page==='triggers'?'triggers':'items';if(host)host[collection]=(host[collection]||[]).filter(v=>!v.host_object_item).filter(v=>page==='triggers'?(v.id||v.name)!==(row.value.id||row.value.name):v.key!==row.value.key);}
  return doc;
 }
-export const stepNames={SNMP_WALK_VALUE:'SNMP walk 取值',SNMP_WALK_TO_JSON:'SNMP walk 转 JSON',SNMP_GET_VALUE:'SNMP get 格式转换',MULTIPLIER:'自定义倍数',JSONPATH:'JSONPath',XMLPATH:'XPath',JAVASCRIPT:'JavaScript',REGEX:'正则表达式',TRIM:'去除两端字符',LTRIM:'去除左侧字符',RTRIM:'去除右侧字符',REPLACE:'字符串替换',BOOL_TO_DECIMAL:'布尔值转十进制',OCTAL_TO_DECIMAL:'八进制转十进制',HEX_TO_DECIMAL:'十六进制转十进制',SIMPLE_CHANGE:'简单变化',CHANGE_PER_SECOND:'每秒变化率',DISCARD_UNCHANGED:'丢弃未变化的值',DISCARD_UNCHANGED_HEARTBEAT:'丢弃未变化的值（心跳）',VALIDATE_RANGE:'范围检查',VALIDATE_REGEX:'正则匹配检查',VALIDATE_NOT_REGEX:'正则不匹配检查',ERROR_FIELD_JSON:'JSON 错误字段',ERROR_FIELD_XML:'XML 错误字段',ERROR_FIELD_REGEX:'正则错误检查',CSV_TO_JSON:'CSV 转 JSON',CHECK_NOT_SUPPORTED:'检查不支持的值'};
+export const stepNames={
+ SNMP_WALK_VALUE: "SNMP walk 取值",
+ SNMP_WALK_TO_JSON: "SNMP walk 转 JSON",
+ SNMP_GET_VALUE: "SNMP get 格式转换",
+ MULTIPLIER: "自定义倍数",
+ JSONPATH:'JSONPath',
+ XMLPATH:'XPath',
+ JAVASCRIPT:'JavaScript',
+ REGEX: "正则表达式",
+ TRIM: "去除两端字符",
+ LTRIM: "去除左侧字符",
+ RTRIM: "去除右侧字符",
+ REPLACE: "字符串替换",
+ BOOL_TO_DECIMAL: "布尔值转十进制",
+ OCTAL_TO_DECIMAL: "八进制转十进制",
+ HEX_TO_DECIMAL: "十六进制转十进制",
+ SIMPLE_CHANGE: "简单变化",
+ CHANGE_PER_SECOND: "每秒变化率",
+ DISCARD_UNCHANGED: "丢弃未变化的值",
+ DISCARD_UNCHANGED_HEARTBEAT: "丢弃未变化的值（心跳）",
+ VALIDATE_RANGE: "范围检查",
+ VALIDATE_REGEX: "正则匹配检查",
+ VALIDATE_NOT_REGEX: "正则不匹配检查",
+ ERROR_FIELD_JSON: "JSON 错误字段",
+ ERROR_FIELD_XML: "XML 错误字段",
+ ERROR_FIELD_REGEX: "正则错误检查",
+ CSV_TO_JSON: "CSV 转 JSON",
+ CHECK_NOT_SUPPORTED: "检查不支持的值"
+};
 
 export const scopedPages=['items','discovery','triggers'];
 export function parseRoute(hash=''){
@@ -90,7 +144,7 @@ export function filterRows(rows,{host='',state='all',source='all',query=''}={}){
  return rows.filter(row=>(!host||row.host===host)&&
   (state==='all'||(state==='enabled')===(row.value.enabled!==false&&!row.disabledByHost))&&
   (source==='all'||(source==='local')===Boolean(row.local))&&
-  [row.value.host,row.value.name,row.value.key,row.value.id,row.host,row.template,row.value.tags,row.local?'本地定义':'继承 导入'].filter(v=>v!==undefined&&v!==null).map(v=>typeof v==='object'?JSON.stringify(v):String(v)).join(' ').toLowerCase().includes(text));
+  [row.value.host,row.value.name,row.value.key,row.value.id,row.host,row.template,row.value.tags,row.local?msg("本地定义"):msg("继承 导入")].filter(v=>v!==undefined&&v!==null).map(v=>typeof v==='object'?JSON.stringify(v):String(v)).join(' ').toLowerCase().includes(text));
 }
 
 export function boundHosts(workspace,template){
@@ -108,5 +162,5 @@ export function boundHosts(workspace,template){
 export function agentAuthSummary(host){
  const connect=host.tls_connect||host.transport||'unencrypted';
  const accept=host.tls_accept||[host.transport||'unencrypted'];
- return host.tls_connect||host.tls_accept?'连接 '+transports[connect]+'；接收 '+accept.map(v=>transports[v]).join('、'):transports[connect];
+ return host.tls_connect||host.tls_accept?msg("连接 {0}；接收 {1}", msg(transports[connect]), accept.map(v=>msg(transports[v])).join(msg("、"))):msg(transports[connect]);
 }

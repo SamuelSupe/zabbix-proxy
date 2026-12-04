@@ -70,8 +70,11 @@ func (e *Engine) closeProblem(ctx context.Context, host *config.Host, in *store.
 	if n := state.trimFaults(len(t.Expression) + len(host.Name) + 512); n > 0 {
 		e.warnEviction(t.ID, n)
 	}
-	if len(state.Faults) == 0 {
-		state.Problem = false
+	state.Problem = len(state.Faults) > 0
+	if state.Problem {
+		state.Fault = state.Faults[len(state.Faults)-1]
+	} else {
+		state.ExpressionOK = false
 		state.Unknown = false
 		state.Fault = ""
 	}

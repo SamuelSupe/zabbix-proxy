@@ -1,26 +1,26 @@
 ---
-title: 兼容性
-description: 查看 Linux Agent、原生语义、模板迁移、SNMP 和投递的验证范围及限制。
+title: Compatibility
+description: Check validation coverage and limits for Linux agents, native semantics, migration, SNMP, and delivery.
 ---
 
-面向现有 Zabbix Agent 与网络设备的采集和迁移。完整替代 Zabbix Server 或官方 Proxy 不在当前承诺内。使用目标配置、源版本和设备组合做验收。
+The gateway collects from existing Zabbix agents and network devices and supports migration of selected configurations. Full replacement of Zabbix Server or the official proxy is outside the current compatibility claim. Qualify the exact configuration, source version, and device combination you intend to use.
 
-## 实现和验证范围
+## Implemented and validated scope
 
-| 范围 | 现有证据及边界 |
+| Area | Evidence and limits |
 | --- | --- |
-| Linux Agent / Agent 2 | 6.0、7.0、7.4 有主动/被动与明文、PSK、证书的有界矩阵；覆盖日志轮转和重连。Windows 需独立验收。 |
-| 配置导出和 API | YAML、JSON、XML 导出与三条 Zabbix API 版本线；使用严格检查报告未支持的执行字段。 |
-| 模板执行 | 支持部分宏、预处理、依赖项、计算项、LLD、Trigger 和事件关联，按原生样本对照。复杂嵌套组合、全量参数和长窗口时序仍需验证。 |
-| SNMP / ICMP | 有 Net-SNMP 轮询和 Trap/Inform 验证，涵盖 v1/v2c/v3 的代表性组合；各厂商物理设备、MIB 和个性化 ICMP 参数需逐个评估。 |
-| DataWay | 本地模拟服务验证 Protobuf/gzip 及回执；实际目标工作空间须验证数据可查询。 |
-| WAL 与主备 | 部分进程崩溃、磁盘写满、接管和重放场景已对照；生产容量、磁盘硬件和故障策略须按部署验证。 |
+| Linux Agent / Agent 2 | Scoped active and passive checks with plaintext, PSK, and certificates across the 6.0, 7.0, and 7.4 lines, plus log rotation and reconnect. Qualify Windows separately. |
+| Export and API configuration | YAML, JSON, XML, and the three API version lines. Strict review reports unsupported execution fields. |
+| Template execution | Selected macros, preprocessing, dependent and calculated items, discovery, triggers, and event correlation are compared with native inputs. Complex nesting, all parameter combinations, and long-window timing need further qualification. |
+| SNMP / ICMP | Net-SNMP polling and trap/inform checks cover scoped v1/v2c/v3 combinations. Qualify physical vendor devices, MIBs, and custom ICMP parameters individually. |
+| DataWay | The local mock verifies protobuf/gzip and provides receipts. Query the actual workspace to validate production ingestion. |
+| WAL and failover | Evidence covers selected process crashes, disk-full recovery, failovers, and replay. Qualify production capacity, storage hardware, and failover procedures for the deployment. |
 
-HTTP agent 和 ODBC 数据库监控检查项会在导入时报不支持。简单检查仅支持本项目实现的 ICMP 键；如果模板依赖其他类型，请保留原采集，或先调整模板再验证。
+Import rejects HTTP agent and ODBC database-monitor items as unsupported. Simple checks are limited to the implemented ICMP keys. Keep such items on the original system or adapt and validate the template before migration.
 
-## 上线验收
+## Production acceptance
 
-1. 运行 `compatibility-report` 并核对所有诊断，保留输入导出、网关版本和源版本。
-2. 对关键采集、转换、发现、告警与恢复，比较原生 Zabbix 和网关相同输入下的结果。
-3. 使用实际目标工作空间验证所需类别。对新系统完成重启、积压、容量恢复及回退演练。
-4. [验证记录](../validation/) 可定位现有证据及复测脚本。原始报告的状态或 WAL 版本以报告记录日期为准。
+1. Run `compatibility-report` and review the diagnostics. Record the inputs, gateway build, and source version.
+2. Compare critical sampling, transformation, discovery, problem, and recovery results with native Zabbix using the same inputs.
+3. Query the actual target workspace for the required categories. Rehearse restart, backlog recovery, and rollback.
+4. See [Validation](../validation/) for existing evidence and its reproduction commands. Historical reports describe the status and WAL versions at the time they were written.

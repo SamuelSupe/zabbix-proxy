@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"time"
 
 	"zabbix-proxy/internal/config"
 )
@@ -14,13 +15,21 @@ import (
 // miss so an atomic replacement cannot associate bytes with the wrong inode.
 type credentialFiles struct{ entries sync.Map }
 type credentialFile struct {
-	info os.FileInfo
-	data string
+	info     os.FileInfo
+	data     string
+	cachedAt time.Time
 }
 
+const (
+	credentialMtimeWindow = 2 * time.Second
+	credentialRecheck     = 30 * time.Second
+)
+
 func (c *credentialFiles) read(path string, limit int64) (string, error) {
+	now := time.Now()
 	info, err := os.Stat(path)
 	if err != nil {
+		c.entries.Delete(path)
 		return "", err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
@@ -28,7 +37,10 @@ func (c *credentialFiles) read(path string, limit int64) (string, error) {
 	}
 	if cached, ok := c.entries.Load(path); ok {
 		entry := cached.(credentialFile)
-		if sameCredentialFile(info, entry.info) {
+		// A file read close to its mtime may have been rewritten in the same tick.
+		if now.Sub(entry.cachedAt) < credentialRecheck &&
+			entry.cachedAt.Sub(info.ModTime()) >= credentialMtimeWindow &&
+			sameCredentialFile(info, entry.info) {
 			return entry.data, nil
 		}
 	}
@@ -53,21 +65,23 @@ func (c *credentialFiles) read(path string, limit int64) (string, error) {
 		return "", fmt.Errorf("credential file changed while reading")
 	}
 	data := string(b)
-	c.entries.Store(path, credentialFile{after, data})
+	c.entries.Store(path, credentialFile{after, data, now})
 	return data, nil
 }
 
 func sameCredentialFile(a, b os.FileInfo) bool {
-	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && a.Mode() == b.Mode()
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) &&
+		a.Mode() == b.Mode() && fileChangeTime(a) == fileChangeTime(b)
 }
 
 type agentHost struct {
-	host    *config.Host
-	allowed []netip.Prefix
+	host      *config.Host
+	allowed   []netip.Prefix
+	responses [2]activeCheckCache
 }
 type agentHosts struct {
 	snap      *config.Snapshot
-	byName    map[string]agentHost
+	byName    map[string]*agentHost
 	pskRoutes map[string]agentRoute
 }
 
@@ -80,11 +94,11 @@ func (g *Gateway) hostsFor(snap *config.Snapshot) *agentHosts {
 	if index := g.hosts.Load(); index != nil && index.snap == snap {
 		return index
 	}
-	index := &agentHosts{snap: snap, byName: make(map[string]agentHost, len(snap.Hosts)), pskRoutes: make(map[string]agentRoute)}
+	index := &agentHosts{snap: snap, byName: make(map[string]*agentHost, len(snap.Hosts)), pskRoutes: make(map[string]agentRoute)}
 	for i := range snap.Hosts {
 		h := &snap.Hosts[i]
 		if _, exists := index.byName[h.Name]; !exists {
-			index.byName[h.Name] = agentHost{h, allowedPrefixes(h.Allowed)}
+			index.byName[h.Name] = &agentHost{host: h, allowed: allowedPrefixes(h.Allowed)}
 		}
 		if config.Active(h.Enabled) && config.AgentAccepts(*h, "psk") {
 			index.pskRoutes[h.Name] = agentRoute{PSKIdentity: h.PSKIdentity, PSKFile: h.PSKFile}

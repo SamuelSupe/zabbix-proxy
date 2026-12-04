@@ -159,18 +159,17 @@ func sortedOverrides(d *config.Discovery) []config.DiscoveryOverride {
 	})
 	return ordered
 }
-func rowOverrides(h *config.Host, ordered []config.DiscoveryOverride, macros map[string]string) ([]config.OverrideOperation, []string, error) {
+func rowOverrides(h *config.Host, ordered []config.DiscoveryOverride, macros map[string]string, diagnostics *discoveryErrors) ([]config.OverrideOperation, error) {
 	var result []config.OverrideOperation
-	var warnings []string
 	for _, o := range ordered {
 		match, err := discoveryFilter(h, o.Filter, macros)
 		if err != nil {
 			var unknown *lldFilterUnknown
 			if errors.As(err, &unknown) {
-				warnings = append(warnings, fmt.Sprintf("override %s: %s", o.Name, err))
+				diagnostics.add(fmt.Sprintf("override %s: %s", o.Name, err))
 				continue
 			}
-			return nil, nil, err
+			return nil, err
 		}
 		if !match {
 			continue
@@ -181,7 +180,7 @@ func rowOverrides(h *config.Host, ordered []config.DiscoveryOverride, macros map
 			break
 		}
 	}
-	return result, warnings, nil
+	return result, nil
 }
 func overrideItem(it *config.Item, ops []config.OverrideOperation) error {
 	for _, op := range ops {

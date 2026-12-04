@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -303,7 +304,7 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	})
 	if listener != nil {
 		slots := make(chan struct{}, g.Config.Workers)
-		readers := make(chan struct{}, max(32, 4*g.Config.Workers))
+		readers := make(chan struct{}, agentReaderLimit(g.Config.Workers))
 		var frameBytes atomic.Int64
 		start(func() error {
 			var delay time.Duration
@@ -366,7 +367,25 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	return result
 }
 
-const maxPSKFileBytes = 4096
+const (
+	maxPSKFileBytes       = 4096
+	agentFrameTimeout     = 10 * time.Second
+	agentHandshakeTimeout = 3 * time.Second
+	agentSmallFrame       = 64 << 10
+)
+
+func agentReaderLimit(workers int) int {
+	// Readers hold sockets before the agent has authenticated or found a route.
+	return max(32, 4*min(workers, 64))
+}
+
+func agentHandshakeDeadline(frameDeadline time.Time) time.Time {
+	handshake := time.Now().Add(agentHandshakeTimeout)
+	if frameDeadline.Before(handshake) {
+		return frameDeadline
+	}
+	return handshake
+}
 
 func (g *Gateway) tlsConfig(snap *config.Snapshot) (native.TLSConfig, map[string]string) {
 	state, digests, _ := g.tlsDirectory(snap)
@@ -404,7 +423,7 @@ func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
 
 func (g *Gateway) handleAdmitted(parent context.Context, tcp *net.TCPConn, frameBytes *atomic.Int64, admit func() bool) {
 	defer tcp.Close()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(agentFrameTimeout)
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { tcp.Close() })
@@ -415,17 +434,17 @@ func (g *Gateway) handleAdmitted(parent context.Context, tcp *net.TCPConn, frame
 	if e != nil {
 		return
 	}
-	tcp.SetDeadline(deadline)
 	var conn io.ReadWriteCloser = tcp
 	var secure *native.Conn
 	var proof string
 	if encrypted {
+		handshakeDeadline := agentHandshakeDeadline(deadline)
 		snap, err := g.Store.ActiveSnapshotView(ctx)
 		if err != nil {
 			return
 		}
 		tc, digests := g.tlsConfig(snap)
-		tc.Deadline = deadline
+		tc.Deadline = handshakeDeadline
 		tc.Context = ctx
 		secure, e = native.TLS(tcp, tc, true)
 		if e != nil {
@@ -434,6 +453,9 @@ func (g *Gateway) handleAdmitted(parent context.Context, tcp *net.TCPConn, frame
 		defer secure.Close()
 		conn = secure
 		proof = digests[secure.Identity]
+	}
+	if err := tcp.SetDeadline(deadline); err != nil {
+		return
 	}
 	b, releaseFrame, e := readAgentFrame(conn, g.Config.MaxFrame, frameBytes)
 	if e != nil {
@@ -463,12 +485,16 @@ func readAgentFrame(conn io.Reader, maxFrame int, usage *atomic.Int64) ([]byte, 
 		body, err := wire.Read(conn, maxFrame)
 		return body, func() {}, err
 	}
-	var reserved int64
+	var reserved, scratch int64
 	body, err := wire.ReadAdmitted(conn, maxFrame, func(size int64) bool {
-		if !reserveBytes(usage, size, maxFrame) {
+		// Joining a multi-chunk frame briefly holds both copies.
+		if size > agentSmallFrame {
+			scratch = size
+		}
+		if size > math.MaxInt64-scratch || !reserveBytes(usage, size+scratch, maxFrame) {
 			return false
 		}
-		reserved = size
+		reserved = size + scratch
 		return true
 	})
 	release := func() { usage.Add(-reserved) }
@@ -476,13 +502,17 @@ func readAgentFrame(conn io.Reader, maxFrame int, usage *atomic.Int64) ([]byte, 
 		release()
 		return nil, func() {}, err
 	}
+	if scratch != 0 {
+		usage.Add(-scratch)
+		reserved -= scratch
+	}
 	return body, release, nil
 }
 
 func reserveBytes(usage *atomic.Int64, size int64, maxFrame int) bool {
 	limit := max(64<<20, 4*int64(maxFrame))
 	// Keep a lane for small requests even when bulk callers fill their budget.
-	if size <= 64<<10 {
+	if size <= agentSmallFrame {
 		limit += 1 << 20
 	}
 	for {
@@ -520,11 +550,11 @@ func agentRequestHost(req wire.Request) string {
 func (g *Gateway) respondAgent(ctx context.Context, conn io.Writer, snap *config.Snapshot, req wire.Request, secure *native.Conn, addr, pskProof string) {
 	host := agentRequestHost(req)
 	entry := g.hostsFor(snap).byName[host]
-	h := entry.host
-	if h == nil || !config.Active(h.Enabled) || !entry.authorized(secure, addr) {
+	if entry == nil || !config.Active(entry.host.Enabled) || !entry.authorized(secure, addr) {
 		wire.JSON(conn, map[string]any{"response": "failed", "info": "host is not authorized"})
 		return
 	}
+	h := entry.host
 	if secure != nil && secure.Identity != "" {
 		key, err := g.files.read(h.PSKFile, maxPSKFileBytes)
 		if err != nil || pskDigest(key) != pskProof {
@@ -541,7 +571,7 @@ func (g *Gateway) respondAgent(ctx context.Context, conn io.Writer, snap *config
 			wire.JSON(conn, map[string]any{"response": "success"})
 			return
 		}
-		g.sendActiveChecks(ctx, conn, h, snap.Revision, req)
+		g.sendActiveChecks(ctx, conn, entry, snap.Revision, req)
 	case "agent data":
 		ok, failed, e := g.Store.AcceptAgent(ctx, snap, host, req.Session, req.Data)
 		if e != nil {
@@ -560,9 +590,9 @@ func (g *Gateway) respondAgent(ctx context.Context, conn io.Writer, snap *config
 }
 func versionMajor(v string) int { n, _ := strconv.Atoi(strings.SplitN(v, ".", 2)[0]); return n }
 func authorized(h *config.Host, c *native.Conn, addr string) bool {
-	return (agentHost{h, allowedPrefixes(h.Allowed)}).authorized(c, addr)
+	return (&agentHost{host: h, allowed: allowedPrefixes(h.Allowed)}).authorized(c, addr)
 }
-func (entry agentHost) authorized(c *native.Conn, addr string) bool {
+func (entry *agentHost) authorized(c *native.Conn, addr string) bool {
 	h := entry.host
 	if c == nil {
 		if !config.AgentAccepts(*h, "unencrypted") {

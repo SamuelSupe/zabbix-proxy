@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"zabbix-proxy/internal/config"
@@ -22,38 +23,27 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	if d.ConfigHash != "" && d.ConfigHash != snap.Hash {
 		return nil
 	}
-	var host *config.Host
-	var rule *config.Item
-	ruleIndex := 0
-	ownerIndex := 0
-	for i := range snap.Hosts {
-		if snap.Hosts[i].Name == d.Host {
-			ownerIndex = i
-			host = &snap.Hosts[i]
-			for j := range host.Items {
-				if host.Items[j].ID == d.Rule.ID {
-					ruleIndex = j
-					rule = &host.Items[j]
-					break
-				}
-			}
-			break
-		}
-	}
-	if rule == nil {
+	ownerIndex := slices.IndexFunc(snap.Hosts, func(h config.Host) bool { return h.Name == d.Host })
+	if ownerIndex < 0 {
 		return nil
 	}
+	host := snap.Hosts[ownerIndex]
+	ruleIndex := slices.IndexFunc(host.Items, func(item config.Item) bool { return item.ID == d.Rule.ID })
+	if ruleIndex < 0 {
+		return nil
+	}
+	rule := host.Items[ruleIndex]
 	if !sameDiscoveryDefinition(rule.Discovery, d.Rule.Discovery) {
 		return nil
 	}
-	if t.Snapshot == nil {
-		var err error
-		snap, err = s.snapshot(0)
-		if err != nil {
-			return err
+	base := snap
+	edit := func() *config.Snapshot {
+		if snap == base {
+			next := *base
+			next.Hosts = slices.Clone(base.Hosts)
+			snap = &next
 		}
-		host = &snap.Hosts[ownerIndex]
-		rule = &host.Items[ruleIndex]
+		return snap
 	}
 	parent := rule.ID
 	checkKey := discoveryLastCheck(parent)
@@ -64,7 +54,19 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	if check := strconv.FormatInt(d.CheckedAt, 10); check != s.data.State[checkKey] {
 		t.State[checkKey] = &check
 	}
-	changed := false
+	itemsChanged, triggersChanged := false, false
+	editItems := func() {
+		if !itemsChanged {
+			host.Items = slices.Clone(host.Items)
+			itemsChanged = true
+		}
+	}
+	editTriggers := func() {
+		if !triggersChanged {
+			host.Triggers = slices.Clone(host.Triggers)
+			triggersChanged = true
+		}
+	}
 	present := make(map[int64]bool, len(d.Items))
 	var items *config.DiscoveredItems
 	if len(d.Items) != 0 {
@@ -90,20 +92,20 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 			it.DiscoveryDisabled = false
 			it.DiscoverySeen = previous.DiscoverySeen
 			if !sameDiscoveryDefinition(previous, it) {
-				changed = true
+				editItems()
+				items.ReplaceKey(previous.Key, it.Key, found)
+				host.Items[found] = it
 			}
-			items.ReplaceKey(previous.Key, it.Key, found)
-			host.Items[found] = it
 		} else {
 			if t.Identity == nil {
 				t.Identity = map[string]int64{}
 			}
 			it.ID = s.data.NextItem + int64(len(t.Identity)) + 1
 			items.ReplaceKey("", it.Key, len(host.Items))
+			editItems()
 			host.Items = append(host.Items, it)
-			changed = true
 		}
-		key := identityKey(config.HostIdentity(*host), it.OriginalKey)
+		key := identityKey(config.HostIdentity(host), it.OriginalKey)
 		if s.data.Identity[key] != it.ID {
 			if t.Identity == nil {
 				t.Identity = map[string]int64{}
@@ -159,21 +161,24 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 				return fmt.Errorf("LLD trigger identity collision")
 			}
 			if !sameDiscoveryDefinition(old, tr) {
-				changed = true
+				editTriggers()
+				host.Triggers[i] = tr
 			}
-			host.Triggers[i] = tr
 		} else {
 			triggerIndex[tr.ID] = len(host.Triggers)
+			editTriggers()
 			host.Triggers = append(host.Triggers, tr)
-			changed = true
 		}
 	}
 	for _, tr := range host.Triggers {
 		if tr.DiscoveryParent == parent {
-			mark(lostTrigger(config.HostIdentity(*host), tr.ID), triggerIDs[tr.ID], 0)
+			mark(lostTrigger(config.HostIdentity(host), tr.ID), triggerIDs[tr.ID], 0)
 		}
 	}
 
+	if itemsChanged || triggersChanged {
+		edit().Hosts[ownerIndex] = host
+	}
 	presentHosts := map[string]bool{}
 	updates, _ := config.ReconcileDiscoveredHosts(snap.Hosts, d.Hosts)
 	renames := map[string]string{}
@@ -181,6 +186,7 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	refreshedRules := map[string]map[int64]bool{}
 	for _, update := range updates {
 		found, child := update.Index, update.Host
+		child.Items = slices.Clone(child.Items)
 		var before config.Host
 		if found >= 0 {
 			before = snap.Hosts[found]
@@ -214,8 +220,8 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		presentHosts[config.HostIdentity(child)] = true
 		updated[config.HostIdentity(child)] = true
 		if found < 0 {
+			edit()
 			snap.Hosts = append(snap.Hosts, child)
-			changed = true
 			continue
 		}
 		// The persisted host already includes supplemental checks. Compare the
@@ -242,18 +248,28 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 		}
 		oldName := before.Name
 		if !sameDiscoveryDefinition(before, child) {
-			snap.Hosts[found] = child
-			changed = true
+			edit().Hosts[found] = child
 		}
 		if oldName != child.Name {
 			renames[oldName] = child.Name
 		}
 	}
 	if len(renames) != 0 {
-		for i := range snap.Hosts {
-			if !updated[config.HostIdentity(snap.Hosts[i])] {
-				config.RebindHostReferences(snap.Hosts[i:i+1], renames)
+		if err := s.outsideWriteLock(func() error {
+			// Rebinding can edit nested trigger definitions across the graph.
+			next, _, err := config.ProjectConfiguration(nil, snap)
+			if err != nil {
+				return err
 			}
+			for i := range next.Hosts {
+				if !updated[config.HostIdentity(next.Hosts[i])] {
+					config.RebindHostReferences(next.Hosts[i:i+1], renames)
+				}
+			}
+			snap = next
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -271,13 +287,11 @@ func (s *Store) discover(t *transaction, d *DiscoveryResult) error {
 	}
 
 	if hasMissing || len(unlinkedRules) != 0 {
-		expired, err := s.expireDiscovery(t, snap, ownerIndex, *rule, d, unlinkedRules)
-		if err != nil {
+		if err := s.expireDiscovery(t, snap, edit, ownerIndex, rule, d, unlinkedRules); err != nil {
 			return err
 		}
-		changed = changed || expired
 	}
-	if changed {
+	if snap != base {
 		snap.Revision = s.data.Revision + 1
 		t.Snapshot = snap
 	}
@@ -350,10 +364,10 @@ const discoveryDeadlineLimit int64 = 2145916800 // 2038-01-01 00:00:00 UTC
 
 // expireDiscovery is scoped to the rule that just ran. Changes in other rules
 // can only result from the deletion of a host, master item or parent rule.
-func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerIndex int, rule config.Item, d *DiscoveryResult, unlinkedRules map[int64]bool) (bool, error) {
+func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, edit func() *config.Snapshot, ownerIndex int, rule config.Item, d *DiscoveryResult, unlinkedRules map[int64]bool) error {
 	remove, disable, err := config.DiscoveryLifetimes(rule)
 	if err != nil {
-		return false, err
+		return err
 	}
 	protectDisabled := strings.HasPrefix(rule.SemanticsVersion, "7.")
 	canDelete := func(enabled *bool, disabledByDiscovery bool) bool {
@@ -392,7 +406,26 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 		}
 	}
 
-	changed := false
+	due := func(key string, enabled *bool, disabledByDiscovery bool, id int64) bool {
+		return canDelete(enabled, disabledByDiscovery) && expired(key, remove, id) ||
+			config.Active(enabled) && expired(key, disable, id)
+	}
+	before := snap.Hosts[ownerIndex]
+	dueItems := func(it config.Item) bool {
+		return it.DiscoveryParent == rule.ID && due(lostItem(it.ID), it.Enabled, it.DiscoveryDisabled, it.ID)
+	}
+	dueTriggers := func(tr config.Trigger) bool {
+		return tr.DiscoveryParent == rule.ID && due(lostTrigger(config.HostIdentity(before), tr.ID), tr.Enabled, tr.DiscoveryDisabled, 0)
+	}
+	dueHosts := func(h config.Host) bool {
+		return unlinkedRules[h.DiscoveryParent] || h.DiscoveryOwner == before.Name && h.DiscoveryParent == rule.ID &&
+			due(lostHost(config.HostIdentity(h)), h.Enabled, h.DiscoveryDisabled, 0)
+	}
+	if !slices.ContainsFunc(before.Items, dueItems) && !slices.ContainsFunc(before.Triggers, dueTriggers) &&
+		!slices.ContainsFunc(snap.Hosts, dueHosts) {
+		return nil
+	}
+	snap = edit()
 	owner := &snap.Hosts[ownerIndex]
 	ownerName := owner.Name
 	itemIDs := make(map[string]int64, len(owner.Items))
@@ -416,18 +449,17 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 		return removed[id]
 	}
 	removedItems := false
-	items := owner.Items[:0]
+	items := make([]config.Item, 0, len(owner.Items))
 	for _, item := range owner.Items {
 		key := lostItem(item.ID)
 		if removing(item.ID) {
 			clearItem(item)
-			changed, removedItems = true, true
+			removedItems = true
 			continue
 		}
 		if item.DiscoveryParent == rule.ID && config.Active(item.Enabled) && expired(key, disable, item.ID) {
 			enabled := false
 			item.Enabled, item.DiscoveryDisabled = &enabled, true
-			changed = true
 		}
 		items = append(items, item)
 	}
@@ -444,9 +476,8 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 		t.State["trigger:"+key] = nil
 		fence := strconv.FormatInt(s.data.NextInput, 10) + "/" + strconv.FormatInt(s.data.Revision+1, 10)
 		t.State["trigger:retired:"+key] = &fence
-		changed = true
 	}
-	triggers := owner.Triggers[:0]
+	triggers := make([]config.Trigger, 0, len(owner.Triggers))
 	for _, tr := range owner.Triggers {
 		key := lostTrigger(config.HostIdentity(*owner), tr.ID)
 		ownRule := tr.DiscoveryParent == rule.ID
@@ -461,7 +492,7 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 				}
 				refs, err := d.References(expr)
 				if err != nil {
-					return false, err
+					return err
 				}
 				for _, ref := range refs {
 					if name, key, ok := strings.Cut(strings.TrimPrefix(ref, "/"), "/"); ok &&
@@ -482,7 +513,6 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 		if ownRule && config.Active(tr.Enabled) && expired(key, disable, 0) {
 			enabled := false
 			tr.Enabled, tr.DiscoveryDisabled = &enabled, true
-			changed = true
 		}
 		triggers = append(triggers, tr)
 	}
@@ -516,7 +546,6 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 	for i, h := range snap.Hosts {
 		key := lostHost(config.HostIdentity(h))
 		if removedHosts[i] {
-			changed = true
 			t.State[key] = nil
 			for _, item := range h.Items {
 				clearItem(item)
@@ -530,7 +559,6 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 			config.Active(h.Enabled) && expired(key, disable, 0) {
 			enabled := false
 			h.Enabled, h.DiscoveryDisabled = &enabled, true
-			changed = true
 		}
 		hosts = append(hosts, h)
 	}
@@ -539,11 +567,11 @@ func (s *Store) expireDiscovery(t *transaction, snap *config.Snapshot, ownerInde
 	if len(retired) != 0 {
 		outputs, err := d.Recover(d.CheckedAt, retired)
 		if err != nil {
-			return false, err
+			return err
 		}
 		for _, o := range outputs {
 			t.Outputs = append(t.Outputs, queuedOutput{ID: s.data.NextOutput + int64(len(t.Outputs)) + 1, Output: o})
 		}
 	}
-	return changed, nil
+	return nil
 }

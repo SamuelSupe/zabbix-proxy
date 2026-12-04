@@ -181,19 +181,5 @@ func normalizeCorrelations(source []Correlation) ([]Correlation, error) {
 	return rules, nil
 }
 func mergeCorrelations(base, local []Correlation) []Correlation {
-	out := append([]Correlation(nil), base...)
-	for _, v := range local {
-		found := false
-		for i, b := range out {
-			if b.Name == v.Name {
-				out[i] = overlay(b, v)
-				found = true
-				break
-			}
-		}
-		if !found {
-			out = append(out, v)
-		}
-	}
-	return out
+	return mergeNamed(base, local, func(rule Correlation) string { return rule.Name })
 }

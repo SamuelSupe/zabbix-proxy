@@ -8,11 +8,7 @@ import (
 // Each immutable configuration carries cache generations, so A -> B -> A cannot
 // revive A's old counter even when no value was collected under B. Queued old
 // revisions retain their own generation; unrelated changes preserve the cache.
-func (s *Store) preprocessingEpochs(next *config.Snapshot) error {
-	old, err := s.snapshot(0)
-	if err != nil && err != ErrEmpty {
-		return err
-	}
+func preprocessingEpochs(next, old *config.Snapshot) {
 	previous := map[int64]config.Item{}
 	if old != nil {
 		for _, host := range old.Hosts {
@@ -37,8 +33,8 @@ func (s *Store) preprocessingEpochs(next *config.Snapshot) error {
 		}
 	}
 	next.PreprocessingEpochs = epochs
-	s.inventoryEpochs(next, old)
-	s.snmpEpochs(next, old)
+	inventoryEpochs(next, old)
+	snmpEpochs(next, old)
 	previousHosts := map[string]config.Host{}
 	if old != nil {
 		for _, h := range old.Hosts {
@@ -70,10 +66,9 @@ func (s *Store) preprocessingEpochs(next *config.Snapshot) error {
 		main, _ := config.AgentForItem(h, config.Item{})
 		next.AgentAvailabilityEpochs[h.Name] = epochs[main.ID]
 	}
-	return nil
 }
 
-func (s *Store) inventoryEpochs(next, old *config.Snapshot) {
+func inventoryEpochs(next, old *config.Snapshot) {
 	previous := map[string]config.Host{}
 	if old != nil {
 		for _, host := range old.Hosts {

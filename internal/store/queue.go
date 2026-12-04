@@ -247,7 +247,7 @@ func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
 			}
 		}
 
-		s.readerLifetime.RLock()
+		epoch := s.pinReader()
 		s.mu.Unlock()
 		result := make([]Input, 0, len(selected))
 		var readErr error
@@ -269,8 +269,7 @@ func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
 			}
 			result = append(result, copyInput(inputs[c.ref.Index]))
 		}
-		// Close can hold mu while waiting for readers. Release the pin first.
-		s.readerLifetime.RUnlock()
+		s.unpinReader(epoch)
 		s.mu.Lock()
 		if readErr != nil {
 			return nil, s.readFailure(readErr)
@@ -441,10 +440,10 @@ func (s *Store) history(ctx context.Context, item, since, until, ns int64, limit
 		start = end - limit
 	}
 	refs := slices.Clone(indexed[start:end])
-	s.readerLifetime.RLock()
+	epoch := s.pinReader()
 	s.mu.Unlock()
 	defer func() {
-		s.readerLifetime.RUnlock()
+		s.unpinReader(epoch)
 		if err != nil && ctx.Err() == nil {
 			s.mu.Lock()
 			err = s.readFailure(err)
@@ -572,9 +571,6 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 			}
 			continue
 		}
-		if barriers := s.outboxOrder[category].failedStreams[v.Stream]; len(barriers) != 0 && barriers[0] < id {
-			continue
-		}
 		if v.Stream != "" && blocked[v.Stream] {
 			continue
 		}
@@ -599,10 +595,10 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 		s.mu.Unlock()
 		return batch, nil
 	}
-	s.readerLifetime.RLock()
+	epoch := s.pinReader()
 	s.mu.Unlock()
 	defer func() {
-		s.readerLifetime.RUnlock()
+		s.unpinReader(epoch)
 		if err != nil && ctx.Err() == nil {
 			s.mu.Lock()
 			err = s.readFailure(err)
@@ -673,10 +669,10 @@ func (s *Store) ResetDeliveryBackoff(ctx context.Context, category string) error
 	}
 	const batchSize = 1024
 	var updates []deliveryUpdate
-	for _, id := range s.outputIDs(category) {
+	reset := func(id int64) error {
 		v, ok := s.data.Outbox[id]
 		if !ok || v.Failed || v.Next == 0 && v.Attempts == 0 {
-			continue
+			return nil
 		}
 		updates = append(updates, deliveryUpdate{ID: id, Action: "replay"})
 		if len(updates) == batchSize {
@@ -684,6 +680,21 @@ func (s *Store) ResetDeliveryBackoff(ctx context.Context, category string) error
 				return err
 			}
 			updates = updates[:0]
+		}
+		return nil
+	}
+	for _, id := range s.outputIDs(category) {
+		if err := reset(id); err != nil {
+			return err
+		}
+	}
+	if q := s.outboxOrder[category]; q != nil {
+		for _, ids := range q.blocked {
+			for id := range ids {
+				if err := reset(id); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if len(updates) == 0 {
@@ -717,7 +728,7 @@ func (s *Store) Replay(ctx context.Context) error {
 func (s *Store) Cursor(ctx context.Context, id int64) (uint64, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.ready(ctx); e != nil {
+	if e := s.readyRead(ctx); e != nil {
 		return 0, 0, e
 	}
 	v := s.data.Cursors[id]
@@ -729,7 +740,7 @@ func (s *Store) Cursor(ctx context.Context, id int64) (uint64, int64, error) {
 func (s *Store) Cursors(ctx context.Context, ids []int64) (map[int64]LogCursor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return nil, err
 	}
 	if len(s.data.Cursors) == 0 {
@@ -894,7 +905,7 @@ func (s *Store) retiredInput(in *Input, key string) (bool, error) {
 func (s *Store) TriggerRetired(ctx context.Context, in *Input, host, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return false, err
 	}
 	return s.retiredInput(in, host+":"+id)

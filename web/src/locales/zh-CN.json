@@ -1,0 +1,17 @@
+{
+  "same-origin request required": "需要同源请求",
+  "invalid console request": "控制台请求无效",
+  "trailing JSON": "JSON 后存在多余内容",
+  "Zabbix configuration is required": "需要 Zabbix 配置",
+  "dataway configuration is required": "需要 DataWay 配置",
+  "configuration document is required": "需要配置文档",
+  "invalid release": "发布版本无效",
+  "release not found": "未找到发布版本",
+  "configuration cannot be resolved": "无法解析配置",
+  "host not found": "未找到主机",
+  "console route not found": "未找到控制台路径",
+  "cannot read console token file": "无法读取控制台令牌文件",
+  "console token must contain 24 to 4096 bytes": "控制台令牌必须为 24–4096 字节",
+  "invalid login request": "登录请求无效",
+  "invalid console release header": "控制台发布记录头无效"
+}

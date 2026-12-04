@@ -64,7 +64,7 @@ func (h Host) applyInheritedPolicies(items []Item, triggers []Trigger) {
 		trigger := &triggers[i]
 		binding := h.apiTriggers[triggerBindingKey(*trigger)]
 		if p := binding.policy; p != nil && trigger.SourceID == binding.definition && p.applyField(&trigger.Meta, "enabled", "trigger.get.status") {
-			trigger.Enabled = p.enabled
+			trigger.Enabled = clonePtr(p.enabled)
 		}
 	}
 }
@@ -91,10 +91,10 @@ func (p *apiHostPolicy) applyItem(item *Item, method string) {
 
 func (p *apiHostPolicy) applyFlags(meta **Metadata, enabled, discover **bool, method string) {
 	if p.enabled != nil && *p.enabled != Active(*enabled) && p.applyField(meta, "enabled", method+".status") {
-		*enabled = p.enabled
+		*enabled = clonePtr(p.enabled)
 	}
 	if p.discover != nil && *p.discover != Active(*discover) && p.applyField(meta, "discover", method+".discover") {
-		*discover = p.discover
+		*discover = clonePtr(p.discover)
 	}
 }
 

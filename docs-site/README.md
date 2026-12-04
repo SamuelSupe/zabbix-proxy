@@ -1,8 +1,10 @@
 # zabbix-proxy 文档站 / Documentation site
 
-站点以简体中文为首页，英文位于 `/en/`。两种语言使用同一组页面路径，切换语言后保留当前页面。全文搜索使用构建时生成的 Pagefind 索引。
+首页默认英文，简体中文位于 `/zh-cn/`，日文位于 `/ja/`。三种语言使用同一组页面路径，切换语言后保留当前页面。全文搜索使用构建时生成的 Pagefind 索引。
 
-Simplified Chinese is the root locale and English is under `/en/`. Pages share route names across locales, so the language picker keeps readers on the same topic. The production build includes a Pagefind full-text search index.
+English is the root locale, with Simplified Chinese under `/zh-cn/` and Japanese under `/ja/`. Previous English URLs under `/en/` redirect to the same topic. Pages share route names across locales, so the language picker keeps readers on the same topic. The production build includes a Pagefind full-text search index.
+
+日本語版は `/ja/` から開けます。言語メニューを切り替えると同じトピックを表示します。
 
 ## 构建与预览 / Build and preview
 
@@ -17,9 +19,9 @@ npm --prefix docs-site run check
 npm --prefix docs-site run preview -- --host 0.0.0.0 --port 4321
 ```
 
-浏览器打开 [中文](http://localhost:4321/) 或 [English](http://localhost:4321/en/)。用 `npm --prefix docs-site run dev` 编辑并预览页面。测试全文搜索时使用生产构建的预览。
+浏览器打开 [English](http://localhost:4321/)、[中文](http://localhost:4321/zh-cn/) 或 [日本語](http://localhost:4321/ja/)。用 `npm --prefix docs-site run dev` 编辑并预览页面。测试全文搜索时使用生产构建的预览。
 
-Open [Chinese](http://localhost:4321/) or [English](http://localhost:4321/en/) in a browser. Run `npm --prefix docs-site run dev` for live editing. Use the production preview to try full-text search.
+Open [English](http://localhost:4321/), [Chinese](http://localhost:4321/zh-cn/) or [Japanese](http://localhost:4321/ja/) in a browser. Run `npm --prefix docs-site run dev` for live editing. Use the production preview to try full-text search.
 
 ## 静态托管 / Static hosting
 
@@ -36,6 +38,6 @@ npm --prefix docs-site run check
 
 ## 更新文档 / Edit the guides
 
-中文位于 `src/content/docs/`，英文位于其 `en/` 子目录。新增或改名时同步更新相同路径的两个版本，并在 `astro.config.mjs` 中更新导航。原始验证报告位于仓库 `docs/`，站内的验证页引用其证据与复测方式。
+英文位于 `src/content/docs/`，中文和日文分别位于其 `zh-cn/`、`ja/` 子目录。新增或改名时同步更新相同路径的三个版本，并在 `astro.config.mjs` 中更新导航。原始验证报告位于仓库 `docs/`，站内的验证页引用其证据与复测方式。
 
-Chinese content lives in `src/content/docs/`, with its English counterparts in `en/`. Add or rename both versions together and update the sidebar in `astro.config.mjs`. Original qualification reports live in the repository's `docs/` directory. The validation guide indexes the evidence and reproduction commands.
+English content lives in `src/content/docs/`, with Chinese and Japanese counterparts in `zh-cn/` and `ja/`. Add or rename all three versions together and update the sidebar in `astro.config.mjs`. Original qualification reports live in the repository's `docs/` directory. The validation guide indexes the evidence and reproduction commands.

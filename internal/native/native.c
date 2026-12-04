@@ -1,7 +1,6 @@
 #include "native.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -80,47 +79,69 @@ zcontext *zcontext_new(int server,int psk,const char*ca,const char*crl,const cha
 int zcontext_acquire(zcontext*ctx){return SSL_CTX_up_ref((SSL_CTX*)ctx);}
 void zcontext_release(zcontext*ctx){SSL_CTX_free((SSL_CTX*)ctx);}
 
-zconn *zconnect(zcontext *context,int fd,int server,const char*identity,zconfig*c,char**err){
+zconn *zconnect(zcontext *context,int server,const char*identity,zconfig*c){
  zconn*z=calloc(1,sizeof(*z));if(!z)goto fail;
  c->client=identity;
  z->ssl=SSL_new((SSL_CTX*)context);if(!z->ssl)goto fail;
  // TLS 1.3 external PSKs are represented as resumed sessions. A context is
  // required when the shared listener also verifies certificate peers.
  if(server&&SSL_set_session_id_context(z->ssl,(const unsigned char*)"Zbx",3)!=1)goto fail;
- SSL_set_app_data(z->ssl,c);if(SSL_set_fd(z->ssl,fd)!=1)goto fail;
- for(;;){
-  ERR_clear_error();errno=0;
-  int result=server?SSL_accept(z->ssl):SSL_connect(z->ssl);
-  if(result==1)break;
-  int saved=errno;
-  if(SSL_get_error(z->ssl,result)!=SSL_ERROR_SYSCALL||saved!=EINTR)goto fail;
+ BIO *rbio=BIO_new(BIO_s_mem()), *wbio=BIO_new(BIO_s_mem());
+ if(!rbio||!wbio){BIO_free(rbio);BIO_free(wbio);goto fail;}
+ BIO_set_mem_eof_return(rbio,-1);
+ SSL_set_bio(z->ssl,rbio,wbio);
+ if(!SSL_set_app_data(z->ssl,c))goto fail;
+ if(server)SSL_set_accept_state(z->ssl);
+ else SSL_set_connect_state(z->ssl);
+ return z;
+ fail:zclose(z);return NULL;
+}
+
+static int ztls_error(SSL *ssl,int result){
+ switch(SSL_get_error(ssl,result)){
+ case SSL_ERROR_ZERO_RETURN:return 0;
+ case SSL_ERROR_WANT_READ:return ZTLS_WANT_READ;
+ case SSL_ERROR_WANT_WRITE:return ZTLS_WANT_WRITE;
+ default:return -1;
  }
+}
+
+int zhandshake_step(zconn*z,int*want){
+ SSL *ssl=z->ssl;
+ int server=SSL_is_server(ssl);
+ ERR_clear_error();
+ int result=server?SSL_accept(ssl):SSL_connect(ssl);
+ if(result!=1){
+  *want=ztls_error(ssl,result);
+  return *want==ZTLS_WANT_READ||*want==ZTLS_WANT_WRITE?0:-1;
+ }
+ zconfig *c=SSL_get_app_data(ssl);
+ SSL_set_app_data(ssl,NULL);
  // SSL_get_psk_identity is NULL for TLS 1.3 on some supported OpenSSL versions.
  // A callback invocation alone is not proof that the peer selected its PSK.
- const char*pi=SSL_get_psk_identity(z->ssl);if(SSL_version(z->ssl)>=TLS1_3_VERSION&&SSL_session_reused(z->ssl)&&*c->identity)pi=c->identity;
- if(!server&&*identity&&!pi)goto fail;
+ const char*pi=SSL_get_psk_identity(ssl);if(SSL_version(ssl)>=TLS1_3_VERSION&&SSL_session_reused(ssl)&&*c->identity)pi=c->identity;
+ if(!server&&*c->client&&!pi)return -1;
  if(pi)snprintf(z->identity,sizeof(z->identity),"%s",pi);
- X509*peer=SSL_get1_peer_certificate(z->ssl);if(peer){if(SSL_get_verify_result(z->ssl)!=X509_V_OK){X509_free(peer);goto fail;}dn(X509_get_subject_name(peer),z->subject,sizeof(z->subject));dn(X509_get_issuer_name(peer),z->issuer,sizeof(z->issuer));X509_free(peer);}else if(!pi)goto fail;
- SSL_set_app_data(z->ssl,NULL);return z;
- fail:*err=strdup("handshake or certificate validation failed");zclose(z);return NULL;
+ X509*peer=SSL_get1_peer_certificate(ssl);if(peer){if(SSL_get_verify_result(ssl)!=X509_V_OK){X509_free(peer);return -1;}dn(X509_get_subject_name(peer),z->subject,sizeof(z->subject));dn(X509_get_issuer_name(peer),z->issuer,sizeof(z->issuer));X509_free(peer);}else if(!pi)return -1;
+ return 1;
 }
 const char*zidentity(zconn*z){return z->identity;}const char*zissuer(zconn*z){return z->issuer;}const char*zsubject(zconn*z){return z->subject;}
 const char*zprotocol(zconn*z){return SSL_get_version(z->ssl);}
-static int zio(zconn*z,const void*p,int n,int write,int*system_error){
- for(;;){
-  ERR_clear_error();errno=0;
-  int result=write?SSL_write(z->ssl,p,n):SSL_read(z->ssl,(void*)p,n);
-  if(result>0)return result;
-  int saved=errno;
-  int error=SSL_get_error(z->ssl,result);
-  if(error==SSL_ERROR_ZERO_RETURN)return 0;
-  if(error==SSL_ERROR_SYSCALL&&saved==EINTR)continue;
-  if(error==SSL_ERROR_SYSCALL)*system_error=saved;
-  return -1;
- }
+int zread_step(zconn*z,void*p,int n){
+ ERR_clear_error();
+ int result=SSL_read(z->ssl,p,n);
+ return result>0?result:ztls_error(z->ssl,result);
 }
-int zread(zconn*z,void*p,int n,int*error){return zio(z,p,n,0,error);}
-int zwrite(zconn*z,const void*p,int n,int*error){return zio(z,p,n,1,error);}
+int zwrite_step(zconn*z,const void*p,int n){
+ ERR_clear_error();
+ int result=SSL_write(z->ssl,p,n);
+ return result>0?result:ztls_error(z->ssl,result);
+}
+int zbio_feed(zconn*z,const void*p,int n){return BIO_write(SSL_get_rbio(z->ssl),p,n);}
+int zbio_drain(zconn*z,void*p,int n){
+ BIO *bio=SSL_get_wbio(z->ssl);
+ return BIO_ctrl_pending(bio)?BIO_read(bio,p,n):0;
+}
 void zclose(zconn*z){if(z){if(z->ssl)SSL_free(z->ssl);free(z);}}
 zregex *zregex_compile(const char*pattern){
  int error;PCRE2_SIZE offset;
@@ -152,16 +173,22 @@ size_t *zregex_at(zregex*pattern,const char*input,size_t size,size_t offset,int*
  pcre2_match_context_free(ctx);pcre2_match_data_free(match);
  return out;
 }
-extern char *zjs_call_go(char*);
-static duk_ret_t js_push_reply(duk_context*ctx,void*reply){
- duk_push_string(ctx,reply);
+extern void zjs_call_go(char*,size_t,zjs_reply*);
+static duk_ret_t js_push_reply(duk_context*ctx,void*user){
+ zjs_reply *reply=user;
+ if(!reply->text){duk_push_string(ctx,reply->json);return 1;}
+ duk_push_array(ctx);
+ duk_push_string(ctx,reply->json);duk_put_prop_index(ctx,-2,0);
+ duk_push_lstring(ctx,reply->text,reply->text_size);duk_put_prop_index(ctx,-2,1);
  return 1;
 }
 static duk_ret_t js_bridge(duk_context*ctx){
- char*out=zjs_call_go((char*)duk_require_string(ctx,0));
- if(!out)return DUK_RET_ERROR;
- int status=duk_safe_call(ctx,js_push_reply,out,0,1);
- free(out);
+ duk_size_t size;
+ const char *input=duk_require_lstring(ctx,0,&size);
+ zjs_reply reply={0};
+ zjs_call_go((char*)input,size,&reply);
+ int status=duk_safe_call(ctx,js_push_reply,&reply,0,1);
+ free(reply.json);free(reply.text);
  if(status!=DUK_EXEC_SUCCESS)return duk_throw(ctx);
  return 1;
 }
@@ -218,7 +245,7 @@ int zjs_forget(zjsengine*e,const char*key,int scope){
  struct js_key request={key,scope};
  return duk_safe_call(e->ctx,js_forget,&request,0,0)==DUK_EXEC_SUCCESS;
 }
-struct js_invocation {const char *key,*code,*value,*prelude;int *execution,*discard;char **error;char *result;struct heap_budget *budget;};
+struct js_invocation {const char *key,*code,*value,*prelude;int *execution,*discard;char **error;char *result;};
 static duk_ret_t js_init_scope(duk_context*ctx,void*prelude){
  duk_push_c_function(ctx,js_bridge,1);duk_put_global_string(ctx,"__zbx_call");
  duk_eval_string(ctx,(const char *)prelude);
@@ -229,13 +256,9 @@ static duk_ret_t js_invoke(duk_context*ctx,void*user){
  duk_push_global_stash(ctx);
  if(!duk_get_prop_string(ctx,-1,"bytecode")){
   duk_pop(ctx);
-  size_t size=strlen(req->code)+50;
-  char *wrapped=malloc(size);
-  if(!wrapped){req->budget->oom=1;return DUK_RET_ERROR;}
-  snprintf(wrapped,size,"function(value){%s\n}",req->code);
-  int failed=duk_pcompile_string(ctx,DUK_COMPILE_FUNCTION,wrapped);
-  free(wrapped);
-  if(failed)return duk_throw(ctx);
+  duk_push_sprintf(ctx,"function(value){%s\n}",req->code);
+  duk_push_string(ctx,"script");
+  if(duk_pcompile(ctx,DUK_COMPILE_FUNCTION))return duk_throw(ctx);
   duk_dump_function(ctx);duk_dup(ctx,-1);duk_put_prop_string(ctx,-3,"bytecode");
  }
  duk_remove(ctx,-2);duk_load_function(ctx);duk_push_string(ctx,req->value);
@@ -269,7 +292,7 @@ static duk_ret_t js_eval_scope(duk_context*ctx,void*user){
  return 0;
 }
 char*zjs_eval(zjsengine*e,const char*key,const char*code,const char*value,int*discard,int*execution,char**err){
- struct js_invocation req={key,code,value,e->prelude,execution,discard,err,NULL,&e->budget};
+ struct js_invocation req={key,code,value,e->prelude,execution,discard,err,NULL};
  if(duk_safe_call(e->ctx,js_eval_scope,&req,0,1)!=DUK_EXEC_SUCCESS){
   const char *msg=duk_get_string(e->ctx,-1);
   *err=strdup(msg?msg:"JavaScript execution failed or out of memory");

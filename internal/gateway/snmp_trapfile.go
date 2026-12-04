@@ -55,6 +55,16 @@ type trapCursor struct {
 	Generation    uint64
 }
 
+func consumeBuffer(buffer []byte, n int) []byte {
+	if n >= len(buffer) {
+		return nil
+	}
+	if cap(buffer) > 256<<10 && len(buffer)-n < cap(buffer)/4 {
+		return append([]byte(nil), buffer[n:]...)
+	}
+	return buffer[n:]
+}
+
 // The canonical ZBXTRAP file is trusted local input from snmptrapd/SNMPTT.
 // Authentication belongs to that receiver. Its cursor advances only after all
 // routed values have committed, including during rename rotation.
@@ -186,7 +196,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 					break
 				}
 				offset += int64(n + 1)
-				buffer = buffer[n+1:]
+				buffer = consumeBuffer(buffer, n+1)
 				scan = trapHeaderScan{}
 				droppingLine = false
 				continue
@@ -199,7 +209,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 				n := headers[0][0]
 				slog.Warn("skipping invalid SNMP trap file prefix", "path", path, "offset", offset, "bytes", n)
 				offset += int64(n)
-				buffer = buffer[n:]
+				buffer = consumeBuffer(buffer, n)
 				scan = trapHeaderScan{}
 				continue
 			}
@@ -215,7 +225,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			if end > g.Config.MaxFrame {
 				slog.Warn("skipping oversized SNMP trap file record", "path", path, "offset", offset, "bytes", end)
 				offset += int64(end)
-				buffer = buffer[end:]
+				buffer = consumeBuffer(buffer, end)
 				scan = trapHeaderScan{}
 				continue
 			}
@@ -283,7 +293,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			}
 			cursor = next
 			offset = next.Offset
-			buffer = buffer[end:]
+			buffer = consumeBuffer(buffer, end)
 			scan = trapHeaderScan{}
 		}
 		if !blocked && len(buffer) > g.Config.MaxFrame {
@@ -295,7 +305,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 				droppingLine = true
 			}
 			offset += int64(n)
-			buffer = buffer[n:]
+			buffer = consumeBuffer(buffer, n)
 			scan = trapHeaderScan{}
 		}
 		if !blocked && (eof || truncated) && (rotated || truncated) {

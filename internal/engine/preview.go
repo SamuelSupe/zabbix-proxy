@@ -66,7 +66,11 @@ func TestItem(ctx context.Context, h config.Host, it config.Item, samples []Test
 			r.Error = err.Error()
 		}
 		if it.Discovery != nil && err == nil && !discard {
-			r.Discovery, err = discover(&h, it, value, int64(clock), nil, 0)
+			discovered, discoveryErr := discover(&h, it, value, int64(clock), nil, 0)
+			err = discoveryErr
+			if err == nil {
+				r.Discovery = discovered.DiscoveryResult
+			}
 			if err != nil {
 				r.Error = err.Error()
 			}

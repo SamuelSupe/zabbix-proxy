@@ -1,11 +1,11 @@
 ---
-title: SNMP 与 ICMP
-description: 直接轮询网络设备，配置 Trap、Inform、网络设备对象和 ICMP 探测。
+title: SNMP & ICMP
+description: Poll network devices directly and configure traps, informs, network device objects, and ICMP.
 ---
 
-网关直接采集 SNMP v1/v2c/v3，使用 UDP 或 TCP，无需额外的 Agent。在控制台进入 **数据采集 → SNMP** 管理设备。设备与 Agent 主机共享技术名称和底层配置。
+The gateway polls SNMP v1/v2c/v3 directly over UDP or TCP. Use **Data collection → SNMP** in the console to manage devices. Devices share technical names and underlying configuration with agent hosts.
 
-## 配置轮询
+## Configure polling
 
 ```yaml
 hosts:
@@ -26,25 +26,25 @@ hosts:
         timeout: 3s
 ```
 
-每个接口使用唯一 ID，至多一个主接口。检查项可用 `snmp_interface` 指定接口。SNMPv3 配置用户名、安全级别以及所需认证/加密文件。生产凭据使用服务账户可读的私有文件。优先使用数字 OID；厂商 MIB 通过进程启动环境的 `MIBS` 和 `MIBDIRS` 加载。
+Use a unique ID for each interface and at most one main interface. An item can set `snmp_interface` explicitly. For v3, configure the security name, level, and required authentication or privacy files. Keep production credentials in private files readable by the service user. Prefer numeric OIDs. Load vendor MIBs using the process environment's `MIBS` and `MIBDIRS`.
 
-| OID 形式 | 用途 |
+| OID syntax | Use |
 | --- | --- |
-| 普通 OID、`get[OID]` | 读取单值。相同接口和超时的普通 OID 可合并。 |
-| `walk[OID,...]` | 遍历一个或多个根。v2c/v3 使用 GETBULK，v1 使用 GETNEXT。 |
-| `OID[index,indexOID,value]` | 匹配索引列的完整值，再读目标列。 |
-| `discovery[{#MACRO},OID,...]` | 按完整索引后缀拼接发现行。 |
+| Plain OID, `get[OID]` | Read a single value. Plain OIDs sharing an interface and timeout can be combined. |
+| `walk[OID,...]` | Walk one or more roots. v2c/v3 use GETBULK, while v1 uses GETNEXT. |
+| `OID[index,indexOID,value]` | Match the full index column value and read the target column. |
+| `discovery[{#MACRO},OID,...]` | Join discovery rows by full index suffix. |
 
-7.x 支持 SNMP walk / get 格式和相应预处理。用控制台“从设备采集并测试”核对 OID 或预处理输出，试跑使用独立状态。启用的 SNMP 设备默认每 5 分钟生成 `snmp_object`，可用 `snmp_objects.enabled`、`interval` 和 `device_namespace` 调整。
+Zabbix 7.x SNMP walk/get syntax and corresponding preprocessing are supported. Use the console's live collection trial to check an OID or preprocessing output in isolated state. Enabled SNMP devices produce an `snmp_object` every five minutes by default. Configure `snmp_objects.enabled`, `interval`, and `device_namespace` to adjust this.
 
-## 接收 Trap 和 Inform
+## Receive traps and informs
 
-用 `snmp_traps.listen: 0.0.0.0:1162` 启用原生 UDP 入口，或用 `snmp_traps.file` 沿用 Snmptrapd/SNMPTT 生成的 `ZBXTRAP` 文件。使用同一通知源时只选一个入口。以上入口是启动配置。
+Set `snmp_traps.listen: 0.0.0.0:1162` for native UDP, or use `snmp_traps.file` to read a Snmptrapd/SNMPTT `ZBXTRAP` file. Route each notification through one input. The listeners are startup settings.
 
-接收器按设备接口的来源与凭据校验 UDP 通知；设备从其他地址发包时配置 `trap_sources`。为接口配置 `mode: snmptrap`，Key 使用 `snmptrap[正则]` 或 `snmptrap.fallback`。v2c/v3 Inform 提交 WAL 后才确认。普通 UDP Trap 无确认；文件入口按持久游标读取，轮转时保留未读完的旧文件。输出为 [日志](../dataway/)。
+The receiver validates UDP notifications against device sources and credentials. Set `trap_sources` if a device sends from another address. Use `mode: snmptrap` with `snmptrap[regex]` or `snmptrap.fallback` on the interface. v2c/v3 informs are acknowledged after WAL commit. Plain UDP traps are unacknowledged. The file input persists its offset, so keep unread rotated files available. Traps are delivered as [logs](../dataway/).
 
-## ICMP 可达性
+## Check reachability with ICMP
 
-使用 `mode: icmp` 和 `icmpping`、`icmppingloss`、`icmppingsec`。支持裸键或空参数。未设置 `icmp_interface` 时优先选择主 Agent 接口，其次主 SNMP 接口。每轮发送三个 Echo。全丢包时，三项分别返回 0、100、0。DNS、命令或权限错误属于采集失败。参见 [Linux 系统权限](../deployment/)。
+Set `mode: icmp` and use `icmpping`, `icmppingloss`, or `icmppingsec`. Bare keys and empty parameter lists are supported. Without `icmp_interface`, the gateway prefers the main agent interface and then the main SNMP interface. Each round sends three echo requests. Total loss returns 0, 100 and 0 respectively. DNS, command, or permission problems produce collection errors. See [Linux permissions](../deployment/).
 
-[完整 SNMP 示例](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/blob/main/examples/snmp.yaml) · [协议细节与原始验证](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/blob/main/docs/snmp.md)
+[Full SNMP example](https://github.com/SamuelSupe/zabbix-proxy/blob/main/examples/snmp.yaml) · [Protocol details and original evidence](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/snmp.md)

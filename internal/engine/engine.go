@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -119,12 +120,18 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		return e.readState(ctx, k)
 	}
 	var discoveryGraph *config.Snapshot
+	itemUpdates := make(map[string]string)
+	usedBytes := resultMetadataBytes(&r)
 	var process func(config.Item, string, string, *parsedPayload) error
 	process = func(item config.Item, raw, problem string, cache *parsedPayload) error {
 		if !config.Active(item.Enabled) {
 			return nil
 		}
 		item.PreprocessingEpoch = snap.PreprocessingEpochs[item.ID]
+		clear(itemUpdates)
+		staged := store.Result{State: itemUpdates}
+		var candidate *config.Snapshot
+		discoveryBytes := 0
 		value := raw
 		discard := false
 		ranPreprocessing := false
@@ -137,7 +144,19 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		}
 		if problem == "" && !discard {
 			ranPreprocessing = true
-			value, discard, err = preprocessPipelineWithJS(ctx, item, value, in.Value.Clock, in.Value.NS, get, r.State, true, nil, e.scriptRuntime(item), cache)
+			var stateErr error
+			read := func(key string) (string, error) {
+				if stateErr != nil {
+					return "", stateErr
+				}
+				var raw string
+				raw, stateErr = get(key)
+				return raw, stateErr
+			}
+			value, discard, err = preprocessPipelineWithJS(ctx, item, value, in.Value.Clock, in.Value.NS, read, staged.State, true, nil, e.scriptRuntime(item), cache)
+			if stateErr != nil {
+				return stateErr
+			}
 			if err != nil {
 				problem = err.Error()
 			}
@@ -175,13 +194,14 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			} else {
 				discovered.CheckedAt = checkedAt
 				discovered.ConfigHash = snap.Hash
-				if candidate, err := validateDiscovered(graph, discovered); err != nil {
+				candidate, err = validateDiscovered(graph, discovered.DiscoveryResult)
+				if err != nil {
 					problem = err.Error()
 				} else {
 					discovered.References = discoveryTriggerRefs
 					discovered.Recover = discoveryRecoveryOutputs
-					discoveryGraph = candidate
-					r.Discoveries = append(r.Discoveries, discovered)
+					discoveryBytes = discovered.bytes
+					staged.Discoveries = append(staged.Discoveries, discovered.DiscoveryResult)
 					problem = strings.Join(discovered.Errors, "; ")
 				}
 			}
@@ -191,64 +211,86 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if readErr != nil {
 			return readErr
 		}
-		var old struct {
-			Error string
-			Fault string
-		}
+		var old itemStatus
 		if stored != "" {
 			if err := json.Unmarshal([]byte(stored), &old); err != nil {
 				return err
 			}
 		}
-		if problem != "" {
+		remaining := maxDependentResultBytes - usedBytes
+		if item.ID == it.ID {
+			remaining = maxMasterResultBytes - usedBytes
+		}
+		size := discoveryBytes
+		switch {
+		case problem != "":
 			if !ranPreprocessing {
-				resetPreprocessing(item, r.State)
+				resetPreprocessing(item, staged.State)
 			}
-			if old.Error != problem {
-				if old.Fault == "" {
-					old.Fault = stable("fault", h.Name, strconv.FormatInt(item.ID, 10), strconv.FormatInt(in.ID, 10))
-				}
-				o, err := event(in, h, item, "unsupported", "error", problem, old.Fault)
+			if err := stageItemError(&staged, in, h, item, stateKey, old, problem, false); err != nil {
+				return err
+			}
+		case discard && !ranPreprocessing:
+			return nil
+		default:
+			if old.Error != "" {
+				o, err := event(in, h, item, "recovered", "ok", "Item collection recovered", old.Fault)
 				if err != nil {
 					return err
 				}
-				r.Outputs = append(r.Outputs, o)
+				staged.Outputs = append(staged.Outputs, o)
+				staged.State[stateKey] = ""
 			}
-			old.Error = problem
-			encoded, _ := json.Marshal(old)
-			r.State[stateKey] = string(encoded)
-			return nil
+			if !discard && item.Discovery == nil {
+				sample := store.Sample{ItemID: item.ID, Clock: in.Value.Clock, NS: in.Value.NS, Value: value, Type: item.ValueType}
+				if item.ValueType == "log" {
+					sample.Log = &store.LogMetadata{Source: in.Value.Source, Severity: in.Value.Severity, EventID: in.Value.EventID, Timestamp: in.Value.Timestamp}
+				}
+				if !plan.noHistory[item.ID] {
+					size += sampleBytes(sample, remaining-size)
+				}
+				// Avoid allocating a protobuf only to reject its base64 payload.
+				if item.ValueType != "float" && item.ValueType != "uint" &&
+					(size > remaining || 4*((len(value)+2)/3) > remaining-size) {
+					size = remaining + 1
+				}
+				if size <= remaining {
+					if err := e.updateInventory(snap, h, item, value, &staged); err != nil {
+						return err
+					}
+					if err := e.accumulateTrend(ctx, item, sample, &staged, r.State); err != nil {
+						return err
+					}
+					o, err := plan.sample(in, h, item, value)
+					if err != nil {
+						return err
+					}
+					staged.History = append(staged.History, sample)
+					staged.Outputs = append(staged.Outputs, o)
+				}
+			}
 		}
-		if discard && !ranPreprocessing {
-			return nil
-		}
-		if old.Error != "" {
-			o, err := event(in, h, item, "recovered", "ok", "Item collection recovered", old.Fault)
-			if err != nil {
+		size += resultMetadataBytes(&staged)
+		if size > 0 && size > remaining {
+			clear(staged.State)
+			resetPreprocessing(item, staged.State)
+			staged.History, staged.Outputs, staged.Discoveries, candidate = nil, nil, nil, nil
+			if err := stageItemError(&staged, in, h, item, stateKey, old, resultBudgetProblem, true); err != nil {
 				return err
 			}
-			r.Outputs = append(r.Outputs, o)
-			r.State[stateKey] = ""
+			size = resultMetadataBytes(&staged)
 		}
-		if discard || item.Discovery != nil {
+		usedBytes += size
+		maps.Copy(r.State, staged.State)
+		r.Outputs = append(r.Outputs, staged.Outputs...)
+		r.History = append(r.History, staged.History...)
+		if candidate != nil {
+			discoveryGraph = candidate
+			r.Discoveries = append(r.Discoveries, staged.Discoveries...)
+		}
+		if len(staged.History) == 0 {
 			return nil
 		}
-		if err := e.updateInventory(snap, h, item, value, &r); err != nil {
-			return err
-		}
-		sampleValue := store.Sample{ItemID: item.ID, Clock: in.Value.Clock, NS: in.Value.NS, Value: value, Type: item.ValueType}
-		if item.ValueType == "log" {
-			sampleValue.Log = &store.LogMetadata{Source: in.Value.Source, Severity: in.Value.Severity, EventID: in.Value.EventID, Timestamp: in.Value.Timestamp}
-		}
-		r.History = append(r.History, sampleValue)
-		if err := e.accumulateTrend(ctx, item, sampleValue, &r); err != nil {
-			return err
-		}
-		o, err := plan.sample(in, h, item, value)
-		if err != nil {
-			return err
-		}
-		r.Outputs = append(r.Outputs, o)
 		deps := plan.dependents[item.ID]
 		if cache == nil || value != cache.raw {
 			cache = nil
@@ -269,7 +311,17 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		if tree == nil {
 			return r, fmt.Errorf("missing compiled calculated item")
 		}
-		value := tree.eval(func(fn string, args []string) val { return e.function(ctx, snap, h, in, &r, fn, args) })
+		var readErr error
+		evalCtx := context.WithValue(ctx, evaluationReadErrorKey{}, &readErr)
+		value := tree.eval(func(fn string, args []string) val {
+			if readErr != nil {
+				return val{}
+			}
+			return e.function(evalCtx, snap, h, in, &r, fn, args)
+		})
+		if readErr != nil {
+			return r, readErr
+		}
 		problem, raw := "", ""
 		if !value.known || value.str || value.vector || math.IsNaN(value.n) || math.IsInf(value.n, 0) {
 			problem = "calculated expression cannot be evaluated"
@@ -465,7 +517,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 	}
 	// Newly written states already meet both bounds. Migrate oversized
 	// states from older revisions even when the expression stays unchanged.
-	if len(prev.Faults) > maxOpenFaults || len(raw) > maxFaultBytes {
+	if t.CorrelationMode != "TAG_VALUE" && (len(prev.Faults) > maxOpenFaults || len(raw) > maxFaultBytes) {
 		if n := prev.trimFaults(0); n > 0 {
 			e.warnEviction(t.ID, n)
 			b, _ := json.Marshal(prev)
@@ -479,7 +531,12 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			r.State[key] = string(b)
 		}
 	}
+	var readErr error
+	evalCtx := context.WithValue(ctx, evaluationReadErrorKey{}, &readErr)
 	call := func(fn string, args []string) val {
+		if readErr != nil {
+			return val{}
+		}
 		if fn == "trigger_value" {
 			// The pinned 7.4 server leaves the legacy macro as text (ZBXNEXT-10832).
 			if h.SemanticsVersion == "7.4" {
@@ -487,12 +544,15 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			}
 			return boolean(prev.Problem)
 		}
-		return e.function(ctx, s, h, in, r, fn, args)
+		return e.function(evalCtx, s, h, in, r, fn, args)
 	}
-	if len(tp.functionSlots[0])+len(tp.functionSlots[1]) != 0 {
+	if len(tp.functionSlots) != 0 {
 		call = memoizeExpressionCalls(call)
 	}
 	v := tree.eval(call)
+	if readErr != nil {
+		return readErr
+	}
 	if !v.known || v.str || v.vector || !finiteFloat(v.n) {
 		prev.Unknown = true
 		b, _ := json.Marshal(prev)
@@ -506,6 +566,9 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 	}
 	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.Recovery != "" && (t.RecoveryMode == "" || t.RecoveryMode == "RECOVERY_EXPRESSION") {
 		v = tp.recovery.eval(call)
+		if readErr != nil {
+			return readErr
+		}
 		if !v.known || v.str || v.vector || !finiteFloat(v.n) {
 			prev.Unknown = true
 			b, _ := json.Marshal(prev)
@@ -526,15 +589,12 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		state.Faults = []string{prev.Fault}
 	}
 	id := stable(strconv.FormatInt(in.ID, 10), h.Name, t.ID, fmt.Sprint(problem))
-	values, err := e.eventValues(ctx, s, h, tp, in, r, call)
+	values, err := e.eventValues(evalCtx, s, h, tp, in, r, call)
 	if err != nil {
 		return err
 	}
-	t.Tags, err = e.eventTags(h, tp, values)
-	if err != nil {
-		return err
-	}
-	t.EventName, err = e.eventName(h, tp, values, call)
+	t.Tags = e.eventTags(h, tp, values)
+	t.EventName, err = e.eventName(h, tp, values, call, &readErr)
 	if err != nil {
 		return err
 	}
@@ -549,11 +609,9 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			state.FaultNames = map[string]string{}
 		}
 		state.FaultNames[id] = t.EventName
-	}
-	if n := state.trimFaults(faultSize(t.EventName, t.Tags) + len(t.Expression) + len(h.Name)); n > 0 {
-		e.warnEviction(t.ID, n)
-	}
-	if problem {
+		if n := state.trimFaults(0); n > 0 {
+			e.warnEviction(t.ID, n)
+		}
 		o, err := triggerOutput(h, t, id, state.Fault, true, in.Value.Clock*1e9+in.Value.NS, "")
 		if err != nil {
 			return err
@@ -563,7 +621,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			r.ProblemEvents = append(r.ProblemEvents, store.ProblemEvent{Host: h.Name, Trigger: t, Fault: id, Groups: tp.groups})
 		}
 	} else {
-		remaining := []string{}
+		var matched, remaining []string
 		for _, fault := range state.Faults {
 			if t.CorrelationMode == "TAG_VALUE" {
 				old, exists := state.FaultTags[fault][t.CorrelationTag]
@@ -575,6 +633,17 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			}
 			delete(state.FaultTags, fault)
 			delete(state.FaultNames, fault)
+			matched = append(matched, fault)
+		}
+		if len(matched) != 0 {
+			cost := faultSize(t.EventName, t.Tags) + jsonSize(t.Expression, maxFaultBytes) + jsonSize(h.Name, maxFaultBytes)
+			keep := min(maxOpenFaults, maxFaultBytes/cost)
+			if drop := len(matched) - keep; drop > 0 {
+				e.warnRetention(t.ID, "trigger recovery output limit reached", drop)
+				matched = matched[drop:]
+			}
+		}
+		for _, fault := range matched {
 			recoveryID := stable(id, fault)
 			o, err := triggerOutput(h, t, recoveryID, fault, false, in.Value.Clock*1e9+in.Value.NS, "")
 			if err != nil {

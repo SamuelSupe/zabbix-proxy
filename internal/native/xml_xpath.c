@@ -12,17 +12,30 @@
 enum { xpath_result_limit=32*1024*1024 };
 static pthread_once_t xml_init=PTHREAD_ONCE_INIT;
 
+struct xpath_buffer { char *data; size_t length,capacity; };
+
 static int xpath_write(void *context,const char *data,int size) {
- xmlBufferPtr result=context;
- if(size<0||(size_t)size>xpath_result_limit-xmlBufferLength(result))return -1;
- return xmlBufferAdd(result,(const xmlChar*)data,size)==0?size:-1;
+ struct xpath_buffer *out=context;
+ if(size<0||(size_t)size> (size_t)xpath_result_limit-out->length)return -1;
+ size_t needed=out->length+(size_t)size+1;
+ if(needed>out->capacity){
+  size_t capacity=out->capacity?out->capacity*2:4096;
+  while(capacity<needed)capacity*=2;
+  if(capacity>xpath_result_limit+1)capacity=xpath_result_limit+1;
+  char *grown=realloc(out->data,capacity);
+  if(!grown)return -1;
+  out->data=grown;out->capacity=capacity;
+ }
+ memcpy(out->data+out->length,data,(size_t)size);
+ out->length+=(size_t)size;
+ out->data[out->length]=0;
+ return size;
 }
 
 static char *xpath_nodes(xmlDocPtr document,xmlNodeSetPtr nodes) {
- xmlBufferPtr result=xmlBufferCreate();
- if(!result)return NULL;
- xmlOutputBufferPtr writer=xmlOutputBufferCreateIO(xpath_write,NULL,result,NULL);
- if(!writer){xmlBufferFree(result);return NULL;}
+ struct xpath_buffer result={0};
+ xmlOutputBufferPtr writer=xmlOutputBufferCreateIO(xpath_write,NULL,&result,NULL);
+ if(!writer)return NULL;
  int count=nodes?nodes->nodeNr:0;
  int failed=0;
  for(int i=0;i<count&&!failed&&!writer->error;i++){
@@ -39,10 +52,8 @@ static char *xpath_nodes(xmlDocPtr document,xmlNodeSetPtr nodes) {
  }
  failed=failed||writer->error;
  if(xmlOutputBufferClose(writer)<0)failed=1;
- const xmlChar *content=xmlBufferContent(result);
- char *out=failed?NULL:strdup(content?(const char*)content:"");
- xmlBufferFree(result);
- return out;
+ if(failed){free(result.data);return NULL;}
+ return result.data?result.data:strdup("");
 }
 
 // Use libxml's streaming reader so XPath keeps the DOM parser's encoding support.
@@ -57,6 +68,8 @@ const char *zxml_check(const char *value,int size) {
   if(type==XML_READER_TYPE_DOCUMENT_TYPE){error="DTD is not permitted";break;}
   if(type==XML_READER_TYPE_ELEMENT){
    nodes++;
+   int attributes=xmlTextReaderAttributeCount(reader);
+   if(attributes>0)tokens+=attributes;
    if(xmlTextReaderIsEmptyElement(reader))tokens++;
    if(nodes>100000||xmlTextReaderDepth(reader)>=256){error="XML complexity limit exceeded";break;}
   }

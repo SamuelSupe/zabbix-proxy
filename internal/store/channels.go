@@ -2,12 +2,13 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"sync/atomic"
 	"zabbix-proxy/internal/config"
 )
 
@@ -21,7 +22,8 @@ type journalWriter struct {
 	segment                      uint64
 	offset                       int64
 	sequence, checkpointSequence uint64
-	bytesSinceCheckpoint         int64
+	bytesSinceCheckpoint         atomic.Int64
+	recordsSinceCheckpoint       atomic.Uint64
 	committed                    uint64
 }
 
@@ -87,10 +89,17 @@ func (s *Store) recordSequence(ref recordRef) uint64 {
 	}
 	return 0
 }
+func (w *journalWriter) checkpointDue() bool {
+	return w.recordsSinceCheckpoint.Load() >= 4096 || w.bytesSinceCheckpoint.Load() >= checkpointBytes
+}
+
 func (s *Store) maybeCheckpoint() error {
-	needed := s.sequence-s.checkpointSequence >= 4096 || s.bytesSinceCheckpoint >= checkpointBytes
+	if s.checkpointDone != nil {
+		return nil
+	}
+	needed := s.checkpointDue()
 	for _, w := range s.channels {
-		needed = needed || w.sequence-w.checkpointSequence >= 4096 || w.bytesSinceCheckpoint >= checkpointBytes
+		needed = needed || w.checkpointDue()
 	}
 	if needed {
 		if s.online {
@@ -128,8 +137,17 @@ func (s *Store) outsideWriteLock(write func() error) error {
 func (s *Store) commitCore(t transaction) error {
 	var ref recordRef
 	err := s.outsideWriteLock(func() error {
+		if err := t.prepareSnapshot(); err != nil {
+			return err
+		}
 		var err error
 		ref, err = s.journalWriter.appendRecord(t)
+		if err == nil && len(t.History) != 0 {
+			t.historySizes = make([]uint32, len(t.History))
+			for i, sample := range t.History {
+				t.historySizes[i] = historySampleSize(sample)
+			}
+		}
 		return err
 	})
 	if err != nil {
@@ -152,18 +170,29 @@ func (s *Store) append(ctx context.Context, t transaction) error {
 		if t.Snapshot.Sensitive && s.cipher == nil {
 			return fmt.Errorf("external macro secrets require state encryption via %s", StateKeyEnvironment)
 		}
-		config.PrepareHostObjects(t.Snapshot)
-		for hi := range t.Snapshot.Hosts {
-			h := &t.Snapshot.Hosts[hi]
-			for ii := range h.Items {
-				it := &h.Items[ii]
-				if it.HostObjectItem && it.ID == 0 {
-					it.ID = s.itemID(&t, config.HostIdentity(*h), itemIdentityKey(*it))
+		if t.snapshotRaw == nil {
+			old, _ := s.activeView()
+			if err := s.outsideWriteLock(func() error {
+				// The write gate keeps identity stable while preparing this graph.
+				t.Snapshot.Hosts = slices.Clone(t.Snapshot.Hosts)
+				config.PrepareHostObjects(t.Snapshot)
+				for hi := range t.Snapshot.Hosts {
+					h := &t.Snapshot.Hosts[hi]
+					for ii := range h.Items {
+						it := &h.Items[ii]
+						if it.HostObjectItem && it.ID == 0 {
+							it.ID = s.itemID(&t, config.HostIdentity(*h), itemIdentityKey(*it))
+						}
+					}
 				}
+				preprocessingEpochs(t.Snapshot, old)
+				return t.prepareSnapshot()
+			}); err != nil {
+				return err
 			}
-		}
-		if err := s.preprocessingEpochs(t.Snapshot); err != nil {
-			return err
+			if err := s.ready(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	if s.replica != nil {
@@ -174,22 +203,26 @@ func (s *Store) append(ctx context.Context, t transaction) error {
 
 func (s *Store) appendLocal(t transaction) error {
 	if len(t.Outputs) > 0 {
-		// Validate the entire computation before any channel is prepared.
-		p, err := json.Marshal(t)
-		if err != nil {
-			return err
-		}
-		if len(p) > maxRecord {
-			return fmt.Errorf("transaction exceeds WAL record limit")
-		}
 		var prepared []queuedOutput
-		err = s.outsideWriteLock(func() error {
+		var validationErr error
+		err := s.outsideWriteLock(func() error {
+			// Replica encoding already validated the full logical transaction.
+			if t.Replica == nil {
+				p, err := marshalTransaction(t)
+				if err != nil {
+					validationErr = err
+					return err
+				}
+				if len(p) > maxRecord {
+					return ErrRecordTooLarge
+				}
+			}
 			var err error
 			prepared, err = s.prepareOutputs(t.Outputs)
 			return err
 		})
 		if err != nil {
-			if !errors.Is(err, ErrRecordTooLarge) {
+			if validationErr == nil && !errors.Is(err, ErrRecordTooLarge) {
 				s.fault = err
 			}
 			return err

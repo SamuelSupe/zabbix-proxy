@@ -15,20 +15,22 @@ var dependencyMu sync.Mutex
 
 type configPass struct {
 	*Config
-	ctx                  context.Context
-	templates            map[string]*Template
-	sourceIDs            []uint64
-	secretNames          map[string]bool
-	secrets              map[SecretReference]string
-	failures             map[SecretReference]error
-	client               *http.Client
-	token                string
-	vaultFailure         error
-	inspected, validated int
+	ctx          context.Context
+	templates    map[string]*Template
+	sourceIDs    []uint64
+	secretNames  map[string]map[string]bool
+	loggedMacros map[string]bool
+	secrets      map[SecretReference]string
+	failures     map[SecretReference]error
+	client       *http.Client
+	token        string
+	vaultFailure error
+	prototypes   map[[32]byte]validatedPrototype
+	projection   *PreparedProjection
 }
 
 func newConfigPass(ctx context.Context, c *Config) *configPass {
-	p := &configPass{Config: c, ctx: ctx, templates: make(map[string]*Template, len(c.Templates)), secretNames: make(map[string]bool), secrets: make(map[SecretReference]string)}
+	p := &configPass{Config: c, ctx: ctx, templates: make(map[string]*Template, len(c.Templates)), secretNames: make(map[string]map[string]bool), secrets: make(map[SecretReference]string), loggedMacros: make(map[string]bool)}
 	for i := range c.Templates {
 		t := &c.Templates[i]
 		p.templates[t.Name] = t
@@ -79,5 +81,30 @@ func (c *Config) passFor(ctx context.Context) (*configPass, func()) {
 		p.ctx = prior
 		stop()
 		cancel()
+	}
+}
+
+// PreparedProjection is the result observed during a sequential configuration review.
+type PreparedProjection struct {
+	Current  *Snapshot
+	Revision int64
+	Hash     string
+	Snapshot *Snapshot
+	Impact   ProjectionImpact
+}
+
+// CaptureProjection lets a review retain the projection that its graph check
+// computes. Call release before publishing the compiled snapshot.
+func (c *Config) CaptureProjection() (*PreparedProjection, func(*Snapshot)) {
+	projection := &PreparedProjection{}
+	if c.pass == nil {
+		return projection, func(*Snapshot) {}
+	}
+	c.pass.projection = projection
+	return projection, func(s *Snapshot) {
+		c.pass.projection = nil
+		if s != nil {
+			s.preparedProjection = nil
+		}
 	}
 }

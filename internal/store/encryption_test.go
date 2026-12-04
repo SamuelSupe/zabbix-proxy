@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/cipher"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -234,10 +236,15 @@ func TestConcurrentEncryptedReadsSurviveLRUEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(StateKeyEnvironment, key)
-	s, _ := seedQueue(t, t.TempDir())
+	dir := t.TempDir()
+	s, _ := seedQueue(t, dir)
 	defer s.Close()
 	for id := int64(1); id <= 18; id++ {
-		if err := appendFixture(s, ctx, transaction{History: []Sample{{ItemID: id, Clock: 100, Value: "original"}}}); err != nil {
+		if id == 1 {
+			// A real legacy frame lets the test pause its decrypt without changing
+			// the new per-record key derivation or the file-reader path.
+			appendLegacyHistory(t, s)
+		} else if err := appendFixture(s, ctx, transaction{History: []Sample{{ItemID: id, Clock: 100, Value: "original"}}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Checkpoint(ctx); err != nil {
@@ -255,8 +262,8 @@ func TestConcurrentEncryptedReadsSurviveLRUEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := s.readerOrder.Front().Value.(*readerHandle)
-	delay := &stalledDecrypt{AEAD: s.cipher.aead, entered: make(chan struct{}), resume: make(chan struct{})}
-	s.cipher.aead = delay
+	delay := &stalledDecrypt{AEAD: s.cipher.legacyAEAD, entered: make(chan struct{}), resume: make(chan struct{})}
+	s.cipher.legacyAEAD = delay
 	resume := sync.OnceFunc(func() { close(delay.resume) })
 	defer resume()
 	one := make(chan error, 1)
@@ -292,5 +299,88 @@ func TestConcurrentEncryptedReadsSurviveLRUEviction(t *testing.T) {
 	}
 	if _, err := first.file.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("released reader remains open", err)
+	}
+	s.Close()
+	restored, err := Open(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	for _, id := range []int64{1, 18} {
+		rows, err := restored.History(ctx, id, 0, 1)
+		if err != nil || len(rows) != 1 || rows[0].Value != "original" {
+			t.Fatal("recovery lost mixed-version encrypted history", id, rows, err)
+		}
+	}
+}
+
+func appendLegacyHistory(t *testing.T, s *Store) {
+	t.Helper()
+	if err := s.Checkpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seq := s.sequence + 1
+	tx := transaction{History: []Sample{{ItemID: 1, Clock: 100, Value: "original"}}}
+	raw, err := json.Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := legacySealed(s.cipher, raw, "wal:", seq)
+	record := frame(seq, sealed)
+	if err := os.WriteFile(filepath.Join(s.dir, segmentName(seq)), record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(tx, recordRef{Segment: seq, Size: uint32(len(record)), Sequence: seq})
+}
+
+func legacySealed(c *stateCipher, raw []byte, purpose string, seq uint64) []byte {
+	nonce := make([]byte, c.legacyAEAD.NonceSize())
+	header := append([]byte(sealedMagicV1), nonce...)
+	aad := binary.LittleEndian.AppendUint64([]byte(purpose), seq)
+	return c.legacyAEAD.Seal(header, nonce, raw, aad)
+}
+
+func TestStateCipherV2AndLegacyV1(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("42", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(StateKeyEnvironment, key)
+	c, err := configuredStateCipher(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("test state")
+	const purpose, seq = "wal:metric", 17
+	first, err := c.seal(raw, purpose, seq)
+	if err != nil || !bytes.HasPrefix(first, []byte(sealedMagicV2)) {
+		t.Fatal("missing v2 prefix", err)
+	}
+	second, err := c.seal(raw, purpose, seq)
+	if err != nil || bytes.Equal(first[len(sealedMagicV2):len(sealedMagicV2)+stateSaltSize], second[len(sealedMagicV2):len(sealedMagicV2)+stateSaltSize]) {
+		t.Fatal("v2 reused the per-record salt", err)
+	}
+	legacy := legacySealed(c, raw, purpose, seq)
+	for _, sealed := range [][]byte{first, second, legacy} {
+		plain, err := c.unseal(bytes.Clone(sealed), purpose, seq)
+		if err != nil || !bytes.Equal(plain, raw) {
+			t.Fatal("old or new record did not round trip", err)
+		}
+		if _, err := c.unseal(bytes.Clone(sealed), purpose, seq+1); err == nil {
+			t.Fatal("wrong sequence authenticated")
+		}
+		if _, err := c.unseal(bytes.Clone(sealed), "checkpoint", seq); err == nil {
+			t.Fatal("wrong purpose authenticated")
+		}
+	}
+	damaged := bytes.Clone(first)
+	damaged[len(sealedMagicV2)] ^= 1
+	if _, err := c.unseal(damaged, purpose, seq); err == nil {
+		t.Fatal("damaged v2 salt authenticated")
+	}
+	if _, err := c.unseal(first[:len(sealedMagicV2)+stateSaltSize], purpose, seq); err == nil {
+		t.Fatal("truncated v2 frame accepted")
 	}
 }

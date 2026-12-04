@@ -29,7 +29,7 @@ func readAPIHostPrototypes(ctx context.Context, client *apiClient, rules []strin
 	query := apiPrototypeQuery(client.version, rules, "hostid templateid host name status discover custom_interfaces inventory_mode")
 	query["selectTemplates"], query["selectGroupLinks"], query["selectGroupPrototypes"] = []string{"host"}, []string{"groupid"}, []string{"name"}
 	query["selectMacros"], query["selectTags"], query["selectInterfaces"] = []string{"macro", "value", "type"}, "extend", "extend"
-	if err := client.call(ctx, "hostprototype.get", query, &values); err != nil {
+	if err := getAPI(ctx, client, "hostprototype.get", query, &values); err != nil {
 		return err
 	}
 	used, missingGroups := map[string]bool{}, map[string]bool{}
@@ -76,7 +76,7 @@ func readAPIHostPrototypes(ctx context.Context, client *apiClient, rules []strin
 			ID   string `json:"groupid"`
 			Name string
 		}
-		if err := client.call(ctx, "hostgroup.get", map[string]any{"groupids": ids, "output": []string{"groupid", "name"}}, &rows); err != nil {
+		if err := getAPI(ctx, client, "hostgroup.get", map[string]any{"groupids": ids, "output": []string{"groupid", "name"}}, &rows); err != nil {
 			return err
 		}
 		for _, g := range rows {

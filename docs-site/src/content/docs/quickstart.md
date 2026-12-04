@@ -1,13 +1,13 @@
 ---
-title: 快速开始
-description: 在 Linux 上连接真实 Zabbix Agent，用模拟 DataWay 验证一条完整的数据链路。
+title: Quick start
+description: Connect a real Zabbix agent and verify end-to-end collection with a mock DataWay.
 ---
 
-在同一个 Linux 环境中运行网关、模拟 DataWay 和 Zabbix Agent 或 Agent 2，最终检查实际解码出的采集回执。
+Run the gateway, a mock DataWay, and Zabbix Agent or Agent 2 in the same Linux environment. Check the decoded receipts to confirm collection and delivery.
 
-## 准备环境
+## Prerequisites
 
-macOS 用户在 OrbStack Linux 中执行以下命令。从仓库根目录构建两个 Linux 二进制文件。构建容器提供 Go 和所需的原生库。
+On macOS, use OrbStack Linux. Build both Linux binaries from the repository root. The development container supplies Go and the native libraries.
 
 ```sh
 make dev-image
@@ -16,9 +16,9 @@ mkdir -p var/docs-demo
 cp examples/token.example var/docs-demo/mock.token
 ```
 
-## 启动演示
+## Start the demo
 
-创建 `var/docs-demo/proxy.yaml`。这个配置把演示流量限制在环回网卡，状态保存在独立目录。
+Create `var/docs-demo/proxy.yaml`. This configuration keeps demo traffic on loopback and uses a dedicated state directory.
 
 ```yaml
 listen: 127.0.0.1:10051
@@ -40,31 +40,31 @@ hosts:
         delay: 10s
 ```
 
-在一个终端启动模拟接收端。
+Start the mock receiver in one terminal.
 
 ```sh
 ./bin/mock-dataway -listen 127.0.0.1:8080 -output var/docs-demo/receipts.jsonl
 ```
 
-在另一个终端检查配置并启动网关。
+Check the configuration and start the gateway in another terminal.
 
 ```sh
 ./bin/zabbix-proxy check-config -config var/docs-demo/proxy.yaml
 ./bin/zabbix-proxy run -config var/docs-demo/proxy.yaml
 ```
 
-## 连接 Agent
+## Connect an agent
 
-在同一个 Linux 环境中的 Agent 配置里设置下列值，然后启动或重启 Agent。确认该主机上没有其他进程占用演示端口。
+Set these values on an agent in the same Linux environment, then start or restart it. Make sure the demo ports are free on that host.
 
 ```ini
 Hostname=demo-agent
 ServerActive=127.0.0.1:10051
 ```
 
-如果 Agent 运行在不同机器或容器，使用网关可达地址，调整网关监听地址及源地址白名单。生产部署和传输认证见 [Linux 部署](../deployment/) 和 [Zabbix Agent](../agent/)。
+For an agent on another machine or container, use a reachable gateway address and adjust the gateway listener and source allowlist. See [Linux deployment](../deployment/) and [Zabbix Agent](../agent/) for production setup and authentication.
 
-## 核对回执
+## Check the receipts
 
 ```sh
 curl -fsS http://127.0.0.1:10052/readyz
@@ -72,6 +72,6 @@ curl -fsS http://127.0.0.1:10052/readyz
 tail -n 10 var/docs-demo/receipts.jsonl
 ```
 
-在回执中查找 `host: demo-agent` 对应的数据。预期看到 `system.uptime` 的 `/v1/write/metric` 回执，以及 `agent.version` 的 `/v1/write/keyevent` 回执。首次收到数据的时间取决于 Agent 的主动检查刷新与缓冲周期。若没有回执，沿 [故障排查](../troubleshooting/) 检查接入、队列和投递。
+Look for receipts where `host` is `demo-agent`. Expect a `/v1/write/metric` receipt for `system.uptime` and a `/v1/write/keyevent` receipt for `agent.version`. The first receipt depends on the agent's active-check refresh and buffering intervals. If receipts are missing, follow [Troubleshooting](../troubleshooting/) through admission, queues, and delivery.
 
-演示结束后停止两个前台进程。后续测试可以复用该目录，也可以为新一轮测试指定新的状态和回执路径。
+Stop both foreground processes when you finish. Reuse the directory or choose new state and receipt paths for a clean run.

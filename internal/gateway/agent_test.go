@@ -332,11 +332,17 @@ func TestActiveChecksPreserveCursorVersionAndRevisionOnWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	for _, request := range []struct {
+	for i, request := range []struct {
 		version string
 		delay   string
 		rev     int64
-	}{{"6.0.49", "60", 0}, {"7.4.16", `"60s"`, 0}, {"7.4.16", "", snap.Revision}} {
+	}{{"", "60", 0}, {"6.0.49", "60", 0}, {"7.0.0", `"60s"`, 0}, {"7.4.16", `"60s"`, 0}, {"7.4.16", "", snap.Revision}} {
+		if i == 1 || i == 3 {
+			size, mtime = size+200, mtime+100
+			if n, _, err := s.Accept(ctx, snap, "h", "", []wire.Value{{ItemID: id, Value: &value, LastLogSize: &size, Mtime: &mtime}}); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+		}
 		conn, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -524,5 +530,8 @@ func TestCredentialCacheTracksAtomicRotationAndReadFailures(t *testing.T) {
 	}
 	if _, err := files.read(path, 64); err == nil {
 		t.Fatal("deleted credential remained usable")
+	}
+	if _, ok := files.entries.Load(path); ok {
+		t.Fatal("deleted credential remained cached")
 	}
 }

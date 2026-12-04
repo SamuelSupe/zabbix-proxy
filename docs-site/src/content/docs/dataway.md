@@ -1,6 +1,6 @@
 ---
-title: DataWay 投递
-description: 配置工作空间地址和 Token，查阅四类路由、数据命名、重试与重放。
+title: DataWay delivery
+description: Configure the workspace target and token, and understand routing, names, retries, and replay.
 ---
 
 ```yaml
@@ -10,28 +10,28 @@ dataway:
   batch: 500
 ```
 
-地址使用可达的 HTTP(S) 基址。网关自行拼接写入路径。发送时读取 Token 文件，采用 Protobuf + gzip。
+Use a reachable HTTP(S) base URL. The gateway appends the write paths, reads the token file at send time, and sends gzip-compressed Protobuf.
 
-## 路由与命名
+## Routes and names
 
-| 数据 | 路径 | 说明 |
+| Data | Path | Notes |
 | --- | --- | --- |
-| 数值 | `/v1/write/metric` | 数值字段 `value_float` 或 `value_uint`。 |
-| 日志 | `/v1/write/logging` | `log` 项及 SNMP Trap 写入 `message`，可设置 `source` 和 `service`。 |
-| 事件 | `/v1/write/keyevent` | `text` / `string` 写入 `df_message`，Trigger 与采集失败按事件投递。 |
-| 对象 | `/v1/write/object` | Agent HOST 对象、SNMP 网络设备对象。 |
+| Numeric | `/v1/write/metric` | Numeric values keep their original type. |
+| Logs | `/v1/write/logging` | `log` items and SNMP traps use `message`, with configurable `source` and `service`. |
+| Events | `/v1/write/keyevent` | `text` and `string` use `df_message`. Trigger transitions and collection failures use this route. |
+| Objects | `/v1/write/object` | Agent HOST and SNMP network device objects. |
 
-数值 measurement 从展开后的 key 第一个 `[` 前派生，字母小写，其余非字母数字或下划线变为下划线。用 `host` 和 `item_key` 区分主机和参数变体。可通过 `measurement`、`field` 显式覆盖。
+The measurement comes from the key prefix before the first dot. The field contains the key and its nonempty parameters. Discovered LLD parameters become tags. The full key stays in `item_key`; explicit `measurement` and `field` settings take precedence.
 
 ```text
-system_uptime:value_uint
-net_if_in:value_uint{item_key="net.if.in[eth0]"}
+system:system.uptime
+net:net.if.in.bytes{ifname="eth0",item_key="net.if.in[eth0,bytes]"}
 ```
 
-旧的已编码积压保留原 measurement，迁移查询时也考虑历史的 `zabbix_agent` measurement。
+Already encoded backlog keeps its existing measurement. Include the historical `zabbix_agent` measurement when migrating older queries.
 
-## 确认、重试与隔离
+## Acknowledgment, retries, and isolation
 
-四个类别有各自的输出 WAL 和发送器。投递至少一次，响应丢失可能重复；DataWay 的缓存接收仍需在工作空间确认。组批同时受条数和 8 MiB 未压缩载荷限制，超限单条单独发送。400/413/422 会缩小批次并隔离仍被拒绝的单条；认证、限流或服务故障保留积压并退避。
+The four categories have independent output WALs and senders. Delivery is at least once. A lost response can produce duplicates. DataWay cache acknowledgment still requires a workspace query to confirm ingestion. Batches are limited by count and 8 MiB uncompressed, with oversized individual records sent alone. HTTP 400/413/422 shrink the batch and isolate any single record still rejected. Authentication, throttling, or service errors retain the backlog with backoff.
 
-用 `status` 查看各通道的积压和失败，修复原因后用 `replay-failed` 将隔离数据重新入队。切换配置前先核对旧目的地是否需要排空。未确认积压、将来输出及失败重放会使用新目标，已在途请求可能仍使用旧目标。跨工作空间迁移时，问题和恢复事件可能分开。
+Use `status` to inspect per-channel pending and failed counts. Resolve the cause before using `replay-failed` to requeue isolated data. Before switching targets, check whether the old target should drain first. Unacknowledged backlog, future output, and replay use the new target. In-flight requests may still use the old one. Cross-workspace moves can split problem and recovery events.

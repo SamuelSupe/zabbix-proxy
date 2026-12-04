@@ -20,6 +20,10 @@ import (
 var authProtocols = map[string]gosnmp.SnmpV3AuthProtocol{"MD5": gosnmp.MD5, "SHA1": gosnmp.SHA, "SHA224": gosnmp.SHA224, "SHA256": gosnmp.SHA256, "SHA384": gosnmp.SHA384, "SHA512": gosnmp.SHA512}
 var privProtocols = map[string]gosnmp.SnmpV3PrivProtocol{"DES": gosnmp.DES, "AES128": gosnmp.AES, "AES192": gosnmp.AES192, "AES256": gosnmp.AES256, "AES192C": gosnmp.AES192C, "AES256C": gosnmp.AES256C}
 
+func init() {
+	gosnmp.PasswordCaching(false)
+}
+
 func Security(s config.SNMPInterface) (*gosnmp.UsmSecurityParameters, gosnmp.SnmpV3MsgFlags, error) {
 	_, auth, priv, err := s.Credentials()
 	if err != nil {
@@ -110,9 +114,13 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 	defer cancel()
 	x.Context = ctx
 	var identity [32]byte
-	if c != nil && x.Version == gosnmp.Version3 {
-		identity = sessionIdentity(x)
-		x = c.borrow(x, identity)
+	if c != nil {
+		if x.Version == gosnmp.Version3 {
+			identity = sessionIdentity(x)
+			x = c.borrow(x, identity)
+		} else {
+			c.PruneIdle()
+		}
 	}
 	if x.Conn == nil {
 		if err := x.Connect(); err != nil || x.Conn == nil {
@@ -265,6 +273,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 
 var (
 	errWalkTransport = errors.New("SNMP walk transport/authentication failed")
+	errWalkBudget    = errors.New("SNMP walk exceeds configured frame/row limit")
 	errGetTransport  = errors.New("SNMP request timed out or transport/authentication failed")
 )
 
@@ -385,10 +394,7 @@ func PlainValue(p gosnmp.SnmpPDU) (string, error) {
 }
 
 func walk(x *gosnmp.GoSNMP, root string, maxBytes int, bulk bool) ([]gosnmp.SnmpPDU, error) {
-	rows, _, err := collectWalk(x, root, root, "", maxBytes, bulk, func(p gosnmp.SnmpPDU) (int, error) {
-		line, err := FormatPDU(p, true)
-		return len(line) + 1, err
-	})
+	rows, _, err := collectWalk(x, root, root, "", maxBytes, bulk, inventoryPDUSize)
 	return rows, err
 }
 
@@ -469,7 +475,7 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 			}
 			bytes += n
 			if bytes > maxBytes || rows >= 100000 {
-				return 0, fmt.Errorf("SNMP walk exceeds configured frame/row limit")
+				return 0, errWalkBudget
 			}
 			rows++
 		}
@@ -477,22 +483,35 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 }
 
 func compareOIDs(a, b string) int {
-	x, y := strings.Split(strings.TrimPrefix(a, "."), "."), strings.Split(strings.TrimPrefix(b, "."), ".")
-	for i := 0; i < len(x) && i < len(y); i++ {
-		aa, _ := strconv.ParseUint(x[i], 10, 64)
-		bb, _ := strconv.ParseUint(y[i], 10, 64)
-		if aa < bb {
+	a, b = strings.TrimPrefix(a, "."), strings.TrimPrefix(b, ".")
+	for {
+		x, nextA, moreA := strings.Cut(a, ".")
+		y, nextB, moreB := strings.Cut(b, ".")
+		aa, bb := oidArc(x), oidArc(y)
+		if aa < bb || aa == bb && !moreA && moreB {
 			return -1
 		}
-		if aa > bb {
+		if aa > bb || !moreB && moreA {
 			return 1
 		}
+		if !moreA {
+			return 0
+		}
+		a, b = nextA, nextB
 	}
-	if len(x) < len(y) {
-		return -1
+}
+
+func oidArc(s string) uint64 {
+	var value uint64
+	for i := 0; i < len(s); i++ {
+		digit := uint64(s[i] - '0')
+		if digit > 9 {
+			return 0
+		}
+		if value > (^uint64(0)-digit)/10 {
+			return ^uint64(0)
+		}
+		value = value*10 + digit
 	}
-	if len(x) > len(y) {
-		return 1
-	}
-	return 0
+	return value
 }

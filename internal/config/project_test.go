@@ -1,7 +1,9 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -244,17 +246,52 @@ func TestProjectionRejectsCyclicDiscoveryParents(t *testing.T) {
 	}
 }
 
-func TestPrototypeValidationBudgetAcrossConfiguredHosts(t *testing.T) {
-	rule := Item{Key: "r", Discovery: &Discovery{Hosts: make([]HostPrototype, 501)}}
-	for i := range rule.Discovery.Hosts {
-		rule.Discovery.Hosts[i].Host.Name = "child" + strconv.Itoa(i)
+func TestPrototypeValidationBudgetIsPerHost(t *testing.T) {
+	owner := Template{Name: "owner", Items: []Item{{Key: "r", Discovery: &Discovery{}}}}
+	for i := range 3 {
+		owner.Items[0].Discovery.Hosts = append(owner.Items[0].Discovery.Hosts, HostPrototype{Host: Host{
+			Name: fmt.Sprintf("child-%d-{#ID}", i), Templates: []string{"child"},
+		}})
 	}
-	c := Config{Hosts: []Host{{Name: "first", Allowed: []string{"127.0.0.1"}, Items: []Item{rule}}, {Name: "second", Allowed: []string{"127.0.0.1"}, Items: []Item{rule}}}}
-	if _, err := c.Compile(); err == nil || !strings.Contains(err.Error(), "validation limit") {
+	c := Config{Templates: []Template{owner, {Name: "child", Items: []Item{{Key: "value"}}}}}
+	for i := range 400 {
+		c.Hosts = append(c.Hosts, Host{Name: fmt.Sprintf("host-%d", i), Address: fmt.Sprintf("node-%d:10050", i), Allowed: []string{"127.0.0.1"}, Templates: []string{"owner"}})
+	}
+	view, finish := c.BeginPreparation(context.Background())
+	defer finish()
+	for _, host := range c.Hosts {
+		if _, err := view.ExpandHost(host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := view.Compile()
+	if err != nil || len(s.Hosts) != 400 {
 		t.Fatal(err)
 	}
-	if rule.Discovery.Hosts[0].ID != "" {
-		t.Fatal("validation mutated the source")
+	if len(view.pass.prototypes) != 3 {
+		t.Fatalf("expected three shared validation results, got %d", len(view.pass.prototypes))
+	}
+	if owner.Items[0].Discovery.Hosts[0].ID != "" {
+		t.Fatal("lost discovery definitions or mutated the source")
+	}
+}
+
+func TestPrototypeValidationChargesCachedBranchingSubtrees(t *testing.T) {
+	c := Config{}
+	for depth := range 7 {
+		rule := Item{Key: "r", Discovery: &Discovery{}}
+		for child := range 3 {
+			h := Host{Name: fmt.Sprintf("child-%d", child)}
+			if depth < 6 {
+				h.Templates = []string{fmt.Sprintf("level-%d", depth+1)}
+			}
+			rule.Discovery.Hosts = append(rule.Discovery.Hosts, HostPrototype{Host: h})
+		}
+		c.Templates = append(c.Templates, Template{Name: fmt.Sprintf("level-%d", depth), Items: []Item{rule}})
+	}
+	c.Hosts = []Host{{Name: "owner", Templates: []string{"level-0"}}}
+	if _, err := c.Compile(); err == nil || !strings.Contains(err.Error(), "validation limit") {
+		t.Fatalf("branching expansion must exceed one host's budget: %v", err)
 	}
 }
 
@@ -281,5 +318,65 @@ func TestStructuralCloneRejectsInMemoryDefinitionCycles(t *testing.T) {
 	c := Config{Hosts: []Host{{Name: "h", Items: []Item{{Key: "r", Discovery: d}}}}}
 	if _, err := c.Compile(); err == nil {
 		t.Fatal("accepted cyclic discovery definition")
+	}
+}
+
+func TestHostPrototypeExpandsDiscoveryTag(t *testing.T) {
+	for _, tags := range []struct {
+		input Tags
+		want  string
+	}{
+		{Tags{"discovery": {"{#ROLE}"}}, "database"},
+		{Tags{"{#TAG}": {"{#VAL}"}}, "service"},
+	} {
+		host, err := InstantiateHost(HostPrototype{Host: Host{Name: "child-{#ID}", Tags: tags.input, Allowed: []string{"127.0.0.1"}}},
+			map[string]string{"{#ID}": "1", "{#ROLE}": "database", "{#TAG}": "discovery", "{#VAL}": "service"})
+		if err != nil || !host.Tags.Has("discovery", tags.want) {
+			t.Fatal(host.Tags, err)
+		}
+	}
+}
+
+func TestDiscoveredHostIndexRetainsIdentityAndRuleContext(t *testing.T) {
+	a := Host{Name: "child-a", DiscoveryIdentity: "stable-a", DiscoveryOwner: "owner", DiscoveryParent: 1, DiscoveryPrototype: "p",
+		DiscoveryDefinition: &Host{Name: "child-{#ID}"}, DiscoveryMacros: map[string]string{"{#ID}": "a"},
+		Items: []Item{{Key: "k", ID: 100}}}
+	b := a
+	b.Name, b.DiscoveryIdentity, b.DiscoveryParent = "child-b", "stable-b", 2
+	fresh := a
+	fresh.DiscoveryIdentity = ""
+	fresh.Items = []Item{{Key: "k"}}
+	index := IndexDiscoveredHosts([]Host{b, a})
+	if got, err := index.Match(fresh); err != nil || got != 1 {
+		t.Fatal(got, err)
+	}
+	updates, errs := ReconcileDiscoveredHosts([]Host{b, a}, []Host{fresh})
+	if len(errs) != 0 || len(updates) != 1 || updates[0].Index != 1 || updates[0].Host.Items[0].ID != 100 ||
+		updates[0].Host.DiscoveryIdentity != "stable-a" || fresh.Items[0].ID != 0 {
+		t.Fatal(updates, errs)
+	}
+	updates[0].Host.Items[0].ID = 200
+	if a.Items[0].ID != 100 {
+		t.Fatal("reconciliation mutated the prior host")
+	}
+}
+
+func BenchmarkReconcileDiscoveredHosts(b *testing.B) {
+	hosts, fresh := make([]Host, 1_000), make([]Host, 1_000)
+	for i := range hosts {
+		id := strconv.Itoa(i)
+		hosts[i] = Host{Name: "child-" + id, DiscoveryOwner: "parent", DiscoveryParent: 10, DiscoveryPrototype: "p",
+			DiscoveryIdentity: "stable-" + id, DiscoveryDefinition: &Host{Name: "child-{#ID}"},
+			DiscoveryMacros: map[string]string{"{#ID}": id}, Items: []Item{{Key: "k", ID: int64(i + 1)}}}
+		fresh[i] = hosts[i]
+		fresh[i].DiscoveryIdentity = ""
+		fresh[i].Items = []Item{{Key: "k"}}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if updates, errs := ReconcileDiscoveredHosts(hosts, fresh); len(updates) != len(hosts) || len(errs) != 0 {
+			b.Fatal(len(updates), errs)
+		}
 	}
 }

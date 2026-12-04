@@ -2,16 +2,46 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"unicode/utf8"
 )
 
 func historySampleSize(sample Sample) uint32 {
-	return uint32(96 + len(sample.Type) + len(sample.Value))
+	// Include the array separator in the per-row budget.
+	var digits [24]byte
+	number := func(v int64) int { return len(strconv.AppendInt(digits[:0], v, 10)) }
+	n := len(`{"ItemID":,"Clock":,"NS":,"Value":"","Type":""},`) +
+		number(sample.ItemID) + number(sample.Clock) + number(sample.NS) +
+		historyJSONStringSize(sample.Value) + historyJSONStringSize(sample.Type)
+	if log := sample.Log; log != nil {
+		n += len(`,"log":{"Source":"","Severity":,"EventID":,"Timestamp":}`) +
+			historyJSONStringSize(log.Source) + number(int64(log.Severity)) + number(log.EventID) + number(log.Timestamp)
+	}
+	return uint32(n)
+}
+
+func historyJSONStringSize(value string) int {
+	n := len(value)
+	for i := 0; i < len(value); i++ {
+		switch c := value[i]; {
+		case c == '\\' || c == '"' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t':
+			n++
+		case c < ' ' || c == '<' || c == '>' || c == '&':
+			n += 5
+		case c >= utf8.RuneSelf:
+			r, width := utf8.DecodeRuneInString(value[i:])
+			if width == 1 || r == '\u2028' || r == '\u2029' {
+				n += 6 - width
+			}
+			i += width - 1
+		}
+	}
+	return n
 }
 
 type historySegmentUsage struct {
@@ -70,7 +100,7 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 			inspect[id] = true
 		}
 	}
-	s.readerLifetime.RLock()
+	epoch := s.pinReader()
 	s.mu.Unlock()
 	segments, err := s.segments()
 	sizes := make(map[uint64]int64)
@@ -85,7 +115,7 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		}
 		sizes[id] = info.Size()
 	}
-	s.readerLifetime.RUnlock()
+	s.unpinReader(epoch)
 	s.mu.Lock()
 	if err != nil {
 		return false, err
@@ -153,14 +183,17 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		}
 	}
 
-	// Keep the source segments open to readers while replication continues.
-	s.readerLifetime.RLock()
+	// Pin the captured locations while replication continues.
+	epoch = s.pinReader()
 	s.mu.Unlock()
 	var samples []Sample
 	var locations []historyLocation
 	var dense []uint64
 	budget := int64(segmentLimit - 4096)
 	for _, id := range selected {
+		if budget == 0 {
+			break
+		}
 		c := candidates[id]
 		var part historyCopy
 		part, err = s.readHistorySegment(ctx, c.path, c.size, c.byRecord, budget)
@@ -174,9 +207,8 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		budget -= part.bytes
 		samples = append(samples, part.samples...)
 		locations = append(locations, part.locations...)
-
 	}
-	s.readerLifetime.RUnlock()
+	s.unpinReader(epoch)
 	s.mu.Lock()
 	if err != nil {
 		return false, err
@@ -252,6 +284,7 @@ func (s *Store) readHistorySegment(ctx context.Context, path string, segmentByte
 	}
 	defer f.Close()
 	var part historyCopy
+	var total int64
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
 			return historyCopy{}, err
@@ -269,22 +302,19 @@ func (s *Store) readHistorySegment(ctx context.Context, path string, segmentByte
 			if sample.ItemID != pos.item || sample.Clock != pos.row.Clock || sample.NS != pos.row.NS {
 				return historyCopy{}, fmt.Errorf("history WAL sample does not match its index")
 			}
-			encoded, err := json.Marshal(sample)
-			if err != nil {
-				return historyCopy{}, err
-			}
-			n := int64(len(encoded) + 1)
-			if n > segmentLimit-4096 || (part.bytes+n)*2 > segmentBytes || segmentBytes-part.bytes-n < 1<<20 {
+			size := historySampleSize(sample)
+			n := int64(size)
+			total += n
+			if n > segmentLimit-4096 || total > segmentBytes/2 || segmentBytes-total < 1<<20 {
 				return historyCopy{dense: true}, nil
 			}
-			if n > budget-part.bytes {
-				return part, nil
+			// Keep only a budgeted prefix, but check the density of the whole segment.
+			if total <= budget {
+				part.bytes = total
+				pos.row.Bytes = size
+				part.samples = append(part.samples, sample)
+				part.locations = append(part.locations, pos)
 			}
-			part.bytes += n
-			pos.row.Bytes = historySampleSize(sample)
-			part.samples = append(part.samples, sample)
-			part.locations = append(part.locations, pos)
-
 		}
 	}
 	return part, nil

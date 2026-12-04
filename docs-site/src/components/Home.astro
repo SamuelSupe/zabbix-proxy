@@ -1,9 +1,8 @@
 ---
 import { Icon } from '@astrojs/starlight/components';
 
-const { english = false } = Astro.props;
-const copy = english
-  ? {
+const locales = {
+  en: {
       headline: 'Send Zabbix and SNMP data to Guance',
       summary: 'Collect from existing agents and network devices, buffer locally, and deliver metrics, logs, events, and host objects to DataWay.',
       quickstart: 'Quick start',
@@ -16,8 +15,8 @@ const copy = english
         ['migration', 'Template migration', 'Import templates and validate their behavior before cutover.'],
         ['dataway', 'Operations', 'Inspect delivery, queue health, and recovery.'],
       ],
-    }
-  : {
+    },
+  'zh-CN': {
       headline: '将 Zabbix 和 SNMP 数据接入观测云',
       summary: '从现有 Agent 和网络设备采集数据，经本地 WAL 持久化后，将指标、日志、事件和主机对象投递到 DataWay。',
       quickstart: '快速开始',
@@ -30,7 +29,23 @@ const copy = english
         ['migration', '模板迁移', '导入现有模板，在切换前验证行为。'],
         ['dataway', '运行与维护', '查看投递、队列状态及恢复流程。'],
       ],
-    };
+    },
+  ja: {
+    headline: 'Zabbix と SNMP のデータを Guance に送信',
+    summary: 'エージェントとネットワーク機器からデータを収集し、ローカル WAL に保存してから、メトリクス、ログ、イベント、ホストオブジェクトを DataWay に送信します。',
+    quickstart: 'クイックスタート',
+    deployment: 'Linux への導入',
+    stages: ['Agent · SNMP · ICMP', 'zabbix-proxy / ローカル WAL', 'DataWay / 4 種類の出力'],
+    guides: '目的別ガイド',
+    links: [
+      ['quickstart', 'クイックスタート', 'ゲートウェイを起動し、モック DataWay で受信を確認します。'],
+      ['agent', 'データ収集', 'Zabbix エージェントやネットワーク機器から収集します。'],
+      ['migration', 'テンプレートの移行', '既存のテンプレートを取り込み、切り替え前に動作を確認します。'],
+      ['dataway', '運用', '送信、キューの状態、復旧手順を確認します。'],
+    ],
+  },
+};
+const copy = locales[Astro.locals.starlightRoute.lang as keyof typeof locales];
 ---
 
 <div class="docs-home not-content">

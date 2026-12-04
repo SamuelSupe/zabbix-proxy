@@ -4,10 +4,10 @@
 
 ## 下载并安装
 
-在 [GitLab 发布页](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/releases) 下载对应架构的 `.tar.gz` 和同版本 `SHA256SUMS`。`uname -m` 显示 `aarch64` 时选择 `arm64`，显示 `x86_64` 时选择 `amd64`。以下命令以 `v0.1.0` 为例，在下载目录执行。
+在 [GitHub 发布页](https://github.com/SamuelSupe/zabbix-proxy/releases) 下载对应架构的 `.tar.gz` 和同版本 `SHA256SUMS`。`uname -m` 显示 `aarch64` 时选择 `arm64`，显示 `x86_64` 时选择 `amd64`。以下命令以 `v1.0.0` 为例，在下载目录执行。
 
 ```sh
-version=v0.1.0
+version=v1.0.0
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -68,4 +68,4 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 
 ## 从源码构建发布包
 
-在已提交的源代码版本中运行 `make release VERSION=v0.1.0`。构建机需要支持两种 Linux 平台的 Docker、Git 和 `shasum`。Docker 分别运行 `linux/arm64` 和 `linux/amd64` 构建环境。两套归档和 `SHA256SUMS` 生成在 `dist/release/v0.1.0/`。`zabbix-proxy version` 会显示版本、平台和构建所用的提交。
+在已提交的源代码版本中运行 `make release VERSION=v1.0.0`。构建机需要支持两种 Linux 平台的 Docker、Git 和 `shasum`。Docker 分别运行 `linux/arm64` 和 `linux/amd64` 构建环境。两套归档和 `SHA256SUMS` 生成在 `dist/release/v1.0.0/`。`zabbix-proxy version` 会显示版本、平台和构建所用的提交。

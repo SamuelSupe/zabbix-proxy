@@ -1,6 +1,7 @@
 package config
 
 import (
+	"container/heap"
 	"reflect"
 	"strings"
 )
@@ -148,40 +149,143 @@ func overlay[T any](base, over T) T {
 	}
 	return out
 }
+func mergeNamed[T any](base, over []T, key func(T) string) []T {
+	if len(over) == 0 {
+		return append([]T(nil), base...)
+	}
+	out := append(make([]T, 0, len(base)+len(over)), base...)
+	index := make(map[string]int, len(base)+len(over))
+	for i, v := range base {
+		if k := key(v); index[k] == 0 {
+			index[k] = i + 1
+		}
+	}
+	for _, v := range over {
+		k := key(v)
+		if i := index[k]; i != 0 {
+			out[i-1] = overlay(out[i-1], v)
+		} else {
+			out = append(out, v)
+			index[k] = len(out)
+		}
+	}
+	return out
+}
+
 func mergeItems(base, over []Item) []Item {
-	out := append([]Item(nil), base...)
-	for _, v := range over {
-		found := false
-		for i, b := range out {
-			if b.Key == v.Key {
-				out[i] = overlay(b, v)
-				found = true
-				break
-			}
-		}
-		if !found {
-			out = append(out, v)
+	return mergeNamed(base, over, func(it Item) string { return it.Key })
+}
+
+// An ID-based overlay can rename a trigger. Keep the original first-match
+// order for name-based overlays even when several triggers share that name.
+type triggerPositions []int
+
+func (p triggerPositions) Len() int           { return len(p) }
+func (p triggerPositions) Less(i, j int) bool { return p[i] < p[j] }
+func (p triggerPositions) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
+func (p *triggerPositions) Push(v any)        { *p = append(*p, v.(int)) }
+func (p *triggerPositions) Pop() any {
+	list := *p
+	last := len(list) - 1
+	*p = list[:last]
+	return list[last]
+}
+
+type triggerIndex struct {
+	key        func(Trigger) string
+	first      map[string]int
+	duplicates map[string]*triggerPositions
+}
+
+func newTriggerIndex(key func(Trigger) string, capacity int) triggerIndex {
+	return triggerIndex{key, make(map[string]int, capacity), map[string]*triggerPositions{}}
+}
+
+func (m triggerIndex) add(key string, position int) {
+	first := m.first[key]
+	if first == 0 {
+		m.first[key] = position
+		return
+	}
+	if position < first {
+		m.first[key], position = position, first
+	}
+	list := m.duplicates[key]
+	if list == nil {
+		list = new(triggerPositions)
+		m.duplicates[key] = list
+	}
+	heap.Push(list, position)
+}
+
+func (m triggerIndex) match(key string, out []Trigger) int {
+	if first := m.first[key]; first != 0 && m.key(out[first-1]) == key {
+		return first
+	}
+	// Old entries from renames are discarded once.
+	list := m.duplicates[key]
+	for list != nil && list.Len() > 0 {
+		position := heap.Pop(list).(int)
+		if m.key(out[position-1]) == key {
+			m.first[key] = position
+			return position
 		}
 	}
-	return out
+	delete(m.first, key)
+	return 0
 }
+
 func mergeTriggers(base, over []Trigger) []Trigger {
-	out := append([]Trigger(nil), base...)
-	for _, v := range over {
-		found := false
-		for i, b := range out {
-			if v.ID != "" && v.ID == b.ID || v.ID == "" && v.Name == b.Name {
-				out[i] = overlay(b, v)
-				found = true
-				break
-			}
+	byID := func(t Trigger) string { return t.ID }
+	byName := func(t Trigger) string { return t.Name }
+	var useIDs, useNames bool
+	for _, t := range over {
+		useIDs = useIDs || t.ID != ""
+		useNames = useNames || t.ID == ""
+	}
+	if !useNames {
+		return mergeNamed(base, over, byID)
+	}
+	if !useIDs {
+		return mergeNamed(base, over, byName)
+	}
+
+	out := append(make([]Trigger, 0, len(base)+len(over)), base...)
+	ids, names := newTriggerIndex(byID, cap(out)), newTriggerIndex(byName, cap(out))
+	add := func(t Trigger, position int) {
+		if t.ID != "" {
+			ids.add(t.ID, position)
 		}
-		if !found {
+		names.add(t.Name, position)
+	}
+	for i, t := range out {
+		add(t, i+1)
+	}
+	for _, v := range over {
+		var position int
+		if v.ID == "" {
+			position = names.match(v.Name, out)
+		} else {
+			position = ids.match(v.ID, out)
+		}
+		if position == 0 {
 			out = append(out, v)
+			add(v, len(out))
+			continue
+		}
+		old := out[position-1]
+		next := overlay(old, v)
+		out[position-1] = next
+		if old.ID != next.ID && next.ID != "" {
+			ids.add(next.ID, position)
+		}
+		if old.Name != next.Name {
+			names.add(next.Name, position)
 		}
 	}
 	return out
 }
+
 func Merge(base, local *Config) *Config {
 	out := *local
 	out.pass = nil
@@ -192,41 +296,31 @@ func Merge(base, local *Config) *Config {
 		}
 	}
 	out.Meta = mergeMeta(base.Meta, local.Meta)
-	out.Templates = append([]Template(nil), base.Templates...)
-	for _, v := range local.Templates {
-		found := false
-		for i, b := range out.Templates {
-			if b.Name == v.Name {
-				out.Templates[i] = overlay(b, v)
-				found = true
-				break
-			}
+	out.Templates = mergeNamed(base.Templates, local.Templates, func(t Template) string { return t.Name })
+	out.Hosts = append([]Host(nil), base.Hosts...)
+	names, selections := map[string]int{}, map[string]int{}
+	addHost := func(h Host, position int) {
+		if names[h.Name] == 0 {
+			names[h.Name] = position
 		}
-		if !found {
-			out.Templates = append(out.Templates, v)
+		if h.APISelectionName != "" && selections[h.APISelectionName] == 0 {
+			selections[h.APISelectionName] = position
 		}
 	}
-	out.Hosts = append([]Host(nil), base.Hosts...)
+	for i, h := range out.Hosts {
+		addHost(h, i+1)
+	}
 	for _, v := range local.Hosts {
-		index := -1
-		for i, b := range out.Hosts {
-			if b.APISelectionName != "" && b.APISelectionName == v.Name {
-				index = i
-				break
-			}
+		position := selections[v.Name]
+		if position == 0 {
+			position = names[v.Name]
 		}
-		if index < 0 {
-			for i, b := range out.Hosts {
-				if b.Name == v.Name {
-					index = i
-					break
-				}
-			}
-		}
-		if index < 0 {
+		if position == 0 {
 			out.Hosts = append(out.Hosts, v)
+			addHost(v, len(out.Hosts))
 			continue
 		}
+		index := position - 1
 		baseHost := out.Hosts[index]
 		if baseHost.APISelectionName == v.Name && baseHost.Name != v.Name {
 			v.Name = baseHost.Name
@@ -282,7 +376,7 @@ func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 			out = append(out, origin)
 		}
 	}
-	add("host", h.Name, h.Meta)
+	add("host", h.Name, h.Meta, secrets.fields("host", h.Name, "address", h.Address)...)
 	main, _ := AgentForItem(h, Item{})
 	for _, a := range h.AgentInterfaces {
 		address := a.Address
@@ -333,7 +427,7 @@ func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 		if key == "" {
 			key = t.Name
 		}
-		add("trigger", key, t.Meta)
+		add("trigger", key, t.Meta, secrets.fields("name", t.Name, "expression", t.Expression, "recovery_expression", t.Recovery, "event_name", t.EventName)...)
 	}
 	return out
 }

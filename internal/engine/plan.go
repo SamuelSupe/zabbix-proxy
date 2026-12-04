@@ -14,7 +14,7 @@ import (
 
 type triggerPlan struct {
 	needsInventory       bool
-	functionSlots        [2][]*expr
+	functionSlots        []*expr
 	eventName            []eventNamePart
 	ownerHostIdx         int
 	groups               []string
@@ -437,10 +437,10 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 				}
 			}
 			for _, part := range tp.eventName {
-				needsFunctions = needsFunctions || strings.Contains(part.text, "{FUNCTION.")
+				needsFunctions = needsFunctions || strings.Contains(part.text, "{FUNCTION.VALUE")
 			}
 			if needsFunctions {
-				tp.functionSlots = [2][]*expr{expressionFunctions(tp.expression), expressionFunctions(tp.recovery)}
+				tp.functionSlots = expressionFunctions(tp.expression)
 			}
 			tp.trendWindows = onlyTrendWindows(tp.expression, tp.recovery)
 			allTriggers[key] = tp

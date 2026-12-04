@@ -1,13 +1,13 @@
 ---
-title: 同步 Zabbix Server
-description: 用只读 API 同步指定主机及关联模板，在源中断时保留活动配置。
+title: Zabbix Server sync
+description: Synchronize selected hosts and linked templates through the read-only API, with last-good fallback.
 ---
 
-一套网关可配置一个 Zabbix Server 来源。网关读取配置，并直接采集 Agent 和 SNMP。现有 API 对照覆盖 6.0、7.0、7.4。
+A gateway can use one Zabbix Server as a configuration source. The gateway reads configuration and collects directly from agents and SNMP devices. Native API comparisons cover 6.0, 7.0, and 7.4.
 
-## 设置同步
+## Configure synchronization
 
-在控制台 **管理 → Zabbix Server** 输入地址和 Token，连接并选择主机，再预览并发布。也可在 YAML 写入完整 HTTP(S) API 地址。
+Open **Administration → Zabbix Server**, enter the URL and token, connect and select hosts, then preview and publish. In YAML, provide the full HTTP(S) API URL.
 
 ```yaml
 zabbix_api:
@@ -18,12 +18,12 @@ zabbix_api:
   sync_correlations: false
 ```
 
-使用只读 Token，并给它所选主机、模板及解析依赖的权限。连接测试只检查版本和读取主机；完整同步还需要导出、模板、检查项、Trigger、全局宏与正则、发现规则及原型相关方法。7.4 的嵌套发现还需要 `discoveryruleprototype.get`；同步全局关联时需 `correlation.get` 和对应主机组权限。文件中的秘密宏和 Agent 密钥需本地提供。
+Use a read-only token with access to the selected hosts, templates, and their dependencies. A connection test checks version and host read access. Full sync also needs export, template, item, trigger, global macro, regular expression, discovery rule, and prototype methods. Nested discovery on 7.4 additionally needs `discoveryruleprototype.get`. Global correlation sync needs `correlation.get` and access to referenced host groups. Supply secret macros and agent keys locally.
 
-## 刷新、覆盖及禁用
+## Refresh, override, and disable
 
-`reload_mode: auto` 自动应用通过完整校验的刷新；`manual` 保留待确认计划。控制台“同步最新配置”生成可审阅计划。源中断、权限不足、模板不完整或缺少已选主机时，保留最后有效配置。
+`reload_mode: auto` applies validated refreshes; `manual` stages a plan for review. The console's sync action produces a reviewable plan. If the source fails, access is lost, templates are incomplete, or selected hosts disappear, the gateway retains the last valid snapshot.
 
-本地导入与显式字段优先。已同步的常规项、Trigger、发现规则和原型可使用原生身份保留历史；升级后先对原配置完成一次同步，再做解绑或重建。关闭同步前查看失去 API 来源的资源，检查本地剩余定义及依赖。
+Local imports and explicitly set fields take precedence. Synced regular items, triggers, discovery rules, and prototypes can preserve history through native identities. After upgrading, sync the existing configuration once before unlinking or recreating objects. Before removing the API source, review which objects lose their definitions and which dependencies remain.
 
-[完整 API 权限与同步细节](https://gitlab.jiagouyun.com/guance/zabbix_proxy/-/blob/main/docs/zabbix-server-sync.md)
+[Full API permissions and synchronization details](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/zabbix-server-sync.md)

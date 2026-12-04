@@ -1,9 +1,9 @@
 ---
-title: 故障排查
-description: 从接入到工作空间逐段诊断配置、队列、认证和恢复问题。
+title: Troubleshooting
+description: Trace configuration, authentication, queues, and delivery to the workspace.
 ---
 
-## 先确认运行和配置
+## Check the process and configuration
 
 ```sh
 curl -fsS http://127.0.0.1:10052/healthz
@@ -12,20 +12,20 @@ zabbix-proxy status -config /etc/zabbix-proxy/proxy.yaml
 sudo journalctl -u zabbix-proxy -n 100 --no-pager
 ```
 
-`/healthz` 检查 HTTP 管理监听是否响应。就绪和状态用于定位 WAL 与接入问题。验证投递时查看每类队列和最终工作空间。配置文件损坏时可用 `-state-dir` 定位在线管理套接字。
+`/healthz` checks whether the admin HTTP listener responds. Readiness and status help diagnose WAL and admission issues. For delivery, inspect each queue and the workspace. If the YAML is damaged, `-state-dir` can locate the live control socket.
 
-## 按症状定位
+## Diagnose by symptom
 
-| 症状 | 排查路径 |
+| Symptom | Investigation |
 | --- | --- |
-| Agent 没有主动检查或接收失败 | 核对技术名称、`ServerActive`、入口和白名单或 TLS。查看检查项是否禁用，检查 Agent 自身日志。 |
-| 被动或 SNMP 轮询失败 | 核对指定或主接口、路由、源地址、设备 ACL、凭据和超时。用控制台 SNMP 只读试跑隔离预处理。 |
-| ICMP 报错 | 检查 DNS、`ping` 和服务组权限。全丢包会返回数值，命令和权限问题会产生采集错误。 |
-| 配置检查通过但未更新 | 对比候选和活动配置，检查待应用、过期计划、来源错误和 `restart_required`。 |
-| HTTP 401/403 或持续积压 | 核对 DataWay 基地址、Token 文件、工作空间、代理和服务日志。查看是否仅一个通道堆积。 |
-| HTTP 400/413/422 后有隔离数据 | 查看日志定位被拒数据，修复原因后重放。已编码旧载荷仍保留原字段；重放不会重新计算。 |
-| 已接收但查询不到 | 核对目标、时间范围、类别、measurement、主机名及完整 key。检查缓存接收与最终入库。 |
-| 启动 WAL 错误或写入冻结 | 检查挂载、容量、权限、独占锁、密钥与校验。先保全完整目录，再按 [存储恢复](../storage/) 处理。 |
-| 集群入口活着但域无法写入 | 检查域主就绪、主备代际、内部 mTLS 和备节点持久化。按 [主备部署](../high-availability/) 完成隔离与接管。 |
+| No active checks or agent admission fails | Check the technical name, `ServerActive`, ingress, allowlist or TLS, and whether the item is enabled. Review the agent log. |
+| Passive or SNMP polling fails | Check the bound or main interface, route, source, device ACL, credentials, and timeout. Use the console's read-only SNMP trial to isolate preprocessing. |
+| ICMP reports an error | Check DNS, `ping`, and the service group's permission. Total packet loss returns numeric values. Command and permission failures produce collection errors. |
+| Configuration validates but is not active | Compare the candidate and active snapshot. Check pending changes, stale plans, source errors, and `restart_required`. |
+| HTTP 401/403 or persistent backlog | Verify the DataWay base URL, token file, workspace, proxy, and gateway logs. Check whether backlog is isolated to one channel. |
+| Isolated points after HTTP 400/413/422 | Find the rejection in the logs and resolve it before replay. Replay reuses already encoded payloads. |
+| Accepted data is absent in queries | Check the target, time range, category, measurement, host, and full key. Verify final ingestion after cache acknowledgment. |
+| WAL startup errors or frozen writes | Check mounts, capacity, permissions, writer lock, encryption key, and checksums. Preserve the full directory and follow [Storage & recovery](../storage/). |
+| Cluster ingress is live but the domain cannot write | Check primary readiness, replica generations, internal mTLS, and standby persistence. Follow [High availability](../high-availability/) for fencing and failover. |
 
-查看 `/metrics` 时，结合时间窗口观察积压和失败是否继续增长。需要重放前确认现在的 DataWay 目标。报告问题时保留版本、配置诊断、每通道积压和经过脱敏的日志。
+Use `/metrics` over a time window to see whether backlog and errors are growing. Confirm the current DataWay target before replaying. When reporting an issue, include the version, configuration diagnostics, per-channel backlog, and redacted logs.

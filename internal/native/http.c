@@ -3,7 +3,7 @@
 #include <arpa/inet.h>
 #include <stdlib.h>
 #include <string.h>
-struct zhttp { CURL *handle; };
+struct zhttp { CURL *handle; CURLSH *share; };
 struct response_buffer { char *data; size_t size,capacity,limit; };
 static int restricted_ipv4(uint32_t ip) {
  return (ip>>24)==0||(ip>>24)==127||(ip>>16)==0xa9fe||ip==0x646464c8;
@@ -40,9 +40,27 @@ static size_t receive_data(char *data,size_t size,size_t count,void *user) {
  }
  memcpy(buffer->data+buffer->size,data,n);buffer->size+=n;buffer->data[buffer->size]=0;return n;
 }
-zhttp *zhttp_new(void) { zhttp *request=calloc(1,sizeof(*request));if(!request)return NULL;request->handle=curl_easy_init();if(!request->handle){free(request);return NULL;}return request; }
+zhttp_share *zhttp_share_new(void) {
+ CURLSH *share=curl_share_init();
+ if(!share)return NULL;
+ if(curl_share_setopt(share,CURLSHOPT_SHARE,CURL_LOCK_DATA_CONNECT)!=CURLSHE_OK||
+    curl_share_setopt(share,CURLSHOPT_SHARE,CURL_LOCK_DATA_SSL_SESSION)!=CURLSHE_OK||
+    curl_share_setopt(share,CURLSHOPT_SHARE,CURL_LOCK_DATA_DNS)!=CURLSHE_OK){
+  curl_share_cleanup(share);return NULL;
+ }
+ return (zhttp_share*)share;
+}
+void zhttp_share_free(zhttp_share *share) { if(share)curl_share_cleanup((CURLSH*)share); }
+zhttp *zhttp_new(zhttp_share *share) {
+ zhttp *request=calloc(1,sizeof(*request));
+ if(!request)return NULL;
+ request->handle=curl_easy_init();
+ if(!request->handle){free(request);return NULL;}
+ request->share=(CURLSH*)share;
+ return request;
+}
 void zhttp_free(zhttp *request) { if(!request)return;curl_easy_cleanup(request->handle);free(request); }
-char *zhttp_request(zhttp *request,const char *url,const char *method,const char *data,size_t size,int has_data,const char *headers,const char *proxy,int set_proxy,int restricted,long auth,const char *username,const char *password,size_t *response_size,long *status,char **response_headers,char **error) {
+char *zhttp_request(zhttp *request,const char *url,const char *method,const char *data,size_t size,int has_data,const char *headers,const char *proxy,int set_proxy,int restricted,long auth,const char *username,const char *password,long timeout_ms,long connect_timeout_ms,size_t *response_size,long *status,char **response_headers,char **error) {
  struct response_buffer body={.limit=32*1024*1024},head={.limit=128*1024};struct curl_slist *fields=NULL;char *copy=strdup(headers),*save=NULL;
  if(!copy){*error=strdup("cannot allocate HTTP headers");return NULL;}
  for(char *line=strtok_r(copy,"\n",&save);line;line=strtok_r(NULL,"\n",&save)){
@@ -52,18 +70,19 @@ char *zhttp_request(zhttp *request,const char *url,const char *method,const char
  }
  CURL *curl=request->handle;
  curl_easy_reset(curl);
+ curl_easy_setopt(curl,CURLOPT_SHARE,request->share);
  curl_easy_setopt(curl,CURLOPT_URL,url);
  if(strcmp(method,"HEAD")==0)curl_easy_setopt(curl,CURLOPT_NOBODY,1L);
  else if(strcmp(method,"GET")!=0||has_data){
   if(has_data||strcmp(method,"POST")==0){
-   curl_easy_setopt(curl,CURLOPT_POSTFIELDS,has_data?data:"");
+   curl_easy_setopt(curl,CURLOPT_POSTFIELDS,size?data:"");
    curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE,(long)size);
   }
   if(strcmp(method,"POST")!=0)curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,method);
  }
  curl_easy_setopt(curl,CURLOPT_HTTPHEADER,fields);curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,restricted?0L:1L);curl_easy_setopt(curl,CURLOPT_MAXREDIRS,10L);
  curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"http,https");curl_easy_setopt(curl,CURLOPT_REDIR_PROTOCOLS_STR,"http,https");
- curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,5000L);curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,10000L);curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
+ curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,connect_timeout_ms);curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,timeout_ms);curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
  curl_easy_setopt(curl,CURLOPT_ACCEPT_ENCODING,"");curl_easy_setopt(curl,CURLOPT_HTTPAUTH,auth);curl_easy_setopt(curl,CURLOPT_USERNAME,username);curl_easy_setopt(curl,CURLOPT_PASSWORD,password);
  if(restricted){
   curl_easy_setopt(curl,CURLOPT_PROXY,"");

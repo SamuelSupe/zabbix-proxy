@@ -5,13 +5,17 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -46,7 +50,7 @@ func TestTLSRevocationListRejectsRevokedPeer(t *testing.T) {
 	}
 	keyPath := write("key.pem", "EC PRIVATE KEY", keyDER)
 	leaf := func(serial int64) string {
-		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: fmt.Sprint("peer-", serial)}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: fmt.Sprint("peer-", serial)}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}, DNSNames: []string{"fixture.test"}}
 		der, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, key)
 		if err != nil {
 			t.Fatal(err)
@@ -102,6 +106,128 @@ func TestTLSRevocationListRejectsRevokedPeer(t *testing.T) {
 			}
 		})
 	}
+	psk := PSK{Identity: "mixed-fixture", Hex: strings.Repeat("ab", 32)}
+	mixed := TLSConfig{CA: caPath, CRL: crlPath, Cert: serverCert, Key: keyPath, ServerKeys: map[string]string{psk.Identity: psk.Hex}}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})) {
+		t.Fatal("load CA fixture")
+	}
+	for _, tc := range []struct {
+		name, version, cert string
+		psk                 bool
+	}{
+		{name: "TLS12 certificate", version: "TLSv1.2", cert: validCert},
+		{name: "TLS12 revoked certificate", version: "TLSv1.2", cert: revokedCert},
+		{name: "TLS13 certificate", version: "TLSv1.3", cert: validCert},
+		{name: "TLS12 PSK", version: "TLSv1.2", psk: true},
+		{name: "TLS13 PSK", version: "TLSv1.3", psk: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			done := make(chan error, 1)
+			go func() {
+				tcp, err := listener.Accept()
+				if err != nil {
+					done <- err
+					return
+				}
+				config := mixed
+				config.Context = ctx
+				conn, err := TLS(tcp.(*net.TCPConn), config, true)
+				if err != nil {
+					done <- err
+					return
+				}
+				defer conn.Close()
+				switch {
+				case conn.Protocol != tc.version:
+					err = fmt.Errorf("negotiated %s", conn.Protocol)
+				case tc.psk && (conn.Identity != psk.Identity || conn.Issuer != "" || conn.Subject != ""):
+					err = fmt.Errorf("wrong PSK metadata: %q, %q, %q", conn.Identity, conn.Issuer, conn.Subject)
+				case !tc.psk && (conn.Identity != "" || conn.Issuer != "CN=test CA" || conn.Subject != "CN=peer-3"):
+					err = fmt.Errorf("wrong cert metadata: %q, %q, %q", conn.Identity, conn.Issuer, conn.Subject)
+				}
+				if err == nil {
+					_, err = conn.Write([]byte("accepted"))
+				}
+				if err == nil && !tc.psk {
+					var b [1]byte
+					if _, err = conn.Read(b[:]); errors.Is(err, io.EOF) {
+						err = nil
+					} else if err == nil {
+						err = errors.New("expected TLS close_notify")
+					}
+				}
+				done <- err
+			}()
+			var client io.ReadCloser
+			if tc.psk && tc.version == "TLSv1.2" {
+				binary, err := exec.LookPath("openssl")
+				if err != nil {
+					t.Skip("OpenSSL CLI required for an independent TLS 1.2 PSK peer")
+				}
+				cmd := exec.CommandContext(ctx, binary, "s_client", "-connect", listener.Addr().String(),
+					"-tls1_2", "-cipher", "PSK-AES128-GCM-SHA256", "-psk_identity", psk.Identity, "-psk", psk.Hex, "-quiet")
+				client, err = cmd.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); _ = cmd.Wait() }()
+			} else {
+				tcp, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tcp.Close()
+				if tc.psk {
+					client, err = TLS(tcp.(*net.TCPConn), TLSConfig{Context: ctx, Keys: []PSK{psk}, ClientIdentity: psk.Identity}, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					cert, err := tls.LoadX509KeyPair(tc.cert, keyPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					version := uint16(tls.VersionTLS12)
+					if tc.version == "TLSv1.3" {
+						version = tls.VersionTLS13
+					}
+					secure := tls.Client(tcp, &tls.Config{
+						Certificates: []tls.Certificate{cert}, RootCAs: roots, ServerName: "fixture.test",
+						MinVersion: version, MaxVersion: version,
+					})
+					err = secure.HandshakeContext(ctx)
+					if tc.cert == revokedCert {
+						if serverErr := <-done; serverErr == nil || err == nil {
+							t.Fatalf("TLS 1.2 accepted a revoked certificate: client=%v server=%v", err, serverErr)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = tcp.SetDeadline(time.Now().Add(time.Second))
+					client = secure
+				}
+			}
+			buf := make([]byte, len("accepted"))
+			_, err = io.ReadFull(client, buf)
+			client.Close()
+			if serverErr := <-done; err != nil || serverErr != nil || string(buf) != "accepted" {
+				t.Fatalf("TLS round trip: %q client=%v server=%v", buf, err, serverErr)
+			}
+		})
+	}
 }
 
 func TestTLSHandshakeHonorsAbsoluteDeadline(t *testing.T) {
@@ -136,9 +262,15 @@ func TestTLSHandshakeHonorsAbsoluteDeadline(t *testing.T) {
 				cfg.Context, cfg.Deadline = ctx, start.Add(3*time.Second)
 			}
 			secure, err := TLS(conn.(*net.TCPConn), cfg, false)
-			if err == nil {
-				secure.Close()
-				t.Fatal("stalled handshake succeeded")
+			want := error(os.ErrDeadlineExceeded)
+			if cancelHandshake {
+				want = context.Canceled
+			}
+			if !errors.Is(err, want) {
+				if secure != nil {
+					secure.Close()
+				}
+				t.Fatalf("stalled handshake returned %v, want %v", err, want)
 			}
 			if elapsed := time.Since(start); elapsed > 2*time.Second {
 				t.Fatalf("native TLS ignored deadline: %v", elapsed)

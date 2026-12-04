@@ -47,7 +47,7 @@ func decodeProblems(raw string) (problemState, error) {
 }
 func (s *Store) Problems(ctx context.Context) ([]Problem, error) {
 	s.mu.Lock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
@@ -107,7 +107,7 @@ func (s *Store) QueueProblemClose(ctx context.Context, host string, close Proble
 	if err := s.ready(ctx); err != nil {
 		return 0, err
 	}
-	snap, err := s.snapshot(0)
+	snap, err := s.activeView()
 	if err != nil {
 		return 0, err
 	}
@@ -156,7 +156,7 @@ func (s *Store) QueueProblemClose(ctx context.Context, host string, close Proble
 func (s *Store) TriggerStates(ctx context.Context, snap *config.Snapshot) (map[string]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.readyRead(ctx); err != nil {
 		return nil, err
 	}
 	result := map[string]string{}

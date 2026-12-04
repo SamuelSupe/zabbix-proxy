@@ -36,6 +36,8 @@ type destination struct {
 	tokenChecked time.Time
 }
 
+const batchProbeRounds = 32
+
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
 
 func New(s *store.Store, c config.Dataway) *Sender {
@@ -121,7 +123,12 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			successes, rejections = 0, 0
 		}
 		ready := s.Store.DeliveryChanged(category)
-		batch, err := s.Store.Batch(ctx, category, limit)
+		requested := limit
+		probe := successes >= batchProbeRounds && limit == maxBatch && maxBatch < current.Batch
+		if probe {
+			requested += min(current.Batch-requested, max(1, maxBatch/8))
+		}
+		batch, err := s.Store.Batch(ctx, category, requested)
 		if err != nil {
 			if store.IsTransientReadError(err) {
 				select {
@@ -151,10 +158,12 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			}
 			continue
 		}
+		full := len(batch.IDs) == requested
 		batches := []store.Batch{batch}
+		batch.Payload = nil
 		// Keyevents keep a single request in flight so problem/recovery streams
 		// retain their delivery order. Bulk categories pipeline disjoint batches.
-		if category != "keyevent" && len(batch.IDs) == limit && limit > 1 {
+		if category != "keyevent" && !probe && full && limit > 1 {
 			next, err := s.Store.BatchExcept(ctx, category, limit, batch.IDs)
 			if err != nil && !store.IsTransientReadError(err) {
 				return err
@@ -167,21 +176,33 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 		splitLimit := 0
 		responses := s.deliverBatches(ctx, current, category, batches)
 		delivered := 0
+		var ackIDs []int64
 		// A canceled retry or quarantine must not skip a sibling's confirmed ACK.
 		for _, response := range responses {
 			if response.err == nil {
-				ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				err := s.Store.Delivered(ackCtx, response.batch.IDs)
-				cancel()
-				if err != nil {
-					ackErr = errors.Join(ackErr, err)
+				if ackIDs == nil {
+					ackIDs = response.batch.IDs
+				} else {
+					ackIDs = append(ackIDs, response.batch.IDs...)
 				}
 				delivered++
 			}
 		}
-		if ackErr != nil {
-			return ackErr
+		if len(ackIDs) > 0 {
+			ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			ackErr = s.Store.Delivered(ackCtx, ackIDs)
+			cancel()
+			if ackErr != nil {
+				return ackErr
+			}
 		}
+		type retryGroup struct {
+			delay  time.Duration
+			reason string
+			ids    []int64
+		}
+		var retries []retryGroup
+		jitter := time.Duration(-1)
 		rejected := false
 		for _, response := range responses {
 			if response.err == nil {
@@ -196,6 +217,10 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			if code == 400 || code == 413 || code == 422 {
 				rejected = rejected || code == 400 || code == 422
 				if len(batch.IDs) > 1 {
+					if code == 413 && probe && len(batch.IDs) > maxBatch {
+						// Retry at the ceiling that passed the clean rounds.
+						continue
+					}
 					reduced := (len(batch.IDs) + 1) / 2
 					if splitLimit == 0 || reduced < splitLimit {
 						splitLimit = reduced
@@ -210,22 +235,37 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			}
 			if retry <= 0 {
 				n := min(batch.Attempts, 8)
-				retry = time.Duration(1<<n)*time.Second + time.Duration(rand.IntN(1000))*time.Millisecond
+				if jitter < 0 {
+					jitter = time.Duration(rand.IntN(1000)) * time.Millisecond
+				}
+				retry = time.Duration(1<<n)*time.Second + jitter
 			}
 			if code == http.StatusUnauthorized || code == http.StatusForbidden {
 				retry = time.Minute
 			}
-			if err := s.Store.Retry(ctx, batch.IDs, retry, reason); err != nil {
-				return err
+			// At most two responses share this round. Only matching retries can
+			// use the same WAL update without changing their backoff or reason.
+			if len(retries) > 0 && retries[0].delay == retry && retries[0].reason == reason {
+				retries[0].ids = append(retries[0].ids, batch.IDs...)
+			} else {
+				retries = append(retries, retryGroup{retry, reason, batch.IDs})
 			}
 			pause = max(pause, retry)
 		}
+		for _, group := range retries {
+			if err := s.Store.Retry(ctx, group.ids, group.delay, group.reason); err != nil {
+				return err
+			}
+		}
 		if delivered == len(responses) {
-			successes++
-			if successes >= 2 {
-				// Probe beyond a 413 ceiling after two clean rounds.
-				maxBatch += min(current.Batch-maxBatch, max(1, current.Batch/16))
+			switch {
+			case probe:
+				if full {
+					maxBatch, limit = requested, requested
+				}
 				successes = 0
+			case full && limit == maxBatch && maxBatch < current.Batch:
+				successes++
 			}
 			limit += min(limit, maxBatch-limit)
 		} else {
@@ -264,19 +304,25 @@ type deliveryResponse struct {
 
 func (s *Sender) deliverBatches(ctx context.Context, target *destination, category string, batches []store.Batch) []deliveryResponse {
 	token, tokenErr := target.readToken()
-	send := func(batch store.Batch) deliveryResponse {
-		response := deliveryResponse{batch: batch, err: tokenErr}
-		if tokenErr == nil {
-			response.status, response.retry, response.err = s.send(ctx, target.Dataway, token, category, batch.Payload)
+	send := func(batch *store.Batch) deliveryResponse {
+		var body *bytes.Buffer
+		err := tokenErr
+		if err == nil {
+			body, err = gzipBody(batch.Payload)
+		}
+		batch.Payload = nil
+		response := deliveryResponse{batch: *batch, err: err}
+		if err == nil {
+			response.status, response.retry, response.err = s.sendCompressed(ctx, target.Dataway, token, category, body)
 		}
 		return response
 	}
 	if len(batches) == 1 {
-		return []deliveryResponse{send(batches[0])}
+		return []deliveryResponse{send(&batches[0])}
 	}
 	next := make(chan deliveryResponse, 1)
-	go func() { next <- send(batches[1]) }()
-	return []deliveryResponse{send(batches[0]), <-next}
+	go func() { next <- send(&batches[1]) }()
+	return []deliveryResponse{send(&batches[0]), <-next}
 }
 
 func (s *Sender) Send(ctx context.Context, category string, payload []byte) (int, time.Duration, error) {
@@ -289,7 +335,7 @@ func (s *Sender) Send(ctx context.Context, category string, payload []byte) (int
 }
 
 func gzipBody(payload []byte) (*bytes.Buffer, error) {
-	body := bytes.NewBuffer(make([]byte, 0, min(len(payload), 64<<10)))
+	body := bytes.NewBuffer(make([]byte, 0, min(max(len(payload)/4, 4096), 2<<20)))
 	writer := gzipWriters.Get().(*gzip.Writer)
 	writer.Reset(body)
 	defer func() {
@@ -307,12 +353,16 @@ func gzipBody(payload []byte) (*bytes.Buffer, error) {
 }
 
 func (s *Sender) send(ctx context.Context, c config.Dataway, token, category string, payload []byte) (int, time.Duration, error) {
+	body, err := gzipBody(payload)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.sendCompressed(ctx, c, token, category, body)
+}
+
+func (s *Sender) sendCompressed(ctx context.Context, c config.Dataway, token, category string, body *bytes.Buffer) (int, time.Duration, error) {
 	if category != "metric" && category != "keyevent" && category != "logging" && category != "object" {
 		return 0, 0, fmt.Errorf("invalid category")
-	}
-	body, e := gzipBody(payload)
-	if e != nil {
-		return 0, 0, e
 	}
 	u, e := url.Parse(strings.TrimRight(c.URL, "/") + "/v1/write/" + category)
 	if e != nil {

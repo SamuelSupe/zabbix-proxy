@@ -286,3 +286,42 @@ func TestAcceptAgentsRetriesTransientErrorAndStopsOnClose(t *testing.T) {
 		t.Fatal("unexpected accept termination", ln.calls, err)
 	}
 }
+
+func TestDomainAgentDirectoryRejectsOlderPublication(t *testing.T) {
+	db, err := store.Open(t.TempDir(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Apply(t.Context(), &config.Snapshot{Hash: "older", Hosts: []config.Host{{Name: "h", Allowed: []string{"127.0.0.1"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.ActiveSnapshotView(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &Gateway{Config: &config.Config{}, Store: db}
+	c := &clusterNode{}
+	for _, tc := range []struct {
+		name string
+		dir  *domainDirectory
+	}{
+		{"older revision", &domainDirectory{revision: view.Revision + 1, keyVersion: 1, etag: "newer-revision"}},
+		{"older key version", &domainDirectory{revision: view.Revision, keyVersion: 2, etag: "rotated-key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g.directory = tc.dir
+			g.tlsSnapshot, g.tlsRefresh, g.keyVersion = view, time.Now().Add(time.Minute), 1
+			var calls sync.WaitGroup
+			for i := range 12 {
+				calls.Go(func() {
+					got, err := c.domainAgents(t.Context(), g, "test", i%2 == 0)
+					if err != nil || got != tc.dir {
+						t.Errorf("stale work replaced the published directory: %v %v", got, err)
+					}
+				})
+			}
+			calls.Wait()
+		})
+	}
+}

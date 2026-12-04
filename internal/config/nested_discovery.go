@@ -1,9 +1,6 @@
 package config
 
-import (
-	"encoding/json"
-	"fmt"
-)
+import "fmt"
 
 // Official exports store discovery prototypes in the host's flat discovery_rules
 // list. Rebuild that tree before conversion, preserving ordinary prototype fields.
@@ -51,18 +48,17 @@ func nestDiscoveryRules(rules []exportItem) ([]exportItem, error) {
 // Native nested rules materialize these definitions before processing child rows;
 // a child can override fallback macro values, but cannot rewrite frozen fields.
 func ExpandDiscoveryContext(d *Discovery, macros map[string]string, profile string) (*Discovery, error) {
-	body, err := json.Marshal(d)
-	if err != nil {
+	if err := (definitionWalk{}).items([]Item{{Discovery: d}}); err != nil {
 		return nil, err
 	}
-	var result Discovery
-	if err := json.Unmarshal(body, &result); err != nil {
+	result := (hostClone{}).discovery(d)
+	if result == nil {
+		result = &Discovery{}
+	}
+	if err := FreezeDiscoveryContext(result, macros, profile); err != nil {
 		return nil, err
 	}
-	if err := FreezeDiscoveryContext(&result, macros, profile); err != nil {
-		return nil, err
-	}
-	return &result, nil
+	return result, nil
 }
 
 // FreezeDiscoveryContext binds ancestor macros in an owned discovery definition.

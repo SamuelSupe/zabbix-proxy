@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestImportedAgentInterfacesKeepBindingsAndLocalOverrides(t *testing.T) {
@@ -284,5 +287,96 @@ func TestReadReviewRetainsRepeatedImportPrecedenceAndDigests(t *testing.T) {
 	}
 	if _, err := ReadSourceFile(big); err == nil {
 		t.Fatal("accepted oversized source")
+	}
+}
+
+func TestYAMLExpansionLimitsAtImportBoundaries(t *testing.T) {
+	// A cycle crossing a custom unmarshaler must fail before starting Decode.
+	localCycle := "hosts:\n- host: h\n  items:\n  - &rule\n    key: r\n    discovery:\n      item_prototypes: [*rule]\n"
+	exportCycle := "zabbix_export:\n  version: '7.4'\n  hosts:\n  - host: h\n    discovery_rules:\n    - &rule {key: r, item_prototypes: [*rule]}\n"
+	var dag strings.Builder
+	dag.WriteString("d0: &d0 [leaf]\n")
+	for level := 1; level <= 25; level++ {
+		fmt.Fprintf(&dag, "d%d: &d%d [*d%d, *d%d]\n", level, level, level-1, level-1)
+	}
+	for _, tc := range []struct {
+		name, body, message string
+		local               bool
+	}{
+		{"local cycle", localCycle, "cyclic YAML", true},
+		{"export cycle", exportCycle, "cyclic YAML", false},
+		{"local alias DAG", dag.String(), "expanded nodes", true},
+		{"export alias DAG", "zabbix_export: {version: '7.4'}\n" + dag.String(), "expanded nodes", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.local {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				_, err = ReadReview(path)
+			} else {
+				_, err = decodeExport([]byte(tc.body))
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("wanted %q, got %v", tc.message, err)
+			}
+		})
+	}
+}
+
+func TestJSONExportFastPathKeepsSyntaxAndComplexityChecks(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"zabbix_export":{"version":"7.4","version":"7.0"}}`, "duplicate JSON export field"},
+		{`{"zabbix_export":{"version":"7.4","description":` + strings.Repeat("[", 66) + "0" + strings.Repeat("]", 66) + "}}", "maximum nesting"},
+		{`{"zabbix_export":{"version":"7.4","description":[` + strings.Repeat("0,", maxSourceNodes) + "0]}}", "node count"},
+	} {
+		if _, err := decodeExport([]byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("wanted %q, got %v", tc.want, err)
+		}
+	}
+	doc, err := decodeExport([]byte("{zabbix_export: {version: '7.4'}}"))
+	if err != nil || doc.Version != "7.4" {
+		t.Fatal(doc, err)
+	}
+}
+
+func BenchmarkDecodeExportJSON(b *testing.B) {
+	var body strings.Builder
+	body.WriteString(`{"zabbix_export":{"version":"7.4","hosts":[`)
+	for i := range 128 {
+		if i != 0 {
+			body.WriteByte(',')
+		}
+		fmt.Fprintf(&body, `{"host":"host-%d","items":[`, i)
+		for j := range 40 {
+			if j != 0 {
+				body.WriteByte(',')
+			}
+			fmt.Fprintf(&body, `{"key":"key-%d","name":"Check","type":"ZABBIX_ACTIVE","delay":"10s","history":"7d"}`, j)
+		}
+		body.WriteString("]}")
+	}
+	body.WriteString("]}}")
+	data := []byte(body.String())
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for range b.N {
+		if _, err := decodeExport(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestDirectYAMLCaptureAndFieldWalkRejectCyclicNodes(t *testing.T) {
+	node := &yaml.Node{Kind: yaml.AliasNode}
+	node.Alias = node
+	_, captureErr := capture(node, false, &exportItem{})
+	for _, err := range []error{knownFields(node, reflect.TypeFor[Item]()), captureErr} {
+		if err == nil || !strings.Contains(err.Error(), "cyclic YAML") {
+			t.Fatal(err)
+		}
 	}
 }

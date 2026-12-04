@@ -67,26 +67,43 @@ func correlationCondition(c config.CorrelationCondition, current config.Tags, gr
 // The native validator checks all identifiers, operator precedence and depth.
 type correlationRule struct {
 	config.Correlation
-	postfix []string
+	postfix            []int
+	closeOld, closeNew bool
 }
+
+const (
+	correlationNot = -1 - iota
+	correlationAnd
+	correlationOr
+)
 
 var formulaTokens = regexp.MustCompile("[a-zA-Z]+|[()]")
 
 func compileCorrelation(rule config.Correlation) (correlationRule, error) {
 	r := correlationRule{Correlation: rule}
+	for _, op := range rule.Operations {
+		r.closeOld = r.closeOld || op.Type == "0"
+		r.closeNew = r.closeNew || op.Type == "1"
+	}
 	if rule.Filter.EvalType != "3" {
 		return r, nil
 	}
-	ids := map[string]config.FilterTruth{}
-	for _, c := range rule.Filter.Conditions {
+	ids := make(map[string]config.FilterTruth, len(rule.Filter.Conditions))
+	index := make(map[string]int, len(rule.Filter.Conditions))
+	for i, c := range rule.Filter.Conditions {
 		ids[c.ID] = config.FilterFalse
+		index[c.ID] = i
 	}
 	if _, err := config.ConditionFormulaTruth(rule.Filter.Formula, ids); err != nil {
 		return r, err
 	}
 	var ops []string
 	precedence := map[string]int{"and": 2, "or": 1, "not": 3}
-	pop := func() { r.postfix = append(r.postfix, ops[len(ops)-1]); ops = ops[:len(ops)-1] }
+	operators := map[string]int{"and": correlationAnd, "or": correlationOr, "not": correlationNot}
+	pop := func() {
+		r.postfix = append(r.postfix, operators[ops[len(ops)-1]])
+		ops = ops[:len(ops)-1]
+	}
 	for _, token := range formulaTokens.FindAllString(rule.Filter.Formula, -1) {
 		switch token {
 		case "(", "not":
@@ -102,7 +119,7 @@ func compileCorrelation(rule config.Correlation) (correlationRule, error) {
 			}
 			ops = append(ops, token)
 		default:
-			r.postfix = append(r.postfix, token)
+			r.postfix = append(r.postfix, index[token])
 		}
 	}
 	for len(ops) > 0 {
@@ -110,18 +127,18 @@ func compileCorrelation(rule config.Correlation) (correlationRule, error) {
 	}
 	return r, nil
 }
-func (r correlationRule) evalFormula(answers map[string]config.FilterTruth) config.FilterTruth {
-	var local [16]config.FilterTruth
-	stack := local[:0]
+
+func (r correlationRule) evalFormula(answers, stack []config.FilterTruth) config.FilterTruth {
+	stack = stack[:0]
 	for _, token := range r.postfix {
 		n := len(stack)
 		switch token {
-		case "not":
+		case correlationNot:
 			stack[n-1] = stack[n-1].Not()
-		case "and", "or":
+		case correlationAnd, correlationOr:
 			a, b := stack[n-2], stack[n-1]
 			stack = stack[:n-1]
-			if token == "and" {
+			if token == correlationAnd {
 				stack[n-2] = a.And(b)
 			} else {
 				stack[n-2] = a.Or(b)
@@ -133,64 +150,58 @@ func (r correlationRule) evalFormula(answers map[string]config.FilterTruth) conf
 	return stack[0]
 }
 
-func correlationFilter(rule correlationRule, answers map[string]config.FilterTruth) (config.FilterTruth, error) {
-	if rule.Filter.EvalType == "3" {
-		return rule.evalFormula(answers), nil
-	}
-	byType := map[string]config.FilterTruth{}
-	all, any := config.FilterTrue, config.FilterFalse
-	for _, c := range rule.Filter.Conditions {
-		v := answers[c.ID]
-		byType[c.Type] = byType[c.Type].Or(v)
-		all, any = all.And(v), any.Or(v)
-	}
+func correlationFilter(rule correlationRule, answers, stack []config.FilterTruth) (config.FilterTruth, error) {
 	switch rule.Filter.EvalType {
 	case "0":
+		var byType [6]config.FilterTruth
+		var present [6]bool
+		for i, c := range rule.Filter.Conditions {
+			t := c.Type[0] - '0'
+			present[t] = true
+			byType[t] = byType[t].Or(answers[i])
+		}
 		v := config.FilterTrue
-		for _, w := range byType {
-			v = v.And(w)
+		for i, w := range byType {
+			if present[i] {
+				v = v.And(w)
+			}
 		}
 		return v, nil
 	case "1":
-		return all, nil
+		v := config.FilterTrue
+		for _, answer := range answers {
+			v = v.And(answer)
+		}
+		return v, nil
 	case "2":
-		return any, nil
+		v := config.FilterFalse
+		for _, answer := range answers {
+			v = v.Or(answer)
+		}
+		return v, nil
+	case "3":
+		return rule.evalFormula(answers, stack), nil
 	}
 	return config.FilterFalse, fmt.Errorf("invalid compiled correlation filter")
 }
 
-func correlationMatch(rule correlationRule, current config.Tags, groups []string, old config.Tags, hasOld bool) (bool, error) {
-	answers := map[string]config.FilterTruth{}
-	for _, c := range rule.Filter.Conditions {
+func correlationMatch(rule correlationRule, current config.Tags, groups []string, old config.Tags, oldPossible, hasOld bool, answers, stack []config.FilterTruth) (config.FilterTruth, error) {
+	answers = answers[:len(rule.Filter.Conditions)]
+	for i, c := range rule.Filter.Conditions {
+		if oldPossible && (c.Type == "0" || c.Type == "4" || c.Type == "3" && len(current[c.NewTag]) > 0) {
+			answers[i] = config.FilterUnknown
+			continue
+		}
 		v, err := correlationCondition(c, current, groups, old, hasOld)
-		if err != nil {
-			return false, err
-		}
-		answers[c.ID] = config.FilterFalse
-		if v {
-			answers[c.ID] = config.FilterTrue
-		}
-	}
-	v, err := correlationFilter(rule, answers)
-	return v == config.FilterTrue, err
-}
-
-func correlationNewMatch(rule correlationRule, tags config.Tags, groups []string, oldPossible bool) (config.FilterTruth, error) {
-	answers := map[string]config.FilterTruth{}
-	for _, c := range rule.Filter.Conditions {
-		v, err := correlationCondition(c, tags, groups, nil, false)
 		if err != nil {
 			return config.FilterFalse, err
 		}
-		answers[c.ID] = config.FilterFalse
+		answers[i] = config.FilterFalse
 		if v {
-			answers[c.ID] = config.FilterTrue
-		}
-		if oldPossible && (c.Type == "0" || c.Type == "4" || c.Type == "3" && len(tags[c.NewTag]) > 0) {
-			answers[c.ID] = config.FilterUnknown
+			answers[i] = config.FilterTrue
 		}
 	}
-	return correlationFilter(rule, answers)
+	return correlationFilter(rule, answers, stack)
 }
 
 // The canonical encoding of an OK state can include its last closed ID.
@@ -260,9 +271,13 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 		}
 		host := &s.Hosts[target.host]
 		tr := &host.Triggers[target.trigger]
-		if n := state.trimFaults(len(tr.Expression) + len(host.Name) + 512); n > 0 {
-			e.warnEviction(tr.ID, n)
-			closed[key] = map[string]bool{}
+		// A TAG_VALUE recovery can stage an OK expression with other faults
+		// still open. A simultaneous problem must not evict those faults.
+		if _, staged := r.State[key]; !staged || !state.ExpressionOK || tr.CorrelationMode != "TAG_VALUE" {
+			if n := state.trimFaults(len(tr.Expression) + len(host.Name) + 512); n > 0 {
+				e.warnEviction(tr.ID, n)
+				closed[key] = map[string]bool{}
+			}
 		}
 		states[key] = state
 		for _, fault := range state.Faults {
@@ -312,42 +327,49 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 		prior candidate
 	}
 	var pending []closure
+	var localAnswers, localStack [16]config.FilterTruth
+	answers, stack := localAnswers[:], localStack[:]
+	for _, rule := range plan.correlations {
+		if n := len(rule.Filter.Conditions); n > len(answers) {
+			answers = make([]config.FilterTruth, n)
+		}
+		if n := len(rule.postfix); n > len(stack) {
+			stack = make([]config.FilterTruth, n)
+		}
+	}
+	var oldRules []correlationRule
 	claimed := map[string]bool{}
 	for _, event := range r.ProblemEvents {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		currentHost := plan.lookup.hosts[event.Host]
-		var oldRules []correlationRule
+		currentKey := "trigger:" + config.HostIdentity(*currentHost) + ":" + event.Trigger.ID
+		oldRules = oldRules[:0]
 		for _, rule := range plan.correlations {
-			match, err := correlationNewMatch(rule, event.Trigger.Tags, event.Groups, true)
+			if !rule.closeOld && closed[currentKey][event.Fault] {
+				continue
+			}
+			match, err := correlationMatch(rule, event.Trigger.Tags, event.Groups, nil, true, false, answers, stack)
 			if err != nil {
 				return err
 			}
 			if match == config.FilterFalse {
 				continue
 			}
-			closeOld := false
-			for _, op := range rule.Operations {
-				closeOld = closeOld || op.Type == "0"
-			}
-			if (match == config.FilterUnknown || closeOld) && len(old) > 0 {
+			if (match == config.FilterUnknown || rule.closeOld) && len(old) > 0 {
 				oldRules = append(oldRules, rule)
 				continue
 			}
-			if match == config.FilterUnknown || closeOld {
-				match, err = correlationNewMatch(rule, event.Trigger.Tags, event.Groups, false)
+			if match == config.FilterUnknown || rule.closeOld {
+				match, err = correlationMatch(rule, event.Trigger.Tags, event.Groups, nil, false, false, answers, stack)
 				if err != nil {
 					return err
 				}
 			}
-			if match == config.FilterTrue {
-				for _, op := range rule.Operations {
-					if op.Type == "1" {
-						if err := closeFault(rule, event, *currentHost, event.Trigger, event.Fault); err != nil {
-							return err
-						}
-					}
+			if match == config.FilterTrue && rule.closeNew {
+				if err := closeFault(rule, event, *currentHost, event.Trigger, event.Fault); err != nil {
+					return err
 				}
 			}
 		}
@@ -365,11 +387,14 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 				if claimed[prior.fault] {
 					break
 				}
-				match, err := correlationMatch(rule, event.Trigger.Tags, event.Groups, prior.tags, true)
+				if !rule.closeOld && closed[currentKey][event.Fault] {
+					continue
+				}
+				match, err := correlationMatch(rule, event.Trigger.Tags, event.Groups, prior.tags, false, true, answers, stack)
 				if err != nil {
 					return err
 				}
-				if !match {
+				if match != config.FilterTrue {
 					continue
 				}
 				for _, op := range rule.Operations {
@@ -397,6 +422,8 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 		state.Fault = ""
 		if state.Problem {
 			state.Fault = state.Faults[len(state.Faults)-1]
+		} else {
+			state.ExpressionOK = false
 		}
 		body, err := json.Marshal(state)
 		if err != nil {

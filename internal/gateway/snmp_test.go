@@ -1,10 +1,14 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -405,10 +409,10 @@ func TestNativeSNMPTrapComparison(t *testing.T) {
 	}
 }
 
-func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
+func TestTrapArchiveRecoveredAfterRestartWithUncleanPath(t *testing.T) {
 	g, stop := snmpReceiver(t, []config.Host{trapHost("file", config.SNMPInterface{Version: "2c", Community: "unused"})}, 100)
 	stop()
-	path := filepath.Join(t.TempDir(), "traps.log")
+	path := t.TempDir() + "//traps.log"
 	g.Config.SNMPTraps.File = path
 	const header = "2026-11-07 ZBXTRAP 127.0.0.1\nlinkDown "
 	if err := os.WriteFile(path, []byte(header+"first\n"), 0600); err != nil {
@@ -427,6 +431,10 @@ func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
 		waitConfiguration(t, func() bool { st, _ := g.Store.Status(ctx); return st["inbox"] >= count })
 	}
 	read(1)
+	rawKey := fmt.Sprintf("snmp:trap-file:%x", sha256.Sum256([]byte(path)))
+	if cursor, err := g.Store.State(t.Context(), rawKey); err != nil || cursor == "" {
+		t.Fatalf("trap cursor must use the configured path: %q %v", cursor, err)
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -449,7 +457,10 @@ func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
 	if err := os.Rename(path, path+".1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(header+"fourth\n"), 0600); err != nil {
+	if err := os.WriteFile(path+".0", []byte(header+"fourth\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(header+"fifth\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	g.Store.Close()
@@ -459,7 +470,7 @@ func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
 	}
 	defer reopened.Close()
 	g.Store = reopened
-	read(4)
+	read(5)
 	var messages []string
 	for {
 		in, err := g.Store.Next(t.Context())
@@ -474,7 +485,7 @@ func TestTrapArchiveRecoveredAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := []string{"first", "second", "third", "fourth"}
+	want := []string{"first", "second", "third", "fourth", "fifth"}
 	if len(messages) != len(want) {
 		t.Fatalf("unexpected messages after restart: %v", messages)
 	}
@@ -635,5 +646,132 @@ func TestTrapHeaderScanAcrossLongPartialLine(t *testing.T) {
 	h := scan.find(b)
 	if len(h) != 2 || string(b[h[1][2]:h[1][3]]) != "localhost" {
 		t.Fatal("split header not found", h)
+	}
+}
+
+func TestTrapCodecDeduplicatesSharedUSMCredentials(t *testing.T) {
+	iface := config.SNMPInterface{Version: "3", SecurityName: "shared", SecurityLevel: "authPriv",
+		AuthProtocol: "SHA256", AuthPassphrase: "authentication-secret", PrivProtocol: "AES128", PrivPassphrase: "privacy-secret"}
+	snapshot := &config.Snapshot{}
+	for n := range 200 {
+		snapshot.Hosts = append(snapshot.Hosts, trapHost(strconv.Itoa(n), iface))
+	}
+	count := func(want int) {
+		t.Helper()
+		codec := trapCodec(snapshot, nil)
+		keys, err := codec.GetTrapSecurityParametersTable().Get(iface.SecurityName)
+		if err != nil || len(keys) != want {
+			t.Fatalf("USM user has %d entries, want %d: %v", len(keys), want, err)
+		}
+	}
+	count(1)
+	iface.PrivPassphrase = "different-privacy-secret"
+	snapshot.Hosts = append(snapshot.Hosts, trapHost("distinct", iface))
+	count(2)
+}
+
+func TestTrapPeerGateRunsBeforeSNMPDecode(t *testing.T) {
+	disabled := false
+	host := trapHost("device", config.SNMPInterface{Version: "3", TrapSources: []string{
+		"192.0.2.1", "::ffff:192.0.2.1", "192.0.2.0/24", "router.example",
+	}})
+	other := trapHost("other", config.SNMPInterface{Version: "3", TrapSources: []string{"router.example"}})
+	off := trapHost("off", config.SNMPInterface{Version: "3", TrapSources: []string{"198.51.100.5"}})
+	off.Enabled = &disabled
+	view := &config.Snapshot{Hosts: []config.Host{host, other, off}}
+	var table trapReceiverConfig
+	table.refresh(&Gateway{}, view, time.Now())
+	var decoded bytes.Buffer
+	table.codec.Logger = gosnmp.NewLogger(log.New(&decoded, "", 0))
+	discovery := &gosnmp.SnmpPacket{Version: gosnmp.Version3, MsgFlags: gosnmp.Reportable,
+		SecurityModel: gosnmp.UserSecurityModel, SecurityParameters: &gosnmp.UsmSecurityParameters{},
+		MsgID: 1, MsgMaxSize: 65535, RequestID: 1, PDUType: gosnmp.GetRequest}
+	body, err := discovery.MarshalMsg()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peers trapPeerCache
+	peers.byIP.Store(&map[netip.Addr][]string{
+		netip.MustParseAddr("192.0.2.1"):   {"router.example"},
+		netip.MustParseAddr("203.0.113.1"): {"router.example"},
+	})
+	for _, ip := range []string{"198.51.100.1", "198.51.100.5"} {
+		packet, routes := table.decode(trapDatagram{body, &net.UDPAddr{IP: net.ParseIP(ip)}}, &peers)
+		if packet != nil || len(routes) != 0 || decoded.Len() != 0 {
+			t.Fatalf("unauthorized peer %s reached the decoder", ip)
+		}
+	}
+	for _, tc := range []struct {
+		ip string
+		n  int
+	}{{"192.0.2.1", 2}, {"192.0.2.2", 1}, {"203.0.113.1", 2}} {
+		packet, routes := table.decode(trapDatagram{body, &net.UDPAddr{IP: net.ParseIP(tc.ip)}}, &peers)
+		if packet == nil || packet.PDUType != gosnmp.GetRequest || len(routes) != tc.n || decoded.Len() == 0 {
+			t.Fatalf("peer %s did not reach the decoder with %d distinct routes: %v", tc.ip, tc.n, routes)
+		}
+		for i, index := range routes {
+			if index != i {
+				t.Fatalf("routes out of snapshot order: %v", routes)
+			}
+		}
+		decoded.Reset()
+	}
+}
+
+func TestTrapCodecRefreshFollowsCredentialContentAndRevision(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth")
+	write := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const old, rotated = "old-authentication-key", "new-authentication-key"
+	write(old)
+	host := trapHost("device", config.SNMPInterface{Version: "3", SecurityName: "user", SecurityLevel: "authNoPriv",
+		AuthProtocol: "SHA256", AuthPassphraseFile: path})
+	view := &config.Snapshot{Revision: 1, Hosts: []config.Host{host}}
+	g := &Gateway{}
+	var table trapReceiverConfig
+	now := time.Now()
+	table.refresh(g, view, now)
+	first := table.codec
+	write(old + "\n")
+	table.refresh(g, view, now.Add(5*time.Second))
+	if table.codec != first {
+		t.Fatal("unchanged USM credentials rebuilt the codec")
+	}
+	write(rotated)
+	table.refresh(g, view, now.Add(10*time.Second))
+	keys, err := table.codec.GetTrapSecurityParametersTable().Get("user")
+	if table.codec == first || err != nil || len(keys) != 1 ||
+		keys[0].(*gosnmp.UsmSecurityParameters).AuthenticationPassphrase != rotated {
+		t.Fatal("rotated USM credential was not loaded", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	table.refresh(g, view, now.Add(15*time.Second))
+	if _, err := table.codec.GetTrapSecurityParametersTable().Get("user"); err == nil {
+		t.Fatal("deleted USM credential was retained")
+	}
+	table.refresh(g, &config.Snapshot{Revision: 2}, now.Add(16*time.Second))
+	if table.snapshot.Revision != 2 || len(table.index.routes) != 0 || len(table.files) != 0 {
+		t.Fatal("configuration change retained old trap routes or credentials")
+	}
+}
+
+func TestConsumeTrapBufferReleasesLargeBackingArray(t *testing.T) {
+	const size = 32 << 20
+	buffer := make([]byte, size)
+	const pending = "next ZBXTRAP 127.0.0.1\nunfinished\n"
+	copy(buffer[size-len(pending):], pending)
+	if got := consumeBuffer(buffer, len(buffer)); got != nil {
+		t.Fatal("fully consumed trap buffer retained storage")
+	}
+	if got := consumeBuffer(buffer, size-len(pending)); string(got) != pending {
+		t.Fatalf("trap data lost during compaction: %q", got)
+	} else if &got[0] == &buffer[size-len(pending)] {
+		t.Fatal("pending trap still points into the large backing array")
 	}
 }

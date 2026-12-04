@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -122,9 +121,10 @@ type Host struct {
 
 	Groups []string `yaml:"groups" json:"groups,omitempty"`
 
-	AgentInterfaces    []AgentInterface               `yaml:"agent_interfaces" json:"agent_interfaces,omitempty"`
-	SNMPInterfaces     []SNMPInterface                `yaml:"snmp_interfaces" json:"snmp_interfaces,omitempty"`
-	SemanticsVersion   string                         `yaml:"semantics_version" json:"semantics_version,omitempty"`
+	AgentInterfaces  []AgentInterface `yaml:"agent_interfaces" json:"agent_interfaces,omitempty"`
+	SNMPInterfaces   []SNMPInterface  `yaml:"snmp_interfaces" json:"snmp_interfaces,omitempty"`
+	SemanticsVersion string           `yaml:"semantics_version" json:"semantics_version,omitempty"`
+	// Compiled snapshots share this read-only catalog across hosts.
 	RegularExpressions map[string][]RegularExpression `yaml:"-" json:"regular_expressions,omitempty"`
 	Meta               *Metadata                      `yaml:"-" json:"-"`
 	Name               string                         `yaml:"host" json:"host"`
@@ -258,6 +258,7 @@ type Trigger struct {
 	Severity           int       `yaml:"severity" json:"severity"`
 }
 type Snapshot struct {
+	preparedProjection      *PreparedProjection
 	SecretMacroNames        []string                    `json:"secret_macro_names,omitempty"`
 	Sensitive               bool                        `json:"external_secrets,omitempty"`
 	Correlations            []Correlation               `json:"correlations,omitempty"`
@@ -316,8 +317,14 @@ func ReadReview(path string) (*Config, error) {
 	}
 	var c Config
 	d := yaml.NewDecoder(bytes.NewReader(b))
-	d.KnownFields(true)
-	if e = d.Decode(&c); e != nil {
+	var node yaml.Node
+	if e = d.Decode(&node); e != nil {
+		return nil, e
+	}
+	if e = validateYAMLNode(&node); e != nil {
+		return nil, e
+	}
+	if e = node.Decode(&c); e != nil {
 		return nil, e
 	}
 	abs, e := filepath.Abs(path)
@@ -424,7 +431,7 @@ func resolve(base string, p *string) {
 }
 func (c *Config) Compile() (*Snapshot, error) {
 	if c.pass != nil {
-		return c.pass.compile()
+		return c.pass.compile(true)
 	}
 	return c.CompileContext(context.Background())
 }
@@ -433,10 +440,10 @@ func (c *Config) Compile() (*Snapshot, error) {
 func (c *Config) CompileContext(ctx context.Context) (*Snapshot, error) {
 	p, finish := c.passFor(ctx)
 	defer finish()
-	return p.compile()
+	return p.compile(true)
 }
 
-func (c *configPass) compile() (*Snapshot, error) {
+func (c *configPass) compile(withHash bool) (*Snapshot, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -467,10 +474,15 @@ func (c *configPass) compile() (*Snapshot, error) {
 		return nil, err
 	}
 	destination := c.Dataway
-	s := &Snapshot{Correlations: correlations, SNMPAvailability: c.SNMPAvailability, AgentAvailability: c.AgentAvailability, HostObjects: hostObjects, SNMPObjects: cloneSNMPObjects(c.SNMPObjects), Sources: append([]Source(nil), c.Sources...), Dataway: &destination}
+	s := &Snapshot{preparedProjection: c.projection, Correlations: correlations, SNMPAvailability: c.SNMPAvailability, AgentAvailability: c.AgentAvailability, HostObjects: hostObjects, SNMPObjects: cloneSNMPObjects(c.SNMPObjects), Sources: append([]Source(nil), c.Sources...), Dataway: &destination}
+	// Secret scopes are publication metadata. The store can update origins
+	// even when the effective definition hash is unchanged.
+	scopes := make(map[string][]string)
+	runtimeOrigin := ObjectOrigin{Kind: "service", Key: "runtime", SecretMacroScopes: &scopes}
 	if c.Meta != nil {
-		s.Origins = append(s.Origins, ObjectOrigin{Kind: "service", Key: "runtime", Fields: c.Meta.Fields})
+		runtimeOrigin.Fields = c.Meta.Fields
 	}
+	s.Origins = append(s.Origins, runtimeOrigin)
 	for _, rule := range c.Correlations {
 		if rule.Meta != nil {
 			s.Origins = append(s.Origins, ObjectOrigin{Kind: "correlation", Key: rule.Name, Fields: rule.Meta.Fields})
@@ -481,7 +493,10 @@ func (c *configPass) compile() (*Snapshot, error) {
 			s.Origins = append(s.Origins, ObjectOrigin{Kind: "template", Key: t.Name, Fields: t.Meta.Fields})
 		}
 	}
-	validations := 0
+	regex := c.RegularExpressions
+	if withHash {
+		regex = cloneRegularExpressions(regex)
+	}
 	zone := c.Timezone
 	if zone == "" {
 		zone = "UTC"
@@ -510,7 +525,7 @@ func (c *configPass) compile() (*Snapshot, error) {
 		if err := c.validateTemplateLinks(src); err != nil {
 			return nil, err
 		}
-		h, e := c.expandHost(src)
+		h, e := c.expandHostWithRegex(src, regex, true)
 		if e != nil {
 			return nil, e
 		}
@@ -527,11 +542,11 @@ func (c *configPass) compile() (*Snapshot, error) {
 		if h.SemanticsVersion != "6.0" && h.SemanticsVersion != "7.0" && h.SemanticsVersion != "7.4" {
 			return nil, fmt.Errorf("host %s: invalid semantics_version", h.Name)
 		}
-		if err := c.prepareHostPrototypes(&h, false, 0, &validations); err != nil {
+		if err := c.prepareHostPrototypes(&h, false, 0, new(int), true); err != nil {
 			return nil, err
 		}
-		s.Origins = append(s.Origins, hostOrigins(h, inspectionSecrets(h.Macros, c.secretNames))...)
-		h = (hostClone{}).host(h)
+		s.Origins = append(s.Origins, hostOrigins(h, inspectionSecrets(h.Macros, c.secretNames[h.Name]))...)
+		clearHostMetadata(&h)
 		if h.Name == "" || seen[h.Name] {
 			return nil, fmt.Errorf("empty or duplicate host %q", h.Name)
 		}
@@ -686,24 +701,33 @@ func (c *configPass) compile() (*Snapshot, error) {
 	}
 	sort.Slice(s.Hosts, func(i, j int) bool { return s.Hosts[i].Name < s.Hosts[j].Name })
 	PrepareHostObjects(s)
-	hashInputs := []any{s.Hosts, s.HostObjects, s.AgentAvailability, s.SNMPAvailability, s.Correlations}
-	if s.SNMPObjects != nil {
-		hashInputs = append(hashInputs, s.SNMPObjects)
+	if withHash {
+		if err := s.computeHash(); err != nil {
+			return nil, err
+		}
 	}
-	b, e := json.Marshal(hashInputs)
-	if e != nil {
-		return nil, e
-	}
-	sum := sha256.Sum256(b)
-	s.Hash = hex.EncodeToString(sum[:])
 	s.Sensitive = len(c.secrets) > 0
-	for key := range c.secretNames {
-		s.SecretMacroNames = append(s.SecretMacroNames, key)
+	if len(c.secretNames) > 0 {
+		keys := map[string]bool{}
+		for host, names := range c.secretNames {
+			for key := range names {
+				scopes[host] = append(scopes[host], key)
+				keys[key] = true
+			}
+			sort.Strings(scopes[host])
+		}
+		for key := range keys {
+			s.SecretMacroNames = append(s.SecretMacroNames, key)
+		}
+		sort.Strings(s.SecretMacroNames)
 	}
-	sort.Strings(s.SecretMacroNames)
 	return s, nil
 }
 func (c *configPass) expandHost(h Host) (Host, error) {
+	return c.expandHostWithRegex(h, c.RegularExpressions, false)
+}
+
+func (c *configPass) expandHostWithRegex(h Host, regex map[string][]RegularExpression, share bool) (Host, error) {
 	var err error
 	h.Macros, err = normalizeMacros(h.Macros)
 	if err != nil {
@@ -714,7 +738,7 @@ func (c *configPass) expandHost(h Host) (Host, error) {
 		h.DeclaredMacroKeys = append(h.DeclaredMacroKeys, key)
 	}
 	sort.Strings(h.DeclaredMacroKeys)
-	h.RegularExpressions = c.RegularExpressions
+	h.RegularExpressions = regex
 	macros, err := normalizeMacros(c.Macros)
 	if err != nil {
 		return h, err
@@ -805,7 +829,7 @@ func (c *configPass) expandHost(h Host) (Host, error) {
 	if err := (definitionWalk{}).host(&h); err != nil {
 		return Host{}, err
 	}
-	h = (hostClone{metadata: true}).host(h)
+	h = (hostClone{metadata: true, shareRegex: share}).host(h)
 	names := make(map[string]string, len(done))
 	for name := range done {
 		names[name] = h.Name

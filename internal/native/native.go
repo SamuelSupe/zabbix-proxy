@@ -39,13 +39,13 @@ type TLSConfig struct {
 }
 type Conn struct {
 	ssl                       *C.zconn
-	file                      *os.File
+	tcp                       *net.TCPConn
 	Identity, Issuer, Subject string
 	Protocol                  string
 	mu                        sync.Mutex
 	ioMu                      sync.Mutex
-	deadlineAt                time.Time
-	deadline                  *time.Timer
+	readErr                   error
+	ioErr                     error
 	closed                    bool
 	stopContext               func() bool
 }
@@ -151,38 +151,29 @@ func zlookup_psk(handle C.uintptr_t, identity *C.char, out *C.uchar, capacity C.
 }
 
 func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
-	f, e := tcp.File()
-	tcp.Close()
-	if e != nil {
-		return nil, e
-	}
-	if e = syscall.SetNonblock(int(f.Fd()), false); e != nil {
-		f.Close()
-		return nil, e
-	}
-	conn := &Conn{file: f}
-	deadline := c.Deadline
-	if deadline.IsZero() {
-		deadline = time.Now().Add(10 * time.Second)
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		f.Close()
-		return nil, os.ErrDeadlineExceeded
-	}
-	conn.deadlineAt = deadline
-	// tcp.File detaches Go's deadline handling. Shutdown interrupts blocking
-	// OpenSSL I/O at the original absolute deadline, including a stalled handshake.
-	conn.deadline = time.AfterFunc(remaining, conn.Interrupt)
-	if c.Context != nil {
-		conn.stopContext = context.AfterFunc(c.Context, conn.Interrupt)
-	}
+	conn := &Conn{tcp: tcp}
 	success := false
 	defer func() {
 		if !success {
 			conn.Close()
 		}
 	}()
+	deadline := c.Deadline
+	if deadline.IsZero() {
+		deadline = time.Now().Add(10 * time.Second)
+	}
+	if !time.Now().Before(deadline) {
+		return nil, os.ErrDeadlineExceeded
+	}
+	if err := tcp.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if c.Context != nil {
+		if err := c.Context.Err(); err != nil {
+			return nil, err
+		}
+		conn.stopContext = context.AfterFunc(c.Context, conn.Interrupt)
+	}
 	var keys cgo.Handle
 	if server && len(c.ServerKeys) > 0 {
 		keys = cgo.NewHandle(c.ServerKeys)
@@ -217,24 +208,88 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 	if server {
 		mode = 1
 	}
-	var err *C.char
-	z := C.zconnect(tlsContext, C.int(f.Fd()), C.int(mode), id, cfg, &err)
+	z := C.zconnect(tlsContext, C.int(mode), id, cfg)
 	if z == nil {
-		defer C.free(unsafe.Pointer(err))
-		if c.Context != nil && c.Context.Err() != nil {
-			return nil, c.Context.Err()
-		}
-		if !time.Now().Before(deadline) {
-			return nil, os.ErrDeadlineExceeded
-		}
-		return nil, fmt.Errorf("TLS: %s", C.GoString(err))
+		return nil, fmt.Errorf("TLS: cannot initialize connection")
 	}
 	conn.ssl = z
+	err := conn.handshake()
+	if c.Context != nil && c.Context.Err() != nil {
+		return nil, c.Context.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
 	conn.Identity, conn.Issuer, conn.Subject = C.GoString(C.zidentity(z)), C.GoString(C.zissuer(z)), C.GoString(C.zsubject(z))
 	conn.Protocol = C.GoString(C.zprotocol(z))
 	success = true
 	return conn, nil
 }
+
+const (
+	tlsRecordSize     = 16 << 10
+	tlsCiphertextSize = tlsRecordSize + 2048
+)
+
+var tlsBuffers = sync.Pool{New: func() any { return new([tlsCiphertextSize]byte) }}
+
+func (c *Conn) handshake() error {
+	buf := tlsBuffers.Get().(*[tlsCiphertextSize]byte)
+	defer tlsBuffers.Put(buf)
+	for {
+		var want C.int
+		status := C.zhandshake_step(c.ssl, &want)
+		err := c.flushTLS(buf)
+		if status < 0 {
+			return fmt.Errorf("TLS: handshake or certificate validation failed")
+		}
+		if err != nil || status == 1 {
+			return err
+		}
+		if want == C.ZTLS_WANT_READ {
+			if err := c.feedTLS(buf); err != nil {
+				if errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+		}
+	}
+}
+
+func (c *Conn) flushTLS(buf *[tlsCiphertextSize]byte) error {
+	for {
+		n := int(C.zbio_drain(c.ssl, unsafe.Pointer(buf), C.int(len(buf))))
+		if n == 0 {
+			return nil
+		}
+		if n < 0 {
+			return fmt.Errorf("TLS: cannot drain ciphertext")
+		}
+		if _, err := c.tcp.Write(buf[:n]); err != nil {
+			return err
+		}
+		if n < len(buf) {
+			return nil
+		}
+	}
+}
+
+func (c *Conn) feedTLS(buf *[tlsCiphertextSize]byte) error {
+	if c.readErr != nil {
+		return c.readErr
+	}
+	n, err := c.tcp.Read(buf[:])
+	c.readErr = err
+	if n == 0 {
+		return err
+	}
+	if int(C.zbio_feed(c.ssl, unsafe.Pointer(buf), C.int(n))) != n {
+		return fmt.Errorf("TLS: cannot feed ciphertext")
+	}
+	return nil
+}
+
 func (c *Conn) Read(b []byte) (int, error) {
 	return c.transfer(b, false)
 }
@@ -253,35 +308,67 @@ func (c *Conn) transfer(b []byte, write bool) (int, error) {
 	if closed {
 		return 0, net.ErrClosed
 	}
-	var n, errno C.int
-	if write {
-		n = C.zwrite(c.ssl, unsafe.Pointer(&b[0]), C.int(len(b)), &errno)
-	} else {
-		n = C.zread(c.ssl, unsafe.Pointer(&b[0]), C.int(len(b)), &errno)
+	if c.ioErr != nil {
+		return 0, c.ioErr
 	}
-	if n > 0 {
-		return int(n), nil
+	buf := tlsBuffers.Get().(*[tlsCiphertextSize]byte)
+	defer tlsBuffers.Put(buf)
+	total := 0
+	for total < len(b) {
+		size := C.int(min(len(b)-total, tlsRecordSize))
+		var n C.int
+		if write {
+			n = C.zwrite_step(c.ssl, unsafe.Pointer(&b[total]), size)
+		} else {
+			n = C.zread_step(c.ssl, unsafe.Pointer(&b[total]), size)
+		}
+		err := c.flushTLS(buf)
+		if err == nil {
+			switch n {
+			case C.ZTLS_WANT_READ:
+				err = c.feedTLS(buf)
+				if err == nil {
+					continue
+				}
+				// Only OpenSSL can report an authenticated close_notify.
+				if errors.Is(err, io.EOF) {
+					err = io.ErrUnexpectedEOF
+				}
+			case C.ZTLS_WANT_WRITE:
+				continue
+			case 0:
+				err = io.EOF
+			case -1:
+				err = fmt.Errorf("TLS I/O failed")
+			default:
+				total += int(n)
+				if !write {
+					return total, nil
+				}
+				continue
+			}
+		}
+		if write || !errors.Is(err, io.EOF) {
+			// A failed flush can leave a TLS record partially sent.
+			c.ioErr = err
+		}
+		if !write && n > 0 {
+			total += int(n)
+		}
+		return total, err
 	}
-	if !time.Now().Before(c.deadlineAt) {
-		return 0, os.ErrDeadlineExceeded
-	}
-	if n == 0 && !write {
-		return 0, io.EOF
-	}
-	if errno != 0 {
-		return 0, syscall.Errno(errno)
-	}
-	return 0, fmt.Errorf("TLS I/O failed")
+	return total, nil
 }
 
-// Interrupt cancels blocking native I/O without freeing the active SSL object.
+// Interrupt wakes TCP I/O without freeing the active SSL object.
 func (c *Conn) Interrupt() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.closed {
-		syscall.Shutdown(int(c.file.Fd()), syscall.SHUT_RDWR)
+		_ = c.tcp.SetDeadline(time.Unix(1, 0))
 	}
 }
+
 func (c *Conn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -289,14 +376,10 @@ func (c *Conn) Close() error {
 		return nil
 	}
 	c.closed = true
-	if c.deadline != nil {
-		c.deadline.Stop()
-	}
 	if c.stopContext != nil {
 		c.stopContext()
 	}
-	// Wake native I/O before waiting for its ownership of the SSL object.
-	_ = syscall.Shutdown(int(c.file.Fd()), syscall.SHUT_RDWR)
+	err := c.tcp.Close()
 	c.mu.Unlock()
 	c.ioMu.Lock()
 	defer c.ioMu.Unlock()
@@ -304,7 +387,7 @@ func (c *Conn) Close() error {
 		C.zclose(c.ssl)
 		c.ssl = nil
 	}
-	return c.file.Close()
+	return err
 }
 func IsTLS(c *net.TCPConn) (bool, error) {
 	raw, e := c.SyscallConn()
@@ -481,6 +564,8 @@ func xpathDocument(value, path string, precheck bool) (string, bool, error) {
 
 type JSRequest struct {
 	Code, Value, CacheKey, Generation string
+	TimeoutMS                         int64
+	DeadlineUnixMS                    int64
 	Prune                             bool
 	Offline                           bool
 	Keys                              []string
@@ -499,6 +584,8 @@ func JavaScript(ctx context.Context, code, value string) (string, bool, error) {
 }
 func EvalWorker() error {
 	var engine *C.zjsengine
+	workerHTTPShare = C.zhttp_share_new()
+	defer C.zhttp_share_free(workerHTTPShare)
 	compiled := map[string]string{}
 	failures := make(map[string]int)
 	defer func() {
@@ -522,6 +609,16 @@ func EvalWorker() error {
 		workerLogBytes = 0
 		workerLogs = nil
 		workerOffline = req.Offline
+		budget := time.Duration(max(0, min(req.TimeoutMS, 10000))) * time.Millisecond
+		margin := min(500*time.Millisecond, max(time.Millisecond, budget/4))
+		workerDeadline = time.Now().Add(budget - margin)
+		if req.DeadlineUnixMS != 0 {
+			// Account for serialization and pipe transit in the parent budget.
+			parent := time.UnixMilli(req.DeadlineUnixMS).Add(-margin)
+			if parent.Before(workerDeadline) {
+				workerDeadline = parent
+			}
+		}
 		out := JSResult{}
 		var execution C.int
 		if engine == nil {
@@ -595,9 +692,15 @@ func EvalWorker() error {
 		} else if execution == 1 {
 			delete(failures, req.CacheKey)
 		}
+		if engine != nil && (C.zjs_heap_used(engine) > 256<<20 || C.zjs_heap_oom(engine) != 0) {
+			C.zjs_free(engine)
+			engine = nil
+			clear(compiled)
+			clear(failures)
+		}
 		// The supported native releases test error_count > 3, so the fourth
 		// consecutive call failure invalidates the item's scope. Compilation is separate.
-		if failures[req.CacheKey] > 3 {
+		if engine != nil && failures[req.CacheKey] > 3 {
 			key := C.CString(req.CacheKey)
 			ok := C.zjs_forget(engine, key, 1)
 			C.free(unsafe.Pointer(key))
@@ -606,12 +709,6 @@ func EvalWorker() error {
 			}
 			delete(compiled, req.CacheKey)
 			delete(failures, req.CacheKey)
-		}
-		if engine != nil && (C.zjs_heap_used(engine) > 256<<20 || C.zjs_heap_oom(engine) != 0) {
-			C.zjs_free(engine)
-			engine = nil
-			clear(compiled)
-			clear(failures)
 		}
 		encoded, err := json.Marshal(out)
 		if err != nil {

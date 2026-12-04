@@ -12,11 +12,14 @@ const maxFaultBytes = 16 << 20
 
 // Include space for recovery output envelopes and escaped strings in WAL JSON.
 func faultSize(name string, tags config.Tags) int {
-	n := 512 + len(name)
+	n := 512 + jsonSize(name, maxFaultBytes)
 	for key, values := range tags {
-		n += len(key) + 8
+		n += jsonSize(key, maxFaultBytes-n) + 8
 		for _, v := range values {
-			n += len(v) + 8
+			n += jsonSize(v, maxFaultBytes-n) + 8
+			if n > maxFaultBytes {
+				return n
+			}
 		}
 	}
 	return n

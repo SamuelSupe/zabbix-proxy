@@ -437,3 +437,162 @@ func TestActiveReportMasksTransformedSecretAndInheritedPrototypeDelay(t *testing
 		t.Fatalf("missing reported items: %v", seen)
 	}
 }
+
+func TestPreviewScrubsRotatedSecretsAndTransformedFields(t *testing.T) {
+	t.Setenv("ZBX_PREVIEW_ADDRESS", "secret-old")
+	t.Setenv("ZBX_PREVIEW_DELAY", "old-credential-11s")
+	c := &config.Config{
+		SecretMacros: map[string]config.SecretReference{
+			"{$ENDPOINT}": {Env: "ZBX_PREVIEW_ADDRESS"},
+			"{$SCHEDULE}": {Env: "ZBX_PREVIEW_DELAY"},
+		},
+		Hosts: []config.Host{{Name: "proxy-host", Allowed: []string{"127.0.0.1"},
+			AgentInterfaces: []config.AgentInterface{{ID: "agent", Address: "{$ENDPOINT}:10050"}},
+			Items:           []config.Item{{Key: "k", Delay: `{{$SCHEDULE}.regsub("([0-9]+s)$","\\1")}`}}}},
+	}
+	before := PrepareConfig(context.Background(), c)
+	if err := before.Error(); err != nil {
+		t.Fatal(before.Report.Diagnostics)
+	}
+	before.Snapshot.Revision = 5
+	t.Setenv("ZBX_PREVIEW_ADDRESS", "secret-new")
+	t.Setenv("ZBX_PREVIEW_DELAY", "new-credential-13s")
+	after := PrepareConfig(context.Background(), c, before.Snapshot)
+	if err := after.Error(); err != nil {
+		t.Fatal(after.Report.Diagnostics)
+	}
+	if after.projection == nil || after.projection.Snapshot == nil {
+		t.Fatal("preparation did not capture the validated projection")
+	}
+	sameRevision := *before.Snapshot
+	projected, _, err := after.project(&sameRevision)
+	if err != nil || projected != after.projection.Snapshot {
+		t.Fatal("preview did not reuse the validated projection", err)
+	}
+	sameRevision.Revision++
+	projected, _, err = after.project(&sameRevision)
+	if err != nil || projected == after.projection.Snapshot {
+		t.Fatal("preview reused projection for another revision", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			p := BuildPreview(after, before.Snapshot, c, "test")
+			body, err := json.Marshal(p)
+			if err != nil || !p.CanHotReload {
+				t.Error("preview is unavailable", err, p.Report.Diagnostics)
+				return
+			}
+			for _, forbidden := range []string{"secret-old", "secret-new", "old-credential", "new-credential", `"11s"`, `"13s"`} {
+				if strings.Contains(string(body), forbidden) {
+					t.Errorf("preview contains sensitive value %q", forbidden)
+				}
+			}
+			masked := map[string]bool{}
+			for _, change := range p.Changes {
+				for _, field := range change.Fields {
+					if field.Before == "<redacted>" && field.After == "<redacted>" {
+						masked[field.Field] = true
+					}
+				}
+			}
+			if !masked["agent_interfaces"] || !masked["delay"] {
+				t.Error("missing masked endpoint or delay change", p.Changes)
+			}
+		})
+	}
+	wg.Wait()
+	if before.Snapshot.Hosts[0].AgentInterfaces[0].Address != "secret-old:10050" ||
+		after.Snapshot.Hosts[0].AgentInterfaces[0].Address != "secret-new:10050" {
+		t.Fatal("preview changed a runtime endpoint")
+	}
+}
+
+func TestPreviewScrubsKnownSecretsWithoutFieldProvenance(t *testing.T) {
+	before := &config.Snapshot{Hosts: []config.Host{{Name: "h",
+		AgentInterfaces: []config.AgentInterface{{Address: "secret-old:10050"}},
+		Macros:          map[string]string{"{$INLINE_SECRET}": "secret-old"}}}}
+	after := &config.Snapshot{Hosts: []config.Host{{Name: "h",
+		AgentInterfaces: []config.AgentInterface{{Address: "secret-new:10050"}},
+		Macros:          map[string]string{"{$INLINE_SECRET}": "secret-new"}}}}
+	p := BuildPreview(&Candidate{Snapshot: after, Report: Report{Status: "ready"}}, before, nil, "test")
+	if !p.CanHotReload || len(p.Changes) == 0 {
+		t.Fatal(p)
+	}
+	body, err := json.Marshal(p)
+	if err != nil || strings.Contains(string(body), "secret-old") || strings.Contains(string(body), "secret-new") {
+		t.Fatal("unmasked values without origin metadata", err)
+	}
+}
+
+func TestActiveReportScopesAnExplicitSecretMacroToItsHost(t *testing.T) {
+	t.Setenv("ZBX_SCOPE_VALUE", "private-value")
+	c := &config.Config{
+		SecretMacros: map[string]config.SecretReference{"hostB/{$ENV}": {Env: "ZBX_SCOPE_VALUE"}},
+		Hosts: []config.Host{
+			{Name: "hostA", Allowed: []string{"127.0.0.1"}, Macros: map[string]string{"{$ENV}": "1"}, Items: []config.Item{{Key: "k", Delay: "{$ENV}"}}},
+			{Name: "hostB", Allowed: []string{"127.0.0.1"}, Address: "{$ENV}:10050"},
+		},
+	}
+	s, err := c.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored config.Snapshot
+	if err := json.Unmarshal(body, &restored); err != nil {
+		t.Fatal(err)
+	}
+	// The store can publish updated origins without replacing the old
+	// definition or its legacy secret flags on an unchanged hash.
+	restored.Sensitive, restored.SecretMacroNames = false, nil
+	r := ActiveReport(&restored)
+	seen := false
+	for _, o := range r.Objects {
+		if o.Kind == "item" && o.Host == "hostA" && o.Name == "k" {
+			seen = true
+			if o.Effective["delay"] != "1" {
+				t.Fatal("unrelated plain macro was masked", o)
+			}
+		}
+	}
+	if !seen {
+		t.Fatal("host A item missing")
+	}
+	body, err = json.Marshal(r)
+	if err != nil || strings.Contains(string(body), "private-value") {
+		t.Fatal("active report disclosed a host-scoped credential", err)
+	}
+}
+
+func BenchmarkDiffUnchanged(b *testing.B) {
+	before := &config.Snapshot{Hosts: make([]config.Host, 400)}
+	for hi := range before.Hosts {
+		h := &before.Hosts[hi]
+		h.Name = fmt.Sprintf("host-%d", hi)
+		h.Items = make([]config.Item, 40)
+		for i := range h.Items {
+			h.Items[i] = config.Item{ID: int64(hi*len(h.Items) + i + 1), Key: fmt.Sprintf("key-%d", i),
+				Delay: "10s", History: "7d", Tags: config.Tags{"service": {"metrics"}}}
+		}
+	}
+	body, err := json.Marshal(before)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var after config.Snapshot
+	if err := json.Unmarshal(body, &after); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if changes := Diff(before, &after); len(changes) != 0 {
+			b.Fatal(len(changes))
+		}
+	}
+}

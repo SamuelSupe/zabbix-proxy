@@ -26,6 +26,13 @@ func expandMacroText(s string, resolve func(string) (string, bool, error), lld b
 	return expandMacroTextFormatted(s, resolve, lld, transform, nil, profiles...)
 }
 func expandMacroTextFormatted(s string, resolve func(string) (string, bool, error), lld bool, transform func(string) string, format func(string, string, string, []string) (string, error), profiles ...string) (string, error) {
+	return expandMacroTextDepth(s, resolve, lld, transform, format, 0, profiles...)
+}
+
+func expandMacroTextDepth(s string, resolve func(string) (string, bool, error), lld bool, transform func(string) string, format func(string, string, string, []string) (string, error), depth int, profiles ...string) (string, error) {
+	if depth > 16 {
+		return "", fmt.Errorf("macro context nesting exceeds 16 levels")
+	}
 	var out strings.Builder
 	for len(s) > 0 {
 		start := strings.IndexByte(s, '{')
@@ -65,11 +72,11 @@ func expandMacroTextFormatted(s string, resolve func(string) (string, bool, erro
 			if err != nil || !has {
 				return "", fmt.Errorf("invalid LLD user macro context")
 			}
-			ctx, err = expandMacroText(ctx, resolve, true, nil, profiles...)
+			ctx, err = expandMacroTextDepth(ctx, resolve, true, nil, nil, depth+1, profiles...)
 			if err != nil {
 				return "", err
 			}
-			token = "{$" + name + ":\"" + strings.ReplaceAll(ctx, "\"", "\\\"") + "\"}"
+			token = macroContextKey(name, "", ctx)
 		}
 		value, found, err := resolve(token)
 		if err != nil {

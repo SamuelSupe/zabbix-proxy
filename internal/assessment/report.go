@@ -55,6 +55,7 @@ type Candidate struct {
 	Local, Merged *config.Config
 	Snapshot      *config.Snapshot
 	Report        Report
+	projection    *config.PreparedProjection
 }
 
 func Hash(v any) string {
@@ -280,7 +281,7 @@ func capabilities() []Capability {
 	}
 }
 func redactReport(r *Report, c *config.Config) {
-	if len(r.Diagnostics) == 0 {
+	if c == nil || len(r.Diagnostics) == 0 {
 		return
 	}
 	secrets := append([]string(nil), c.ResolvedSecrets...)
@@ -381,7 +382,13 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 	for _, o := range out.Report.Objects {
 		out.Report.Counts[o.Kind]++
 	}
+	projection, releaseProjection := merged.CaptureProjection()
 	diagnostics, snapshot := engine.CheckConfiguration(merged, current...)
+	releaseProjection(snapshot)
+	if len(current) == 0 || current[0] == nil {
+		projection.Snapshot = snapshot
+	}
+	out.projection = projection
 	out.Report.Diagnostics = append(out.Report.Diagnostics, diagnostics...)
 	for _, d := range out.Report.Diagnostics {
 		if d.Code == "discovery_collision" || d.Code == "projected_graph_invalid" {
@@ -548,6 +555,9 @@ func effectiveSourcePolicy(origins []config.ObjectOrigin) any {
 	}
 	var policy []object
 	for _, origin := range origins {
+		if origin.SecretMacroScopes != nil && origin.Fields == nil {
+			continue
+		}
 		o := object{Kind: origin.Kind, Host: origin.Host, Key: origin.Key, Fields: map[string][]source{}}
 		for field, locations := range origin.Fields {
 			for _, loc := range locations {

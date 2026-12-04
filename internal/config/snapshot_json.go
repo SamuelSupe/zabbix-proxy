@@ -1,0 +1,238 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"slices"
+	"unsafe"
+)
+
+type snapshotJSON Snapshot
+
+type snapshotWire struct {
+	*snapshotJSON
+	Pools *snapshotPools `json:"definition_pools,omitempty"`
+}
+
+type snapshotPools struct {
+	Regexps   []map[string][]RegularExpression `json:"regular_expressions,omitempty"`
+	Templates []json.RawMessage                `json:"templates,omitempty"`
+	Catalogs  [][]int                          `json:"catalogs,omitempty"`
+	Bindings  [][3]int                         `json:"bindings"`
+}
+
+// The binding order is the preorder of hosts in the runtime graph (including
+// prototype hosts and discovery definitions). Pool references are one-based;
+// zero leaves the inline field alone when reading legacy or mixed snapshots.
+func (s Snapshot) MarshalJSON() ([]byte, error) {
+	pools := &snapshotPools{}
+	regexByMap, regexByValue := map[unsafe.Pointer]int{}, map[string]int{}
+	templateByValue := map[string]int{}
+	catalogBySlice, catalogByValue := map[catalogIdentity]int{}, map[string]int{}
+	putRegex := func(regex map[string][]RegularExpression) (int, error) {
+		ptr := reflect.ValueOf(regex).UnsafePointer()
+		if id := regexByMap[ptr]; id != 0 {
+			return id, nil
+		}
+		body, err := json.Marshal(regex)
+		if err != nil {
+			return 0, err
+		}
+		id := regexByValue[string(body)]
+		if id == 0 {
+			pools.Regexps = append(pools.Regexps, regex)
+			id = len(pools.Regexps)
+			regexByValue[string(body)] = id
+		}
+		regexByMap[ptr] = id
+		return id, nil
+	}
+	putCatalog := func(templates []Template) (int, error) {
+		ptr := catalogIdentity{&templates[0], len(templates)}
+		if id := catalogBySlice[ptr]; id != 0 {
+			return id, nil
+		}
+		ids := make([]int, 0, len(templates))
+		for _, t := range templates {
+			body, err := json.Marshal(t)
+			if err != nil {
+				return 0, err
+			}
+			id := templateByValue[string(body)]
+			if id == 0 {
+				pools.Templates = append(pools.Templates, body)
+				id = len(pools.Templates)
+				templateByValue[string(body)] = id
+			}
+			ids = append(ids, id)
+		}
+		body, err := json.Marshal(ids)
+		if err != nil {
+			return 0, err
+		}
+		id := catalogByValue[string(body)]
+		if id == 0 {
+			pools.Catalogs = append(pools.Catalogs, ids)
+			id = len(pools.Catalogs)
+			catalogByValue[string(body)] = id
+		}
+		catalogBySlice[ptr] = id
+		return id, nil
+	}
+	ordinal := 0
+	copy := snapshotJSON(s)
+	copy.Hosts = slices.Clone(s.Hosts)
+	err := walkSnapshotHosts(copy.Hosts, true, func(h *Host, prototype *HostPrototype) error {
+		ordinal++
+		binding := [3]int{ordinal, 0, 0}
+		if len(h.RegularExpressions) != 0 {
+			var err error
+			binding[1], err = putRegex(h.RegularExpressions)
+			if err != nil {
+				return err
+			}
+			h.RegularExpressions = nil
+		}
+		if prototype != nil && len(prototype.Templates) != 0 {
+			var err error
+			binding[2], err = putCatalog(prototype.Templates)
+			if err != nil {
+				return err
+			}
+			prototype.Templates = nil
+		}
+		if binding[1] != 0 || binding[2] != 0 {
+			pools.Bindings = append(pools.Bindings, binding)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(pools.Bindings) == 0 {
+		pools = nil
+	}
+	return json.Marshal(snapshotWire{snapshotJSON: &copy, Pools: pools})
+}
+
+func (s *Snapshot) UnmarshalJSON(b []byte) error {
+	decoded := snapshotJSON(*s)
+	wire := snapshotWire{snapshotJSON: &decoded}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return err
+	}
+	if p := wire.Pools; p != nil {
+		templates := make([]Template, len(p.Templates))
+		for i, t := range p.Templates {
+			if err := json.Unmarshal(t, &templates[i]); err != nil {
+				return err
+			}
+		}
+		catalogs := make([][]Template, len(p.Catalogs))
+		for i, ids := range p.Catalogs {
+			catalogs[i] = make([]Template, len(ids))
+			for j, id := range ids {
+				if id <= 0 || id > len(templates) {
+					return fmt.Errorf("invalid snapshot template pool reference %d", id)
+				}
+				catalogs[i][j] = templates[id-1]
+			}
+		}
+		bindings := p.Bindings
+		ordinal := 0
+		err := walkSnapshotHosts(decoded.Hosts, false, func(h *Host, prototype *HostPrototype) error {
+			ordinal++
+			if len(bindings) == 0 || bindings[0][0] > ordinal {
+				return nil
+			}
+			b := bindings[0]
+			if b[0] != ordinal || b[1] < 0 || b[1] > len(p.Regexps) ||
+				b[2] < 0 || b[2] > len(catalogs) || b[2] != 0 && prototype == nil {
+				return fmt.Errorf("invalid snapshot definition binding at host %d", ordinal)
+			}
+			if b[1] != 0 {
+				h.RegularExpressions = p.Regexps[b[1]-1]
+			}
+			if b[2] != 0 {
+				prototype.Templates = catalogs[b[2]-1]
+			}
+			bindings = bindings[1:]
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(bindings) != 0 {
+			return fmt.Errorf("snapshot definition binding has no host")
+		}
+	}
+	*s = Snapshot(decoded)
+	return nil
+}
+
+// On write, detach only the structural paths that can contain pool fields.
+func walkSnapshotHosts(hosts []Host, detach bool, visit func(*Host, *HostPrototype) error) error {
+	var walkHost func(*Host, *HostPrototype) error
+	var walkItems func([]Item) error
+	active := map[any]bool{}
+	walkItems = func(items []Item) error {
+		for i := range items {
+			d := items[i].Discovery
+			if d == nil {
+				continue
+			}
+			if active[d] {
+				return fmt.Errorf("cyclic snapshot discovery definition")
+			}
+			if detach {
+				active[d] = true
+				copy := *d
+				copy.Hosts = slices.Clone(d.Hosts)
+				copy.Prototypes = slices.Clone(d.Prototypes)
+				items[i].Discovery = &copy
+			}
+			owned := items[i].Discovery
+			for j := range owned.Hosts {
+				if err := walkHost(&owned.Hosts[j].Host, &owned.Hosts[j]); err != nil {
+					return err
+				}
+			}
+			if err := walkItems(owned.Prototypes); err != nil {
+				return err
+			}
+			delete(active, d)
+		}
+		return nil
+	}
+	walkHost = func(h *Host, prototype *HostPrototype) error {
+		if err := visit(h, prototype); err != nil {
+			return err
+		}
+		if detach && slices.ContainsFunc(h.Items, func(it Item) bool { return it.Discovery != nil }) {
+			h.Items = slices.Clone(h.Items)
+		}
+		if err := walkItems(h.Items); err != nil {
+			return err
+		}
+		if prior := h.DiscoveryDefinition; prior != nil {
+			if active[prior] {
+				return fmt.Errorf("cyclic snapshot host definition")
+			}
+			if detach {
+				active[prior] = true
+				h.DiscoveryDefinition = clonePtr(prior)
+			}
+			err := walkHost(h.DiscoveryDefinition, nil)
+			delete(active, prior)
+			return err
+		}
+		return nil
+	}
+	for i := range hosts {
+		if err := walkHost(&hosts[i], nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -236,10 +236,12 @@ func parseJSONPath(path string, definiteOnly bool) ([]jsonSelector, error) {
 
 const maxJSONPathMatches = 100000
 const maxJSONPathVisits = 1000000
+const maxJSONPathWorkBytes = 32 << 20
 
 func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 	matches := []jsonMatch{{value: current}}
-	visited, matched := 0, 0
+	work := jsonPathWork{root: root, bytes: maxJSONPathWorkBytes}
+	matched := 0
 	indefinite := false
 	for _, sel := range steps {
 		if sel.suffix {
@@ -297,8 +299,8 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 			if iterate {
 				n += len(object) + len(array)
 			}
-			visited += max(1, n)
-			if visited > maxJSONPathVisits {
+			work.visited += max(1, n)
+			if work.visited > maxJSONPathVisits {
 				return fmt.Errorf("JSONPath traversal limit exceeded")
 			}
 			if sel.wildcard && len(object)+len(array) > maxJSONPathMatches-matched {
@@ -314,7 +316,7 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 			if sel.wildcard || sel.filter != nil {
 				accept := func(m jsonMatch) error {
 					if sel.filter != nil {
-						ok, err := sel.filter.matches(root, m.value, &visited)
+						ok, err := sel.filter.matches(m.value, &work)
 						if err != nil || !ok {
 							return err
 						}
@@ -463,9 +465,14 @@ func jsonText(v any) (string, error) {
 	if jsonSize(v, maxPreprocessBytes) > maxPreprocessBytes {
 		return "", fmt.Errorf("JSONPath output exceeds 32 MiB")
 	}
+	return marshalJSONText(v)
+}
+
+func marshalJSONText(v any) (string, error) {
 	b, err := json.Marshal(v)
 	return string(b), err
 }
+
 func jsonPathFunction(name string, values []any, indefinite bool) (any, error) {
 	if !indefinite && len(values) == 1 {
 		if a, ok := values[0].([]any); ok {

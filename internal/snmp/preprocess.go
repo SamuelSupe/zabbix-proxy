@@ -42,11 +42,12 @@ func walkOID(token string) (string, error) {
 	if quote != 0 {
 		return "", fmt.Errorf("invalid SNMP walk OID")
 	}
-	return ResolveOID(token)
+	return resolveOID(token, mibsEnabled)
 }
 
 func ParseWalk(text string) ([]WalkValue, error) {
 	var values []WalkValue
+	var nextOID string
 	for text != "" {
 		text = strings.TrimLeft(text, "\r\n")
 		if text == "" {
@@ -56,9 +57,14 @@ func ParseWalk(text string) ([]WalkValue, error) {
 		if at < 1 {
 			return nil, fmt.Errorf("invalid SNMP walk OID/value separator")
 		}
-		oid, err := walkOID(text[:at])
-		if err != nil {
-			return nil, err
+		oid := nextOID
+		nextOID = ""
+		if oid == "" {
+			var err error
+			oid, err = walkOID(text[:at])
+			if err != nil {
+				return nil, err
+			}
 		}
 		text = strings.TrimLeft(text[at+1:], " ")
 		value := WalkValue{OID: oid}
@@ -115,7 +121,8 @@ func ParseWalk(text string) ([]WalkValue, error) {
 				if text[i] == '\n' {
 					next, _, _ := strings.Cut(text[i+1:], "\n")
 					if oid, _, ok := strings.Cut(next, "="); ok {
-						if _, err := walkOID(oid); err == nil {
+						if resolved, err := walkOID(oid); err == nil {
+							nextOID = resolved
 							end = i
 							break
 						}

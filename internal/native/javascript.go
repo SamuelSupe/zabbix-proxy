@@ -37,6 +37,8 @@ var javascriptObjects string
 var workerRequests = map[int]*C.zhttp{}
 var workerNextRequest int
 var workerOffline bool
+var workerDeadline time.Time
+var workerHTTPShare *C.zhttp_share
 
 const scriptHTTPOrigins = "ZABBIX_PROXY_JAVASCRIPT_HTTP_ORIGINS"
 
@@ -72,7 +74,11 @@ var workerLogBytes int
 // Duktape returns supplementary characters as either UTF-8 or two CESU-8
 // surrogate code units. Normalize before JSON encoding can replace their bytes.
 func javascriptText(s string) (string, error) {
+	if utf8.ValidString(s) {
+		return s, nil
+	}
 	var out strings.Builder
+	out.Grow(len(s))
 	for len(s) > 0 {
 		if len(s) >= 3 && s[0] == 0xed && s[1] >= 0xa0 && s[1] <= 0xbf && s[2]&0xc0 == 0x80 {
 			if s[1] >= 0xb0 || len(s) < 6 || s[3] != 0xed || s[4] < 0xb0 || s[4] > 0xbf || s[5]&0xc0 != 0x80 {
@@ -95,39 +101,47 @@ func javascriptText(s string) (string, error) {
 }
 
 func jsBinary(raw json.RawMessage) ([]byte, error) {
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return []byte(text), nil
-	}
-	var values []int
-	if err := json.Unmarshal(raw, &values); err != nil {
-		return nil, fmt.Errorf("expected binary data")
-	}
-	out := make([]byte, len(values))
-	for i, n := range values {
-		if n < 0 || n > 255 {
-			return nil, fmt.Errorf("invalid binary byte")
+	if len(raw) >= 4 && raw[0] == '[' && raw[1] == '"' && raw[len(raw)-2] == '"' && raw[len(raw)-1] == ']' {
+		encoded := raw[2 : len(raw)-2]
+		out := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
+		n, err := base64.StdEncoding.Decode(out, encoded)
+		if err != nil {
+			return nil, fmt.Errorf("invalid binary data")
 		}
-		out[i] = byte(n)
+		return out[:n], nil
 	}
-	return out, nil
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return nil, fmt.Errorf("expected string or binary buffer")
+	}
+	return []byte(text), nil
 }
 func jsText(raw json.RawMessage) string { var text string; _ = json.Unmarshal(raw, &text); return text }
 
+type scriptHTTPResponse struct {
+	Status  int64               `json:"status"`
+	Headers map[string][]string `json:"headers"`
+	body    *C.char
+	size    C.size_t
+}
+
 //export zjs_call_go
-func zjs_call_go(payload *C.char) *C.char {
+func zjs_call_go(payload *C.char, size C.size_t, reply *C.zjs_reply) {
 	var request struct {
 		Op   string
 		Args []json.RawMessage
 	}
 	result := map[string]any{}
-	if err := json.Unmarshal([]byte(C.GoString(payload)), &request); err != nil {
+	if err := json.Unmarshal(unsafe.Slice((*byte)(unsafe.Pointer(payload)), int(size)), &request); err != nil {
 		result["error"] = "invalid native bridge request"
 	} else {
 		value, err := javascriptCall(request.Op, request.Args)
 		if err != nil {
 			result["error"] = err.Error()
 		} else {
+			if response, ok := value.(scriptHTTPResponse); ok {
+				reply.text, reply.text_size = scriptHTTPText(response.body, response.size)
+			}
 			result["value"] = value
 		}
 	}
@@ -135,21 +149,78 @@ func zjs_call_go(payload *C.char) *C.char {
 	if err != nil {
 		body = []byte(`{"error":"native result encoding failed"}`)
 	}
-	// Duktape uses UTF-16 strings. ASCII JSON carries non-BMP characters across
-	// the C boundary without treating CESU-8 surrogate bytes as invalid UTF-8.
-	var ascii strings.Builder
-	for _, r := range string(body) {
-		if r < 128 {
-			ascii.WriteRune(r)
-		} else if r <= 65535 {
-			fmt.Fprintf(&ascii, "\\u%04x", r)
-		} else {
-			a, b := utf16.EncodeRune(r)
-			fmt.Fprintf(&ascii, "\\u%04x\\u%04x", a, b)
+	reply.json = C.CString(asciiJSON(body))
+}
+
+// JSON escapes supplementary characters as a pair of UTF-16 code units for Duktape.
+func asciiJSON(body []byte) string {
+	for i, b := range body {
+		if b >= utf8.RuneSelf {
+			var out strings.Builder
+			out.Grow(len(body))
+			out.Write(body[:i])
+			const hex = "0123456789abcdef"
+			escape := func(r rune) {
+				out.WriteString("\\u")
+				out.WriteByte(hex[r>>12])
+				out.WriteByte(hex[r>>8&15])
+				out.WriteByte(hex[r>>4&15])
+				out.WriteByte(hex[r&15])
+			}
+			for rest := body[i:]; len(rest) > 0; {
+				r, n := utf8.DecodeRune(rest)
+				rest = rest[n:]
+				switch {
+				case r < utf8.RuneSelf:
+					out.WriteByte(byte(r))
+				case r <= 0xffff:
+					escape(r)
+				default:
+					high, low := utf16.EncodeRune(r)
+					escape(high)
+					escape(low)
+				}
+			}
+			return out.String()
 		}
 	}
-	return C.CString(ascii.String())
+	// C.CString copies the bytes before returning to C.
+	return unsafe.String(unsafe.SliceData(body), len(body))
 }
+
+// Leave ordinary UTF-8 in the libcurl buffer. Match the old JSON bridge's
+// replacement of invalid bytes and Duktape's surrogate-pair string semantics.
+func scriptHTTPText(body *C.char, size C.size_t) (*C.char, C.size_t) {
+	data := unsafe.Slice((*byte)(unsafe.Pointer(body)), int(size))
+	for i := 0; i < len(data); {
+		if data[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, n := utf8.DecodeRune(data[i:])
+		if n == 4 || r == utf8.RuneError && n == 1 {
+			out := make([]byte, 0, len(data))
+			out = append(out, data[:i]...)
+			for i < len(data) {
+				r, n := utf8.DecodeRune(data[i:])
+				i += n
+				if n == 4 {
+					high, low := utf16.EncodeRune(r)
+					for _, unit := range [...]rune{high, low} {
+						out = append(out, byte(0xe0|unit>>12), byte(0x80|unit>>6&63), byte(0x80|unit&63))
+					}
+				} else {
+					out = utf8.AppendRune(out, r)
+				}
+			}
+			C.free(unsafe.Pointer(body))
+			return (*C.char)(C.CBytes(out)), C.size_t(len(out))
+		}
+		i += n
+	}
+	return body, size
+}
+
 func javascriptCall(op string, args []json.RawMessage) (any, error) {
 	arg := func(i int) json.RawMessage {
 		if i >= len(args) {
@@ -178,7 +249,11 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		if json.Unmarshal(arg(0), &delay) != nil || delay < 0 || delay > 4294967295 {
 			return nil, fmt.Errorf("invalid script sleep delay")
 		}
-		time.Sleep(time.Duration(uint64(delay)) * time.Millisecond)
+		duration := time.Duration(uint64(delay)) * time.Millisecond
+		if duration > time.Until(workerDeadline) {
+			return nil, fmt.Errorf("JavaScript sleep exceeds execution deadline")
+		}
+		time.Sleep(duration)
 		return nil, nil
 	case "xml.toJson":
 		return XMLToJSON(text(0))
@@ -202,11 +277,7 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid base64")
 		}
-		values := make([]int, len(decoded))
-		for i, b := range decoded {
-			values[i] = int(b)
-		}
-		return values, nil
+		return decoded, nil
 	case "md5", "sha256":
 		value, err := jsBinary(arg(0))
 		if err != nil {
@@ -281,7 +352,7 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		if len(workerRequests) >= 10 {
 			return nil, fmt.Errorf("at most ten HttpRequest objects are allowed")
 		}
-		request := C.zhttp_new()
+		request := C.zhttp_new(workerHTTPShare)
 		if request == nil {
 			return nil, fmt.Errorf("cannot allocate HttpRequest")
 		}
@@ -351,7 +422,11 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 			}
 			restricted = 1
 		}
-		response := C.zhttp_request(workerRequests[id], cstr(target), cstr(method), cstr(string(data)), C.size_t(len(data)), C.int(present), cstr(strings.Join(headers, "\n")), cstr(proxy), C.int(setProxy), C.int(restricted), C.long(auth), cstr(text(7)), cstr(text(8)), &responseSize, &status, &responseHeaders, &problem)
+		timeout := time.Until(workerDeadline).Milliseconds()
+		if timeout <= 0 {
+			return nil, fmt.Errorf("HTTP request exceeds JavaScript execution deadline")
+		}
+		response := C.zhttp_request(workerRequests[id], cstr(target), cstr(method), (*C.char)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), C.int(present), cstr(strings.Join(headers, "\n")), cstr(proxy), C.int(setProxy), C.int(restricted), C.long(auth), cstr(text(7)), cstr(text(8)), C.long(timeout), C.long(min(5000, timeout)), &responseSize, &status, &responseHeaders, &problem)
 		if problem != nil {
 			defer C.free(unsafe.Pointer(problem))
 			return nil, fmt.Errorf("HTTP request failed: %s", C.GoString(problem))
@@ -359,7 +434,6 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		if response == nil {
 			return nil, fmt.Errorf("HTTP request failed")
 		}
-		defer C.free(unsafe.Pointer(response))
 		defer C.free(unsafe.Pointer(responseHeaders))
 		fields := map[string][]string{}
 		for _, line := range strings.Split(C.GoString(responseHeaders), "\n") {
@@ -373,7 +447,7 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 				fields[key] = append(fields[key], strings.TrimSpace(value))
 			}
 		}
-		return map[string]any{"status": int64(status), "headers": fields, "body": C.GoStringN(response, C.int(responseSize))}, nil
+		return scriptHTTPResponse{int64(status), fields, response, responseSize}, nil
 	}
 	return nil, fmt.Errorf("unsupported native script operation %s", strconv.Quote(op))
 }

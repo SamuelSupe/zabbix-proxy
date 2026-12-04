@@ -22,15 +22,36 @@ func snmpEpoch(snap *config.Snapshot, h config.Host, a config.SNMPInterface) int
 func snmpStateKey(h config.Host, a config.SNMPInterface, epoch int64) string {
 	return fmt.Sprintf("snmp:reachability:%s:%d", identityKey(config.HostIdentity(h), snmpEndpoint(a)), epoch)
 }
-func hasSNMPItems(h config.Host, id string) bool {
-	for _, it := range h.Items {
-		if config.Active(h.Enabled) && config.Active(it.Enabled) && it.Mode == "snmp" {
-			if a, err := config.SNMPForItem(h, it); err == nil && a.ID == id {
-				return true
-			}
+
+// Keep the first explicit match and the first main (or empty-ID) interface,
+// matching SNMPForItem even for legacy definitions with ambiguous defaults.
+func usedSNMPInterfaces(h config.Host) map[string]config.SNMPInterface {
+	if !config.Active(h.Enabled) || len(h.SNMPInterfaces) == 0 {
+		return nil
+	}
+	byID := make(map[string]config.SNMPInterface, len(h.SNMPInterfaces))
+	defaultInterface := h.SNMPInterfaces[0]
+	foundDefault := false
+	for _, a := range h.SNMPInterfaces {
+		if _, found := byID[a.ID]; !found {
+			byID[a.ID] = a
+		}
+		if !foundDefault && (a.ID == "" || a.Main != nil && *a.Main) {
+			defaultInterface, foundDefault = a, true
 		}
 	}
-	return false
+	used := make(map[string]config.SNMPInterface)
+	for _, it := range h.Items {
+		if it.Mode != "snmp" || !config.Active(it.Enabled) {
+			continue
+		}
+		if it.SNMPInterface == "" {
+			used[defaultInterface.ID] = byID[defaultInterface.ID]
+		} else if a, found := byID[it.SNMPInterface]; found {
+			used[a.ID] = a
+		}
+	}
+	return used
 }
 func (s *Store) snmpState(h config.Host, a config.SNMPInterface, epoch int64) (PassiveAvailability, error) {
 	v := PassiveAvailability{Available: 2}
@@ -78,7 +99,7 @@ func (s *Store) observeSNMP(t *transaction, h config.Host, a config.SNMPInterfac
 	t.State[snmpStateKey(h, a, epoch)] = &v
 	return nil
 }
-func (s *Store) snmpEpochs(next, old *config.Snapshot) {
+func snmpEpochs(next, old *config.Snapshot) {
 	previous := map[string]config.Host{}
 	if old != nil {
 		for _, h := range old.Hosts {
@@ -88,13 +109,13 @@ func (s *Store) snmpEpochs(next, old *config.Snapshot) {
 	next.SNMPInterfaceEpochs = map[string]map[string]int64{}
 	for _, h := range next.Hosts {
 		epochs := map[string]int64{}
-		before, found := previous[config.HostIdentity(h)]
+		before := previous[config.HostIdentity(h)]
+		prior, current := usedSNMPInterfaces(before), usedSNMPInterfaces(h)
 		for _, a := range h.SNMPInterfaces {
 			epoch := next.Revision
-			if found && hasSNMPItems(before, a.ID) && hasSNMPItems(h, a.ID) {
-				prior, err := config.SNMPForItem(before, config.Item{SNMPInterface: a.ID})
-				if err == nil && snmpEndpoint(prior) == snmpEndpoint(a) {
-					epoch = snmpEpoch(old, before, prior)
+			if beforeInterface, used := prior[a.ID]; used {
+				if _, found := current[a.ID]; found && snmpEndpoint(beforeInterface) == snmpEndpoint(a) {
+					epoch = snmpEpoch(old, before, beforeInterface)
 				}
 			}
 			epochs[a.ID] = epoch

@@ -3,12 +3,18 @@ package config
 import (
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
+	"unsafe"
 )
 
-// Configuration values contain no shared mutable state after detaching. Source
-// metadata is retained for inspection and omitted from runtime definitions.
-type hostClone struct{ metadata bool }
+// Detach mutable definitions. Runtime clones can reuse copies of the same
+// immutable catalog. Source metadata is retained only for inspection.
+type hostClone struct {
+	metadata   bool
+	shareRegex bool
+	pools      *clonePools
+}
 
 func cloneSlice[T any](values []T, clone func(T) T) []T {
 	out := slices.Clone(values)
@@ -56,23 +62,21 @@ func (c hostClone) host(h Host) Host {
 	h.DiscoveryMacros = maps.Clone(h.DiscoveryMacros)
 	h.Inventory = maps.Clone(h.Inventory)
 	h.Groups = slices.Clone(h.Groups)
-	h.AgentInterfaces = cloneSlice(h.AgentInterfaces, func(a AgentInterface) AgentInterface {
-		a.Meta = c.meta(a.Meta)
-		a.Main, a.UseIP = clonePtr(a.Main), clonePtr(a.UseIP)
-		return a
-	})
-	h.SNMPInterfaces = cloneSlice(h.SNMPInterfaces, func(s SNMPInterface) SNMPInterface {
-		s.Meta = c.meta(s.Meta)
-		s.Main, s.UseIP, s.Combined, s.Retries = clonePtr(s.Main), clonePtr(s.UseIP), clonePtr(s.Combined), clonePtr(s.Retries)
-		s.TrapSources = slices.Clone(s.TrapSources)
-		return s
-	})
-	h.RegularExpressions = cloneMapValues(h.RegularExpressions, func(group []RegularExpression) []RegularExpression {
-		return cloneSlice(group, func(r RegularExpression) RegularExpression {
-			r.CaseSensitive = clonePtr(r.CaseSensitive)
-			return r
-		})
-	})
+	h.AgentInterfaces = cloneSlice(h.AgentInterfaces, c.agentInterface)
+	h.SNMPInterfaces = cloneSlice(h.SNMPInterfaces, c.snmpInterface)
+	if !c.shareRegex {
+		if c.pools == nil || len(h.RegularExpressions) == 0 {
+			h.RegularExpressions = cloneRegularExpressions(h.RegularExpressions)
+		} else {
+			key := reflect.ValueOf(h.RegularExpressions).UnsafePointer()
+			regex := c.pools.regex[key]
+			if regex == nil {
+				regex = cloneRegularExpressions(h.RegularExpressions)
+				c.pools.regex[key] = regex
+			}
+			h.RegularExpressions = regex
+		}
+	}
 	h.Enabled = clonePtr(h.Enabled)
 	h.TLSAccept, h.Allowed, h.Templates = slices.Clone(h.TLSAccept), slices.Clone(h.Allowed), slices.Clone(h.Templates)
 	h.Macros = maps.Clone(h.Macros)
@@ -80,6 +84,28 @@ func (c hostClone) host(h Host) Host {
 	h.Items = cloneSlice(h.Items, c.item)
 	h.Triggers = cloneSlice(h.Triggers, c.trigger)
 	return h
+}
+
+func (c hostClone) agentInterface(a AgentInterface) AgentInterface {
+	a.Meta = c.meta(a.Meta)
+	a.Main, a.UseIP = clonePtr(a.Main), clonePtr(a.UseIP)
+	return a
+}
+
+func (c hostClone) snmpInterface(s SNMPInterface) SNMPInterface {
+	s.Meta = c.meta(s.Meta)
+	s.Main, s.UseIP, s.Combined, s.Retries = clonePtr(s.Main), clonePtr(s.UseIP), clonePtr(s.Combined), clonePtr(s.Retries)
+	s.TrapSources = slices.Clone(s.TrapSources)
+	return s
+}
+
+func cloneRegularExpressions(expressions map[string][]RegularExpression) map[string][]RegularExpression {
+	return cloneMapValues(expressions, func(group []RegularExpression) []RegularExpression {
+		return cloneSlice(group, func(r RegularExpression) RegularExpression {
+			r.CaseSensitive = clonePtr(r.CaseSensitive)
+			return r
+		})
+	})
 }
 
 func (c hostClone) template(t Template) Template {
@@ -113,8 +139,13 @@ func (c hostClone) item(it Item) Item {
 		s.Params = slices.Clone(s.Params)
 		return s
 	})
-	if d := clonePtr(it.Discovery); d != nil {
-		it.Discovery = d
+	it.Discovery = c.discovery(it.Discovery)
+	return it
+}
+
+func (c hostClone) discovery(discovery *Discovery) *Discovery {
+	d := clonePtr(discovery)
+	if d != nil {
 		d.Meta = c.meta(d.Meta)
 		d.Context, d.MacroPaths = maps.Clone(d.Context), maps.Clone(d.MacroPaths)
 		d.Filter = cloneFilter(d.Filter)
@@ -134,7 +165,7 @@ func (c hostClone) item(it Item) Item {
 			return o
 		})
 	}
-	return it
+	return d
 }
 
 func cloneFilter(filter *DiscoveryFilter) *DiscoveryFilter {
@@ -147,14 +178,42 @@ func cloneFilter(filter *DiscoveryFilter) *DiscoveryFilter {
 
 func (c hostClone) prototype(p HostPrototype) HostPrototype {
 	p.Host = c.host(p.Host)
-	p.Templates = cloneSlice(p.Templates, c.template)
+	if c.pools == nil || len(p.Templates) == 0 {
+		p.Templates = cloneSlice(p.Templates, c.template)
+	} else {
+		key := catalogIdentity{&p.Templates[0], len(p.Templates)}
+		catalog := c.pools.catalogs[key]
+		if catalog == nil {
+			catalog = cloneSlice(p.Templates, c.template)
+			c.pools.catalogs[key] = catalog
+		}
+		p.Templates = catalog
+	}
 	p.Macros = maps.Clone(p.Macros)
 	p.Discover = clonePtr(p.Discover)
 	return p
 }
 
+type catalogIdentity struct {
+	first *Template
+	count int
+}
+
+type clonePools struct {
+	regex    map[unsafe.Pointer]map[string][]RegularExpression
+	catalogs map[catalogIdentity][]Template
+}
+
+func runtimeHostCloner() hostClone {
+	return hostClone{pools: &clonePools{
+		regex:    make(map[unsafe.Pointer]map[string][]RegularExpression),
+		catalogs: make(map[catalogIdentity][]Template),
+	}}
+}
+
 func cloneSnapshot(s Snapshot) Snapshot {
-	runtime := hostClone{}
+	runtime := runtimeHostCloner()
+	s.preparedProjection = nil
 	s.SecretMacroNames = slices.Clone(s.SecretMacroNames)
 	s.Hosts = cloneSlice(s.Hosts, runtime.host)
 	s.Correlations = cloneSlice(s.Correlations, func(rule Correlation) Correlation {
@@ -173,6 +232,10 @@ func cloneSnapshot(s Snapshot) Snapshot {
 	s.PreprocessingEpochs = maps.Clone(s.PreprocessingEpochs)
 	s.Sources = slices.Clone(s.Sources)
 	s.Origins = cloneSlice(s.Origins, func(o ObjectOrigin) ObjectOrigin {
+		if o.SecretMacroScopes != nil {
+			scopes := cloneMapValues(*o.SecretMacroScopes, slices.Clone[[]string])
+			o.SecretMacroScopes = &scopes
+		}
 		o.RedactedFields = slices.Clone(o.RedactedFields)
 		o.Fields = cloneMapValues(o.Fields, slices.Clone[[]Location])
 		return o
@@ -252,4 +315,39 @@ func (w definitionWalk) items(items []Item) error {
 		w[d] = false
 	}
 	return nil
+}
+
+// The compiler owns these definitions after expansion. Prototype catalogs
+// already contain runtime-only definitions and may be shared across hosts.
+func clearHostMetadata(h *Host) {
+	h.Meta = nil
+	for i := range h.AgentInterfaces {
+		h.AgentInterfaces[i].Meta = nil
+	}
+	for i := range h.SNMPInterfaces {
+		h.SNMPInterfaces[i].Meta = nil
+	}
+	for i := range h.Triggers {
+		h.Triggers[i].Meta = nil
+	}
+	clearItemMetadata(h.Items)
+	if h.DiscoveryDefinition != nil {
+		clearHostMetadata(h.DiscoveryDefinition)
+	}
+}
+
+func clearItemMetadata(items []Item) {
+	for i := range items {
+		items[i].Meta = nil
+		if d := items[i].Discovery; d != nil {
+			d.Meta = nil
+			for j := range d.Triggers {
+				d.Triggers[j].Meta = nil
+			}
+			for j := range d.Hosts {
+				clearHostMetadata(&d.Hosts[j].Host)
+			}
+			clearItemMetadata(d.Prototypes)
+		}
+	}
 }

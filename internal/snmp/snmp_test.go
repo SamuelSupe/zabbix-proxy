@@ -125,7 +125,27 @@ func TestNetSNMPCollectionSecurityAndDiscovery(t *testing.T) {
 			if iface.Version == "1" {
 				before = readGetNexts()
 			}
-			device := CollectDevice(context.Background(), h.SNMPInterfaces[0], 1<<20)
+			var collector Collector
+			defer collector.Close()
+			device := collector.CollectDevice(t.Context(), h.SNMPInterfaces[0], 1<<20)
+			if iface.Version == "3" {
+				client, err := Client(t.Context(), h.SNMPInterfaces[0], item.Timeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := sessionIdentity(client)
+				entry := collector.idle[id]
+				if entry == nil {
+					t.Fatal("inventory did not retain its SNMPv3 connection")
+				}
+				first := entry.Value.(idleSession).client
+				if result := collector.Collect(t.Context(), h, []config.Item{item}, 1<<20)[0]; result.Err != nil || result.Value != "FixtureDevice" {
+					t.Fatal(result)
+				}
+				if next := collector.idle[id]; next == nil || next.Value.(idleSession).client != first {
+					t.Fatal("item collection did not reuse the inventory session")
+				}
+			}
 			if device == nil || device.Name != "FixtureDevice" || device.Location != "Rack-A" || device.Uptime == nil || len(device.Interfaces) == 0 {
 				t.Fatalf("SNMP %s %s: %+v", iface.Version, iface.SecurityName, device)
 			}
@@ -193,7 +213,8 @@ func TestNetSNMPCollectionSecurityAndDiscovery(t *testing.T) {
 		if len(c.idle) != 1 {
 			t.Fatal("healthy v3 session was not retained")
 		}
-		for _, idle := range c.idle {
+		for _, entry := range c.idle {
+			idle := entry.Value.(idleSession)
 			idle.client.Conn = &failSecondWrite{Conn: idle.client.Conn}
 			idle.client.PreSend = func(x *gosnmp.GoSNMP) {
 				deadline, ok := x.Context.Deadline()

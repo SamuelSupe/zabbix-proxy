@@ -149,11 +149,30 @@ func canonicalMacroKey(key string) (string, error) {
 			return "", err
 		}
 	}
-	// A plain context with a trailing backslash cannot use the quoted spelling.
-	if strings.HasSuffix(context, "\\") {
-		return "{$" + name + ":" + operator + context + "}", nil
+	return macroContextKey(name, operator, context), nil
+}
+
+func macroContextKey(name, operator, context string) string {
+	if !strings.Contains(context, `"`) && !strings.HasSuffix(context, `\`) {
+		return "{$" + name + ":" + operator + `"` + context + `"}`
 	}
-	return "{$" + name + ":" + operator + `"` + strings.ReplaceAll(context, `"`, `\"`) + `"}`, nil
+	var out strings.Builder
+	out.WriteString("{$" + name + ":" + operator + `"`)
+	backslashes := 0
+	for _, c := range context {
+		if c == '"' {
+			out.WriteString(strings.Repeat("\\", backslashes+1))
+		}
+		out.WriteRune(c)
+		if c == '\\' {
+			backslashes++
+		} else {
+			backslashes = 0
+		}
+	}
+	out.WriteString(strings.Repeat("\\", backslashes))
+	out.WriteString(`"}`)
+	return out.String()
 }
 
 func normalizeMacros(input map[string]string) (map[string]string, error) {
@@ -228,8 +247,15 @@ func macroEnd(s string, start int) int {
 	depth := 0
 	quoted := false
 	for i := start; i < len(s); i++ {
-		if quoted && s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
-			i++
+		if quoted && s[i] == '\\' {
+			end := i + 1
+			for end < len(s) && s[end] == '\\' {
+				end++
+			}
+			if end < len(s) && s[end] == '"' && (end-i)%2 != 0 {
+				end++
+			}
+			i = end - 1
 			continue
 		}
 		if s[i] == '"' {
@@ -258,9 +284,22 @@ func unquoteContext(s string) (string, error) {
 	}
 	var out strings.Builder
 	for i := 1; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
-			out.WriteByte('"')
-			i++
+		if s[i] == '\\' {
+			end := i + 1
+			for end < len(s) && s[end] == '\\' {
+				end++
+			}
+			count := end - i
+			if end < len(s) && s[end] == '"' {
+				out.WriteString(s[i : i+count/2])
+				if count%2 != 0 {
+					out.WriteByte('"')
+					end++
+				}
+			} else {
+				out.WriteString(s[i:end])
+			}
+			i = end - 1
 			continue
 		}
 		if s[i] == '"' {
@@ -340,12 +379,31 @@ func ExpandItem(it *Item, macros map[string]string, host string, priorities ...m
 func expandFormula(s string, m map[string]string, host, profile string, priorities ...map[string]int) (string, error) {
 	var out strings.Builder
 	start := 0
+	quoted := false
 	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && quoted && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '"' {
+			quoted = !quoted
+		}
+		if quoted {
+			continue
+		}
+		if s[i] == '{' {
+			end := macroEnd(s, i)
+			if end < 0 {
+				break
+			}
+			i = end - 1
+			continue
+		}
 		if s[i] != '(' {
 			continue
 		}
 		j := i + 1
-		for j < len(s) && s[j] == ' ' {
+		for j < len(s) && strings.ContainsRune(" \t\r\n", rune(s[j])) {
 			j++
 		}
 		if j >= len(s) || s[j] != '/' {
@@ -374,10 +432,16 @@ func expandFormula(s string, m map[string]string, host, profile string, prioriti
 			if quoted {
 				continue
 			}
+			if c == '{' {
+				if end := macroEnd(s, k); end > k {
+					k = end - 1
+					continue
+				}
+			}
 			if c == '[' {
 				depth++
 			}
-			if c == ']' {
+			if c == ']' && depth > 0 {
 				depth--
 			}
 			if depth == 0 && (c == ',' || c == ')') {

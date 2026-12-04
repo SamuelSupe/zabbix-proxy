@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/store"
@@ -14,7 +15,7 @@ func (e *Engine) processOne(ctx context.Context, in *store.Input) error {
 	if err != nil {
 		return err
 	}
-	return e.Store.Commit(ctx, in, result)
+	return e.commitResult(ctx, in, result)
 }
 
 func (e *Engine) processBatch(ctx context.Context) error {
@@ -63,6 +64,9 @@ func (e *Engine) processBatch(ctx context.Context) error {
 	// Preserve the prefix that would already have committed in the serial
 	// path even if computing a later input failed.
 	if err := batch.Commit(ctx); err != nil {
+		if errors.Is(err, store.ErrRecordTooLarge) {
+			return e.processOne(ctx, &batch.Inputs[0])
+		}
 		return err
 	}
 	return processErr
@@ -130,7 +134,7 @@ func (e *Engine) processIndependent(ctx context.Context, inputs []store.Input) (
 			continue
 		}
 		if err = result.err; err == nil {
-			err = e.Store.Commit(ctx, result.in, result.result)
+			err = e.commitResult(ctx, result.in, result.result)
 		}
 		if err != nil {
 			cancel()
@@ -139,21 +143,38 @@ func (e *Engine) processIndependent(ctx context.Context, inputs []store.Input) (
 	return true, err
 }
 
-func (e *Engine) readState(ctx context.Context, key string) (string, error) {
-	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
-		return batch.State(ctx, key)
+type evaluationReadErrorKey struct{}
+
+func recordReadError(ctx context.Context, err error) {
+	if err != nil {
+		if first, _ := ctx.Value(evaluationReadErrorKey{}).(*error); first != nil && *first == nil {
+			*first = err
+		}
 	}
-	return e.Store.State(ctx, key)
+}
+
+func (e *Engine) readState(ctx context.Context, key string) (string, error) {
+	read := e.Store.State
+	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
+		read = batch.State
+	}
+	value, err := read(ctx, key)
+	recordReadError(ctx, err)
+	return value, err
 }
 
 func (e *Engine) readHistory(ctx context.Context, item, since, until, ns int64, limit int) ([]store.Sample, error) {
+	read := e.Store.HistoryAt
 	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
-		return batch.HistoryAt(ctx, item, since, until, ns, limit)
+		read = batch.HistoryAt
 	}
-	return e.Store.HistoryAt(ctx, item, since, until, ns, limit)
+	samples, err := read(ctx, item, since, until, ns, limit)
+	recordReadError(ctx, err)
+	return samples, err
 }
 
-func (e *Engine) stateValues(ctx context.Context, keys []string, pending map[string]string) ([]string, error) {
+func (e *Engine) stateValues(ctx context.Context, keys []string, pending map[string]string) (_ []string, err error) {
+	defer func() { recordReadError(ctx, err) }()
 	values := make([]string, len(keys))
 	read := e.Store.StateValues
 	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {

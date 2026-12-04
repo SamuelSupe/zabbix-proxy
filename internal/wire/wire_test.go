@@ -88,7 +88,7 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 }
 
 func TestIncrementalFrameReadsAndBoundaries(t *testing.T) {
-	payload := bytes.Repeat([]byte("frame payload"), 25000)
+	payload := bytes.Repeat([]byte("frame payload"), 50000)
 	for _, compressed := range []bool{false, true} {
 		var stream bytes.Buffer
 		if err := Write(&stream, payload, compressed); err != nil {
@@ -99,7 +99,7 @@ func TestIncrementalFrameReadsAndBoundaries(t *testing.T) {
 		}
 		reader := &chunkReader{Reader: &stream}
 		got, err := Read(reader, len(payload))
-		if err != nil || !bytes.Equal(got, payload) || reader.largest > 64<<10 {
+		if err != nil || !bytes.Equal(got, payload) || reader.largest > 256<<10 {
 			t.Fatalf("compressed=%v length=%d largest read=%d err=%v", compressed, len(got), reader.largest, err)
 		}
 		next, err := Read(reader, len(payload))
@@ -162,5 +162,30 @@ func BenchmarkReadAgentFrame(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestHeaderOnlyLargeFrameKeepsFirstReadBounded(t *testing.T) {
+	const size = 16 << 20
+	var header [14]byte
+	copy(header[:], "ZBXD\x01")
+	binary.LittleEndian.PutUint32(header[5:9], size)
+	reader := &chunkReader{Reader: bytes.NewReader(header[:])}
+	if _, err := Read(reader, size); err != io.ErrUnexpectedEOF || reader.largest > 64<<10 {
+		t.Fatalf("truncated large frame requested %d bytes on the first body read: %v", reader.largest, err)
+	}
+}
+
+func BenchmarkReadLargeAgentFrame(b *testing.B) {
+	const size = 16 << 20
+	frame := make([]byte, 13+size)
+	copy(frame, "ZBXD\x01")
+	binary.LittleEndian.PutUint32(frame[5:9], size)
+	b.SetBytes(size)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Read(bytes.NewReader(frame), size); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

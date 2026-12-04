@@ -435,7 +435,6 @@ func TestPoisonedBatchIsolatesOnlyRejectedPoint(t *testing.T) {
 
 func seedSender(t *testing.T, outputs []store.Output) (string, string, *store.Store) {
 	t.Helper()
-	ctx := t.Context()
 	dir := t.TempDir()
 	token := filepath.Join(dir, "token")
 	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
@@ -447,22 +446,28 @@ func seedSender(t *testing.T, outputs []store.Output) (string, string, *store.St
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	seedSenderStore(t, db, outputs)
+	return token, path, db
+}
+
+func seedSenderStore(t *testing.T, db *store.Store, outputs []store.Output) {
+	t.Helper()
+	ctx := t.Context()
 	snap := &config.Snapshot{Hash: "poison", Hosts: []config.Host{{Name: "h", Items: []config.Item{{Key: "k"}}}}}
-	if err = db.Apply(ctx, snap); err != nil {
+	if err := db.Apply(ctx, snap); err != nil {
 		t.Fatal(err)
 	}
 	v := "1"
-	if _, _, err = db.Accept(ctx, snap, "h", "", []wire.Value{{ItemID: snap.Hosts[0].Items[0].ID, Value: &v}}); err != nil {
+	if _, _, err := db.Accept(ctx, snap, "h", "", []wire.Value{{ItemID: snap.Hosts[0].Items[0].ID, Value: &v}}); err != nil {
 		t.Fatal(err)
 	}
 	in, err := db.Next(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.Commit(ctx, in, store.Result{Outputs: outputs}); err != nil {
+	if err := db.Commit(ctx, in, store.Result{Outputs: outputs}); err != nil {
 		t.Fatal(err)
 	}
-	return token, path, db
 }
 
 func TestKeyeventBatchRecovery(t *testing.T) {
@@ -532,7 +537,11 @@ func TestKeyeventBatchRecovery(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(rejections) != 5 || len(successes) < 2 || successes[0] != 1 || successes[1] > 2 || !slices.Contains(successes, 16) {
+			recovered := slices.Contains(successes, 16)
+			if code == 413 && len(successes) > 0 {
+				recovered = slices.Max(successes) > 1
+			}
+			if len(rejections) != 5 || len(successes) < 2 || successes[0] != 1 || successes[1] > 2 || !recovered {
 				t.Fatalf("rejections %d, successful batch sizes %v", len(rejections), successes)
 			}
 			count := 0

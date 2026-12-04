@@ -41,8 +41,13 @@ func TestNextRevalidatesAfterConcurrentConsumption(t *testing.T) {
 		read <- err
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for s.readerLifetime.TryLock() {
-		s.readerLifetime.Unlock()
+	for {
+		s.readerPinMu.Lock()
+		pinned := len(s.activeReaders) != 0
+		s.readerPinMu.Unlock()
+		if pinned {
+			break
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("reader never pinned its prefix")
 		}
@@ -310,8 +315,8 @@ func TestReplayBatchesPreserveQuarantinedStreamOrder(t *testing.T) {
 	if err := s.Fail(t.Context(), ids, "bad"); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.outputIDs("keyevent"); !slices.Equal(got, []int64{n + 1}) {
-		t.Fatal("failed records still in active index", len(got))
+	if got := s.outputIDs("keyevent"); len(got) != 0 {
+		t.Fatal("quarantined stream still in active index", len(got))
 	}
 	out, err := s.Batch(t.Context(), "keyevent", n+1)
 	if err != nil || len(out.IDs) != 0 {

@@ -42,12 +42,16 @@ func exportMetadata(t reflect.Type, key string) bool {
 	}
 	return strings.Contains(" "+common+" ", " "+key+" ")
 }
-func auditExport(n *yaml.Node, t reflect.Type, path, host, object string, depth int) []Diagnostic {
+func auditExport(n *yaml.Node, t reflect.Type, path, host, object string, depth int, visits *int) []Diagnostic {
 	if n == nil {
 		return nil
 	}
-	if depth > 64 {
-		return []Diagnostic{{Severity: "error", Code: "export_complexity", Host: host, Object: object, Location: &Location{Path: path, Line: n.Line}, Message: "Export nesting exceeds 64 levels."}}
+	*visits++
+	if *visits > maxSourceNodes+1 {
+		return nil
+	}
+	if depth > maxSourceDepth || *visits > maxSourceNodes {
+		return []Diagnostic{{Severity: "error", Code: "export_complexity", Host: host, Object: object, Location: &Location{Path: path, Line: n.Line}, Message: "Export exceeds the maximum nesting or expanded node count."}}
 	}
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -56,16 +60,16 @@ func auditExport(n *yaml.Node, t reflect.Type, path, host, object string, depth 
 		if len(n.Content) == 0 {
 			return nil
 		}
-		return auditExport(n.Content[0], t, path, host, object, depth+1)
+		return auditExport(n.Content[0], t, path, host, object, depth+1, visits)
 	}
 	if n.Kind == yaml.AliasNode {
-		return auditExport(n.Alias, t, path, host, object, depth+1)
+		return auditExport(n.Alias, t, path, host, object, depth+1, visits)
 	}
 	if t.Kind() == reflect.Slice && n.Kind == yaml.SequenceNode {
 		var out []Diagnostic
 		for i, c := range n.Content {
 			p := fmt.Sprintf("%s[%d]", path, i)
-			out = append(out, auditExport(c, t.Elem(), p, host, object, depth+1)...)
+			out = append(out, auditExport(c, t.Elem(), p, host, object, depth+1, visits)...)
 		}
 		return out
 	}
@@ -99,29 +103,56 @@ func auditExport(n *yaml.Node, t reflect.Type, path, host, object string, depth 
 		if key == "<<" {
 			if child.Kind == yaml.SequenceNode {
 				for _, alias := range child.Content {
-					out = append(out, auditExport(alias, t, path, host, object, depth+1)...)
+					out = append(out, auditExport(alias, t, path, host, object, depth+1, visits)...)
 				}
 			} else {
-				out = append(out, auditExport(child, t, path, host, object, depth+1)...)
+				out = append(out, auditExport(child, t, path, host, object, depth+1, visits)...)
 			}
 			continue
 		}
 		field, ok := fields[key]
 		// Export flattens actions that the API represents as nested op* objects.
 		if t == reflect.TypeOf(OverrideOperation{}) && !ok {
-			aliases := map[string]string{"status": "opstatus", "discover": "opdiscover", "delay": "opperiod", "history": "ophistory", "severity": "opseverity", "trends": "optrends", "tags": "optag", "templates": "optemplate", "inventory_mode": "opinventory"}
-			if alias := aliases[key]; alias != "" {
+			if alias := flatExportAction(key); alias != "" {
 				field, ok = fields[alias]
 			}
 		}
 		if ok {
-			out = append(out, auditExport(child, field, p, host, object, depth+1)...)
+			out = append(out, auditExport(child, field, p, host, object, depth+1, visits)...)
 			continue
 		}
 		if exportMetadata(t, key) {
 			continue
 		}
-		out = append(out, Diagnostic{Severity: "error", Code: "unsupported_export_field", Host: host, Object: object, Location: &Location{Path: p, Line: n.Content[i].Line}, Message: "Unmodelled execution field " + key + "; it will not be silently discarded.", Action: "Implement or explicitly resolve this field before applying the import."})
+		out = append(out, unsupportedExportField(key, p, host, object, n.Content[i].Line))
 	}
 	return out
+}
+
+func unsupportedExportField(key, path, host, object string, line int) Diagnostic {
+	return Diagnostic{Severity: "error", Code: "unsupported_export_field", Host: host, Object: object, Location: &Location{Path: path, Line: line}, Message: "Unmodelled execution field " + key + "; it will not be silently discarded.", Action: "Implement or explicitly resolve this field before applying the import."}
+}
+
+func flatExportAction(key string) string {
+	switch key {
+	case "status":
+		return "opstatus"
+	case "discover":
+		return "opdiscover"
+	case "delay":
+		return "opperiod"
+	case "history":
+		return "ophistory"
+	case "severity":
+		return "opseverity"
+	case "trends":
+		return "optrends"
+	case "tags":
+		return "optag"
+	case "templates":
+		return "optemplate"
+	case "inventory_mode":
+		return "opinventory"
+	}
+	return ""
 }

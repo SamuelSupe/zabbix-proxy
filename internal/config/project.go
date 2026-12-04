@@ -92,6 +92,14 @@ func discoveryContextChanged(before, after Host, oldRule, newRule Item) bool {
 // durable IDs and existing instances until rediscovery applies prototype edits.
 // Deleted prototypes are removed immediately. Callers validate the complete graph.
 func ProjectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionImpact, error) {
+	next, impact, err := projectConfiguration(current, candidate)
+	if err == nil && candidate.preparedProjection != nil && current != nil {
+		*candidate.preparedProjection = PreparedProjection{current, current.Revision, current.Hash, next, impact}
+	}
+	return next, impact, err
+}
+
+func projectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionImpact, error) {
 	impact := ProjectionImpact{}
 	if candidate == nil {
 		return nil, impact, fmt.Errorf("missing candidate snapshot")
@@ -110,7 +118,7 @@ func ProjectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionIm
 	if current == nil {
 		return &next, impact, nil
 	}
-	previous := cloneSlice(current.Hosts, (hostClone{}).host)
+	previous := cloneSlice(current.Hosts, runtimeHostCloner().host)
 	if err := alignHostIdentities(previous, &next, current.Revision); err != nil {
 		return nil, impact, err
 	}

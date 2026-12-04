@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/store"
 )
@@ -102,6 +102,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 			found, err = e.Store.HasHistoryInPeriod(ctx, item.ID, w.Since, w.End, w.NS)
 		}
 		if err != nil {
+			recordReadError(ctx, err)
 			return val{}
 		}
 		if !found {
@@ -120,7 +121,6 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	}
 	hs, err := e.readHistory(ctx, item.ID, w.Since, w.End, w.NS, w.Limit)
 	if err != nil {
-		slog.Error("history lookup", "error", err)
 		return val{}
 	}
 	var pending []store.Sample
@@ -226,7 +226,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	}
 	if fn == "strlen" {
 		index := max(0, count-1)
-		return num(float64(len([]rune(hs[index].Value))))
+		return num(float64(utf8.RuneCountInString(hs[index].Value)))
 	}
 	if fn == "countunique" {
 		seen := map[string]bool{}

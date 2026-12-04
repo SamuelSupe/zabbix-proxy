@@ -44,21 +44,16 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 	readCtx, stopReader := context.WithCancel(ctx)
 	go func() { defer close(readerDone); defer close(packets); readTrapPackets(readCtx, conn, packets) }()
 	defer func() { stopReader(); conn.Close(); <-readerDone }()
-	var codec *gosnmp.GoSNMP
-	var snapshot *config.Snapshot
-	var refreshed time.Time
+	var table trapReceiverConfig
 	refresh := time.NewTicker(250 * time.Millisecond)
 	defer refresh.Stop()
 	refreshTable := func() {
 		view, err := g.Store.ActiveSnapshotView(ctx)
 		if err != nil {
-			snapshot = nil
+			table = trapReceiverConfig{}
 			return
 		}
-		if snapshot != view || time.Since(refreshed) >= 5*time.Second {
-			codec = g.trapCodec(view)
-			snapshot, refreshed = view, time.Now()
-		}
+		table.refresh(g, view, time.Now())
 	}
 	refreshTable()
 	var salt uint64
@@ -87,12 +82,9 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 			}
 			datagram = d
 		}
-		if snapshot == nil {
-			continue
-		}
 		peer := datagram.peer
-		packet, err := decodeTrap(codec, datagram.data)
-		if err != nil {
+		packet, routes := table.decode(datagram, peers)
+		if packet == nil {
 			continue
 		}
 		if packet.PDUType == gosnmp.GetRequest {
@@ -116,27 +108,20 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 		}
 		type source struct {
 			host       *config.Host
-			interfaces []config.SNMPInterface
+			interfaces []*config.SNMPInterface
 		}
 		var matchedSources []source
-		for i := range snapshot.Hosts {
-			h := &snapshot.Hosts[i]
-			if !config.Active(h.Enabled) {
+		for _, index := range routes {
+			route := table.index.routes[index]
+			credentials, err := trapInterface(*route.iface, g.readTrapCredential)
+			if err != nil || !trapCredentials(credentials, packet) {
 				continue
 			}
-			var interfaces []config.SNMPInterface
-			for _, iface := range h.SNMPInterfaces {
-				if !trapPeer(iface, peer.IP, &peers.addresses) {
-					continue
-				}
-				credentials, err := g.trapInterface(iface)
-				if err == nil && trapCredentials(credentials, packet) {
-					interfaces = append(interfaces, iface)
-				}
+			if len(matchedSources) == 0 || matchedSources[len(matchedSources)-1].host != route.host {
+				matchedSources = append(matchedSources, source{host: route.host})
 			}
-			if len(interfaces) > 0 {
-				matchedSources = append(matchedSources, source{h, interfaces})
-			}
+			last := &matchedSources[len(matchedSources)-1]
+			last.interfaces = append(last.interfaces, route.iface)
 		}
 		if len(matchedSources) == 0 {
 			continue
@@ -146,7 +131,7 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 			continue
 		}
 		release = unpin
-		if active.Revision != snapshot.Revision {
+		if active.Revision != table.snapshot.Revision {
 			refreshTable()
 			continue
 		}
@@ -251,7 +236,7 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 				}
 			}
 			if len(values) > 0 || len(updates) > 0 {
-				if _, failed, e := g.Store.AcceptCollected(ctx, snapshot, host.Name, values, updates, receipt); e != nil || failed > 0 {
+				if _, failed, e := g.Store.AcceptCollected(ctx, active, host.Name, values, updates, receipt); e != nil || failed > 0 {
 					if time.Since(lastStorageError) >= time.Second {
 						slog.Warn("SNMP notification not committed; Inform will not be acknowledged", "host", host.Name, "inform", packet.PDUType == gosnmp.InformRequest)
 						lastStorageError = time.Now()
@@ -331,11 +316,17 @@ func decodeTrap(codec *gosnmp.GoSNMP, data []byte) (packet *gosnmp.SnmpPacket, e
 	return codec.UnmarshalTrap(data, true)
 }
 
-func (g *Gateway) trapCodec(snapshot *config.Snapshot) *gosnmp.GoSNMP {
+func trapCodec(snapshot *config.Snapshot, read func(string) string) *gosnmp.GoSNMP {
 	table := gosnmp.NewSnmpV3SecurityParametersTable(gosnmp.Logger{})
 	// Engine discovery uses an empty USM user. Route it through the same
 	// decoder so malformed notifications never cause a second decode.
 	table.Add("", &gosnmp.UsmSecurityParameters{})
+	type usmKey struct {
+		user, authPass, privPass string
+		auth                     gosnmp.SnmpV3AuthProtocol
+		priv                     gosnmp.SnmpV3PrivProtocol
+	}
+	seen := map[usmKey]bool{{}: true}
 	for _, host := range snapshot.Hosts {
 		if !config.Active(host.Enabled) {
 			continue
@@ -344,13 +335,18 @@ func (g *Gateway) trapCodec(snapshot *config.Snapshot) *gosnmp.GoSNMP {
 			if iface.Version != "3" {
 				continue
 			}
-			s, err := g.trapInterface(iface)
+			s, err := trapInterface(iface, read)
 			if err != nil {
 				continue
 			}
 			sec, _, err := snmp.Security(s)
-			if err == nil {
-				table.Add(s.SecurityName, sec)
+			if err != nil {
+				continue
+			}
+			key := usmKey{sec.UserName, sec.AuthenticationPassphrase, sec.PrivacyPassphrase, sec.AuthenticationProtocol, sec.PrivacyProtocol}
+			if !seen[key] {
+				seen[key] = true
+				table.Add(sec.UserName, sec)
 			}
 		}
 	}
@@ -359,19 +355,27 @@ func (g *Gateway) trapCodec(snapshot *config.Snapshot) *gosnmp.GoSNMP {
 	return codec
 }
 
-func (g *Gateway) trapInterface(s config.SNMPInterface) (config.SNMPInterface, error) {
+func (g *Gateway) readTrapCredential(path string) string {
+	data, err := g.files.read(path, 65536)
+	if err != nil {
+		return ""
+	}
+	value := strings.TrimRight(data, "\r\n")
+	if strings.ContainsRune(value, 0) {
+		return ""
+	}
+	return value
+}
+
+func trapInterface(s config.SNMPInterface, read func(string) string) (config.SNMPInterface, error) {
 	for _, f := range []struct{ path, value *string }{
 		{&s.CommunityFile, &s.Community}, {&s.AuthPassphraseFile, &s.AuthPassphrase}, {&s.PrivPassphraseFile, &s.PrivPassphrase},
 	} {
 		if *f.path == "" {
 			continue
 		}
-		data, err := g.files.read(*f.path, 65536)
-		if err != nil {
-			return s, err
-		}
-		value := strings.TrimRight(data, "\r\n")
-		if value == "" || strings.ContainsRune(value, 0) {
+		value := read(*f.path)
+		if value == "" {
 			return s, fmt.Errorf("invalid SNMP credential file")
 		}
 		*f.path, *f.value = "", value
@@ -404,6 +408,7 @@ func trapSources(s config.SNMPInterface) []string {
 type trapPeerCache struct {
 	addresses sync.Map
 	revision  atomic.Int64
+	byIP      atomic.Pointer[map[netip.Addr][]string]
 }
 
 func (g *Gateway) resolveTrapPeers(ctx context.Context, peers *trapPeerCache) {
@@ -451,6 +456,17 @@ func (g *Gateway) resolveTrapPeers(ctx context.Context, peers *trapPeerCache) {
 				})
 			}
 			work.Wait()
+			byIP := make(map[netip.Addr][]string)
+			addresses.Range(func(key, value any) bool {
+				for _, ip := range value.([]net.IP) {
+					if addr, ok := netip.AddrFromSlice(ip); ok {
+						addr = addr.Unmap()
+						byIP[addr] = append(byIP[addr], key.(string))
+					}
+				}
+				return true
+			})
+			peers.byIP.Store(&byIP)
 			revision, refreshed = snapshot.Revision, time.Now()
 			peers.revision.Store(revision)
 		}

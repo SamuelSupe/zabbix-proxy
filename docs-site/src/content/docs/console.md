@@ -1,13 +1,15 @@
 ---
-title: Web 控制台
-description: 启用认证、编辑和试跑配置，以及预览、发布和回滚。
+title: Web console
+description: Enable authentication, edit and trial changes, and preview, publish, or roll back configuration.
 ---
 
-控制台内嵌在网关，默认关闭。启用后可管理 Agent、SNMP、模板、检查项、发现、Trigger、Zabbix Server 和 DataWay。配置使用单管理员令牌。
+The embedded console is disabled by default. It manages agents, SNMP devices, templates, items, discovery, triggers, the Zabbix Server source, and DataWay. It authenticates with a single administrator token.
 
-## 启用和登录
+The console opens in English. Choose English, 简体中文 or 日本語 on the sign-in screen or in the top bar. The selection is remembered in this browser. Switching keeps the current page and unsaved edits.
 
-将以下字段加到主配置，并创建服务账户可读的私有文件，内容为 24–4096 字节的随机管理员令牌。
+## Enable and sign in
+
+Add these settings to the main configuration. Create a private file readable by the service user, containing a random 24–4096 byte administrator token.
 
 ```yaml
 admin: 127.0.0.1:10052
@@ -16,19 +18,19 @@ console:
   token_file: secrets/console-token
 ```
 
-重启网关，在管理端口打开 `/console/`。远程使用可通过 SSH 转发。使用 HTTPS 反向代理时，设置 `console.origin` 为浏览器访问的完整 origin（无路径和末尾斜线），并转发 Cookie。会话有效期为 8 小时，轮换令牌会使旧会话失效。当前只有一个管理员，没有 RBAC 或 SSO。
+Restart the gateway and open `/console/` on the admin listener. For remote management, use SSH forwarding. When using an HTTPS reverse proxy, set `console.origin` to the browser's exact origin with no path or trailing slash, and forward cookies. Sessions last eight hours. Token rotation invalidates existing sessions. There is one administrator, with no RBAC or SSO.
 
-## 编辑和试跑
+## Edit and trial changes
 
-在主机或模板详情进入该范围的检查项、发现规则及 Trigger。模板范围显示直接定义的规则；在父模板中编辑继承规则。底层只将修改过的继承字段保存为覆盖。
+Use host or template details to jump to scoped items, discovery rules, and triggers. The template scope shows directly defined rules. Edit inherited rules in the parent template. Field edits to inherited objects are saved as local overrides.
 
-预处理及 LLD 试跑使用独立状态。模板试跑需选择真实关联的主机宏上下文。SNMP 试跑可发出真实只读设备请求。DataWay 测试分别发送一条指标和一条事件到当前表单目标，不变更正式队列或配置，最终仍需在工作空间查询。
+Preprocessing and discovery trials use isolated state. A template trial requires a linked host for macro context. SNMP trials can make real read-only requests to devices. DataWay tests send one metric, log, event and object to the target in the form without changing the production queues or configuration. Check the workspace for actual ingestion.
 
-## 保存、审批和回滚
+## Save, review, and roll back
 
-1. 保存会写入 `state_dir/console/draft.json`。多标签页使用草稿版本检查冲突。
-2. 打开 **配置更改** 查看对象差异、发现影响和阻断原因。目标或认证引用变化时确认积压迁移影响。
-3. 确认应用使用当前计划哈希。配置文件将原子替换为规范化 YAML，原注释与格式会丢失。服务账户需要写入主配置目录，主文件必须是实际文件。
-4. 从发布历史恢复会生成新草稿，仍需预览和发布。历史数据、队列和外部文件内容仅能通过对应备份恢复。
+1. Saving writes `state_dir/console/draft.json`. Draft version checks detect conflicts across tabs.
+2. Open the configuration changes page to review object differences, discovery impacts, and blockers. Confirm the backlog impact if the target or credential reference changes.
+3. Apply using the current plan hash. The gateway atomically replaces the main file with normalized YAML, which discards the old formatting and comments. The service needs write access to the containing directory, and the main file must be a regular file.
+4. Restoring from release history creates a new draft. Preview and publish it. History, queues, and external file contents require their corresponding backups.
 
-凭据和导入存放在配置目录的私有目录。历史发布可能仍引用旧文件，备份时包含主配置目录和完整状态。参见 [配置工作流](../workflow/) 和 [Linux 部署](../deployment/)。
+Credentials and imports live in private directories beside the main configuration. Older releases may still reference previous files. Back up the configuration directory and full state. See [Configuration workflow](../workflow/) and [Linux deployment](../deployment/).

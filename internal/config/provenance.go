@@ -29,20 +29,24 @@ type Metadata struct {
 	Fields map[string][]Location `json:"fields"`
 }
 type ObjectOrigin struct {
-	RedactedFields []string              `json:"redacted_fields,omitempty"`
-	Kind           string                `json:"kind"`
-	Host           string                `json:"host,omitempty"`
-	Key            string                `json:"key"`
-	Fields         map[string][]Location `json:"fields"`
+	SecretMacroScopes *map[string][]string  `json:"secret_macro_scopes,omitempty"`
+	RedactedFields    []string              `json:"redacted_fields,omitempty"`
+	Kind              string                `json:"kind"`
+	Host              string                `json:"host,omitempty"`
+	Key               string                `json:"key"`
+	Fields            map[string][]Location `json:"fields"`
 }
 
 func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 func capture(n *yaml.Node, strict bool, target any) (*Metadata, error) {
-	if n.Kind == yaml.AliasNode {
+	if err := validateYAMLNode(n); err != nil {
+		return nil, err
+	}
+	for n.Kind == yaml.AliasNode {
 		n = n.Alias
 	}
 	if strict {
-		if err := knownFields(n, reflect.TypeOf(target).Elem()); err != nil {
+		if err := checkKnownFields(n, reflect.TypeOf(target).Elem(), 1, new(int)); err != nil {
 			return nil, err
 		}
 	}
@@ -282,7 +286,7 @@ func (c *Config) Unchanged() error {
 // ExpandHost applies inheritance and resolves values for execution.
 func (c *Config) ExpandHost(h Host) (Host, error) {
 	if c.pass != nil {
-		return c.pass.expandEffective(h, false, &c.pass.validated)
+		return c.pass.expandEffective(h, false)
 	}
 	return c.ExpandHostContext(context.Background(), h)
 }
@@ -291,19 +295,19 @@ func (c *Config) ExpandHost(h Host) (Host, error) {
 func (c *Config) ExpandHostContext(ctx context.Context, h Host) (Host, error) {
 	p, finish := c.passFor(ctx)
 	defer finish()
-	return p.expandEffective(h, false, &p.validated)
+	return p.expandEffective(h, false)
 }
 
 // ExpandHostRedacted applies inheritance for inspection without reading secret sources.
 func (c *Config) ExpandHostRedacted(h Host) (Host, error) {
 	if c.pass != nil {
-		return c.pass.expandEffective(h, true, &c.pass.inspected)
+		return c.pass.expandEffective(h, true)
 	}
 	p := newConfigPass(context.Background(), c)
-	return p.expandEffective(h, true, &p.inspected)
+	return p.expandEffective(h, true)
 }
 
-func (c *configPass) expandEffective(h Host, inspect bool, validations *int) (Host, error) {
+func (c *configPass) expandEffective(h Host, inspect bool) (Host, error) {
 	if err := c.ctx.Err(); err != nil {
 		return Host{}, err
 	}
@@ -324,7 +328,7 @@ func (c *configPass) expandEffective(h Host, inspect bool, validations *int) (Ho
 	if err = c.resolveSecrets(&expanded, inspect); err != nil {
 		return Host{}, err
 	}
-	if err = c.prepareHostPrototypes(&expanded, inspect, 0, validations); err != nil {
+	if err = c.prepareHostPrototypes(&expanded, inspect, 0, new(int), false); err != nil {
 		return Host{}, err
 	}
 	if inspect && expanded.DiscoveryDefinition != nil {
@@ -343,15 +347,26 @@ func (c *configPass) expandEffective(h Host, inspect bool, validations *int) (Ho
 }
 
 func knownFields(n *yaml.Node, t reflect.Type) error {
+	if err := validateYAMLNode(n); err != nil {
+		return err
+	}
+	return checkKnownFields(n, t, 1, new(int))
+}
+
+func checkKnownFields(n *yaml.Node, t reflect.Type, depth int, visits *int) error {
+	*visits++
+	if depth > maxSourceDepth || *visits > maxSourceNodes {
+		return fmt.Errorf("line %d: YAML field validation exceeds complexity limit", n.Line)
+	}
 	if n.Kind == yaml.AliasNode {
-		return knownFields(n.Alias, t)
+		return checkKnownFields(n.Alias, t, depth+1, visits)
 	}
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() == reflect.Slice {
 		for _, child := range n.Content {
-			if err := knownFields(child, t.Elem()); err != nil {
+			if err := checkKnownFields(child, t.Elem(), depth+1, visits); err != nil {
 				return err
 			}
 		}
@@ -385,7 +400,7 @@ func knownFields(n *yaml.Node, t reflect.Type) error {
 		if reflect.PointerTo(base).Implements(unmarshal) {
 			continue
 		}
-		if err := knownFields(value, field); err != nil {
+		if err := checkKnownFields(value, field, depth+1, visits); err != nil {
 			return err
 		}
 	}

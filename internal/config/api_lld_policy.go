@@ -93,7 +93,7 @@ func (p *apiHostPolicy) applyDiscovery(current *Discovery, method string) *Disco
 		}
 	}
 	if fields.replaceFilter && p.applyField(&out.Meta, "filter", method+".filter") {
-		out.Filter = fields.filter
+		out.Filter = cloneFilter(fields.filter)
 	}
 	return &out
 }

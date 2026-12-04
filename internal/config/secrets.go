@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -161,21 +162,27 @@ func (c *configPass) resolveSecrets(h *Host, inspect bool) error {
 				cached, err = c.vaultSecret(reference.Vault)
 			}
 			if err != nil {
-				if c.failures == nil {
-					c.failures = make(map[SecretReference]error)
+				if c.ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					if c.failures == nil {
+						c.failures = make(map[SecretReference]error)
+					}
+					c.failures[reference] = err
 				}
-				c.failures[reference] = err
 				return fmt.Errorf("host %s secret macro %s: %w", h.Name, key, err)
 			}
 			c.secrets[reference] = cached
 		}
 		h.Macros[key] = cached
-		if !ok || !c.secretNames[key] {
+		if !ok || !c.loggedMacros[key] {
 			dependencyMu.Lock()
 			c.ResolvedSecrets = append(c.ResolvedSecrets, cached)
 			dependencyMu.Unlock()
 		}
-		c.secretNames[key] = true
+		c.loggedMacros[key] = true
+		if c.secretNames[h.Name] == nil {
+			c.secretNames[h.Name] = map[string]bool{}
+		}
+		c.secretNames[h.Name][key] = true
 	}
 
 	return nil
@@ -219,8 +226,19 @@ func (c *configPass) vaultSecret(reference string) (string, error) {
 			prefix = "/AIMWebService/api/Accounts?"
 		}
 		relative, err := url.Parse(prefix + path)
-		if err != nil || relative.IsAbs() {
+		if err != nil || relative.IsAbs() || relative.Host != "" || relative.Fragment != "" ||
+			strings.Contains(prefix+path, "#") || strings.IndexFunc(prefix+path, unicode.IsControl) >= 0 ||
+			strings.IndexFunc(relative.Path, unicode.IsControl) >= 0 || strings.Contains(relative.Path, "\\") {
 			return "", fmt.Errorf("invalid CyberArk query")
+		}
+		query, err := url.QueryUnescape(relative.RawQuery)
+		if err != nil || strings.IndexFunc(query, unicode.IsControl) >= 0 {
+			return "", fmt.Errorf("invalid CyberArk query")
+		}
+		for _, segment := range strings.Split(relative.Path, "/") {
+			if segment == ".." {
+				return "", fmt.Errorf("invalid CyberArk query")
+			}
 		}
 		endpoint.Path = strings.TrimRight(endpoint.Path, "/") + relative.Path
 		endpoint.RawQuery = relative.RawQuery
@@ -254,6 +272,12 @@ func (c *configPass) vaultSecret(reference string) (string, error) {
 		if err := c.ctx.Err(); err != nil {
 			return "", err
 		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) {
+				return "", context.Canceled
+			}
+			return "", context.DeadlineExceeded
+		}
 		c.vaultFailure = fmt.Errorf("vault request failed")
 		return "", c.vaultFailure
 	}
@@ -269,6 +293,9 @@ func (c *configPass) vaultSecret(reference string) (string, error) {
 	if err != nil {
 		if c.ctx.Err() != nil {
 			return "", c.ctx.Err()
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		c.vaultFailure = fmt.Errorf("cannot read vault response")
 		return "", c.vaultFailure

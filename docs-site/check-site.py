@@ -14,6 +14,8 @@ class Page(HTMLParser):
         self.ids = set()
         self.links = set()
         self.copy_labels = set()
+        self.languages = set()
+        self.redirect = None
         self.feed(path.read_text(encoding="utf-8"))
 
     def handle_starttag(self, tag, attrs):
@@ -26,6 +28,9 @@ class Page(HTMLParser):
             self.links.add(attrs["href"])
         if tag == "option" and attrs.get("value", "").startswith("/"):
             self.links.add(attrs["value"])
+            self.languages.add(attrs["value"])
+        if tag == "meta" and attrs.get("http-equiv", "").lower() == "refresh":
+            self.redirect = attrs.get("content", "").partition("url=")[2]
         if tag in {"script", "img"} and attrs.get("src"):
             self.links.add(attrs["src"])
         if tag == "button" and "data-code" in attrs:
@@ -42,29 +47,36 @@ def main():
     source = Path("src/content/docs")
     base = "/" + os.environ.get("DOCS_BASE_PATH", "").strip("/")
     base = base.rstrip("/") + "/"
-    chinese = {path.stem for path in source.glob("*.md*")}
-    english = {path.stem for path in (source / "en").glob("*.md*")}
-    if not chinese or chinese != english:
-        raise SystemExit(f"Missing translations: {sorted(chinese ^ english)}")
+    locales = {"": "en", "ja/": "ja", "zh-cn/": "zh-CN"}
+    topics = {path.stem for path in source.glob("*.md*")}
+    if not topics:
+        raise SystemExit("Missing English documentation")
+    for prefix in locales:
+        translated = {path.stem for path in (source / prefix).glob("*.md*")}
+        if translated != topics:
+            raise SystemExit(f"{prefix}: unmatched topics: {sorted(translated ^ topics)}")
 
     pages = {}
-    pairs = []
     errors = []
-    for slug in sorted(chinese):
-        suffix = "" if slug == "index" else slug + "/"
-        pair = (base + suffix, base + "en/" + suffix)
-        pairs.append(pair)
-        for route, lang in zip(pair, ("zh-CN", "en"), strict=True):
-            path = output_file(route.removeprefix(base))
+    for topic in sorted(topics):
+        suffix = "" if topic == "index" else topic + "/"
+        routes = {base + prefix + suffix for prefix in locales}
+        legacy = output_file("en/" + suffix)
+        if not legacy.is_file() or Page(legacy).redirect != base + suffix:
+            errors.append(f"Incorrect legacy redirect for en/{suffix}")
+        for prefix, lang in locales.items():
+            route = base + prefix + suffix
+            path = output_file(prefix + suffix)
             if not path.is_file():
                 errors.append(f"Missing generated page: {route}")
                 continue
-            pages[route] = Page(path)
-            if pages[route].lang != lang:
-                errors.append(f"{route}: expected {lang}, got {pages[route].lang}")
-
+            page = pages[route] = Page(path)
+            if page.lang != lang:
+                errors.append(f"{route}: expected {lang}, got {page.lang}")
+            if page.languages != routes:
+                errors.append(f"{route}: unexpected language choices {page.languages}")
     for route, page in pages.items():
-        expected_copy_label = {"zh-CN": "复制到剪贴板", "en": "Copy to clipboard"}.get(page.lang)
+        expected_copy_label = {"zh-CN": "复制到剪贴板", "en": "Copy to clipboard", "ja": "クリップボードにコピー"}.get(page.lang)
         if page.copy_labels and page.copy_labels != {expected_copy_label}:
             errors.append(f"{route}: code copy labels are not localized")
         for link in sorted(page.links):
@@ -83,19 +95,11 @@ def main():
                 if unquote(parsed.fragment) not in target_page.ids:
                     errors.append(f"{route}: missing anchor {link}")
 
-    for chinese_route, english_route in pairs:
-        for route, counterpart in ((chinese_route, english_route), (english_route, chinese_route)):
-            if route in pages and not any(
-                urlsplit(urljoin(route, link)).path == counterpart
-                for link in pages[route].links
-            ):
-                errors.append(f"{route}: missing language link to {counterpart}")
-
     index = Path("dist/pagefind/pagefind-entry.json")
     if index.is_file():
         languages = json.loads(index.read_text())["languages"]
-        for lang in ("en", "zh-cn"):
-            if languages.get(lang, {}).get("page_count") != len(chinese):
+        for lang in (code.lower() for code in locales.values()):
+            if languages.get(lang, {}).get("page_count") != len(topics):
                 errors.append(f"Incomplete search index: {lang}")
     else:
         errors.append("Missing production search index")

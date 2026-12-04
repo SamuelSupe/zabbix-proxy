@@ -95,14 +95,20 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 				values["{"+name+"}"] = value
 			}
 		}
-		current, hasCurrent := e.eventSample(ctx, item.ID, in, r, false)
+		current, hasCurrent, err := e.eventSample(ctx, item.ID, in, r, false)
+		if err != nil {
+			return nil, err
+		}
 		for _, prefix := range []string{"ITEM.VALUE", "ITEM.LASTVALUE"} {
 			for _, suffix := range []string{"", ".TIMESTAMP", ".DATE", ".TIME"} {
 				put(prefix+suffix, "*UNKNOWN*")
 			}
 			sample, found := current, hasCurrent
 			if prefix == "ITEM.LASTVALUE" {
-				sample, found = e.eventSample(ctx, item.ID, in, r, true)
+				sample, found, err = e.eventSample(ctx, item.ID, in, r, true)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if !found {
 				put(prefix, "*UNKNOWN*")
@@ -144,22 +150,23 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 			}
 		}
 	}
-	for set, prefix := range []string{"FUNCTION.VALUE", "FUNCTION.RECOVERY.VALUE"} {
-		for i, call := range tp.functionSlots[set] {
-			v := call.eval(evaluate)
-			text := "*UNKNOWN*"
-			if v.known && !v.vector {
-				text = valueString(v)
-			}
-			values[fmt.Sprintf("{%s%d}", prefix, i+1)] = text
-			if i == 0 {
-				values["{"+prefix+"}"] = text
-			}
+	for i, call := range tp.functionSlots {
+		v := call.eval(evaluate)
+		if first, _ := ctx.Value(evaluationReadErrorKey{}).(*error); first != nil && *first != nil {
+			return nil, *first
+		}
+		text := "*UNKNOWN*"
+		if v.known && !v.vector {
+			text = valueString(v)
+		}
+		values[fmt.Sprintf("{FUNCTION.VALUE%d}", i+1)] = text
+		if i == 0 {
+			values["{FUNCTION.VALUE}"] = text
 		}
 	}
 	return values, nil
 }
-func (e *Engine) eventTags(h *config.Host, tp *triggerPlan, values map[string]string) (config.Tags, error) {
+func (e *Engine) eventTags(h *config.Host, tp *triggerPlan, values map[string]string) config.Tags {
 	tags := config.Tags{}
 
 	keyValues := map[string]string{}
@@ -185,33 +192,27 @@ func (e *Engine) eventTags(h *config.Host, tp *triggerPlan, values map[string]st
 	const tagBudget = maxFaultBytes / 2
 	used := 0
 	for _, name := range tp.tagNames {
-		key, err := expandEventField(name, keyValues, h, 255)
-		if err != nil {
-			return nil, err
-		}
+		key := expandEventField(name, keyValues, h, 255)
 		if key == "" {
 			continue
 		}
 		for _, value := range tp.tags[name] {
-			text, err := expandEventField(value, tagValues, h, 255)
-			if err != nil {
-				return nil, err
-			}
+			text := expandEventField(value, tagValues, h, 255)
 			if tags.Has(key, text) {
 				continue
 			}
 			if len(tags[key]) == 0 {
-				used += len(key) + 8
+				used += jsonSize(key, tagBudget-used) + 8
 			}
-			used += len(text) + 8
+			used += jsonSize(text, tagBudget-used) + 8
 			if used > tagBudget {
 				e.warnRetention(tp.trigger.ID, "event tag byte limit reached", used)
-				return tags, nil
+				return tags
 			}
 			tags.Add(key, text)
 		}
 	}
-	return tags, nil
+	return tags
 }
 
 func tagsIntersect(a, b []string) bool {
@@ -225,7 +226,7 @@ func tagsIntersect(a, b []string) bool {
 	return false
 }
 
-func (e *Engine) eventSample(ctx context.Context, item int64, in *store.Input, r *store.Result, latest bool) (store.Sample, bool) {
+func (e *Engine) eventSample(ctx context.Context, item int64, in *store.Input, r *store.Result, latest bool) (store.Sample, bool, error) {
 	until, ns := in.Value.Clock, in.Value.NS
 	if latest {
 		until = math.MaxInt64
@@ -233,7 +234,7 @@ func (e *Engine) eventSample(ctx context.Context, item int64, in *store.Input, r
 	}
 	history, err := e.readHistory(ctx, item, 0, until, ns, 1)
 	if err != nil {
-		return store.Sample{}, false
+		return store.Sample{}, false, err
 	}
 	var sample store.Sample
 	found := len(history) > 0
@@ -246,7 +247,7 @@ func (e *Engine) eventSample(ctx context.Context, item int64, in *store.Input, r
 			found = true
 		}
 	}
-	return sample, found
+	return sample, found, nil
 }
 
 type eventInterface struct{ Connection, Port, IP, DNS string }

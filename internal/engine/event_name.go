@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"log/slog"
 	"maps"
 	"strconv"
 	"strings"
@@ -168,7 +169,7 @@ func compileEventName(text string, h *config.Host, s *config.Snapshot, tp *trigg
 	return parts, nil
 }
 
-func (e *Engine) eventName(h *config.Host, tp *triggerPlan, values map[string]string, call func(string, []string) val) (string, error) {
+func (e *Engine) eventName(h *config.Host, tp *triggerPlan, values map[string]string, call func(string, []string) val, readErr *error) (string, error) {
 	titleValues := make(map[string]string, len(values))
 	for key, value := range values {
 		if key != "{TRIGGER.ID}" && !strings.HasPrefix(key, "{FUNCTION.RECOVERY.VALUE") && !strings.HasPrefix(key, "{INVENTORY.") {
@@ -194,25 +195,21 @@ func (e *Engine) eventName(h *config.Host, tp *triggerPlan, values map[string]st
 			break
 		}
 		if part.expression == nil {
-			text, err := expandEventField(part.text, titleValues, h, remaining)
-			if err != nil {
-				return "", err
-			}
+			text := expandEventField(part.text, titleValues, h, remaining)
 			result.WriteString(text)
 			remaining -= utf8.RuneCountInString(text)
 			continue
 		}
 		v := part.expression.eval(call)
+		if *readErr != nil {
+			return "", *readErr
+		}
 		value := "*UNKNOWN*"
 		if v.known && !v.vector {
 			value = valueString(v)
 		}
 		if part.format != "" {
-			var err error
-			value, err = expandEventField(part.format, map[string]string{"{ITEM.VALUE}": value}, h, remaining)
-			if err != nil {
-				return "", err
-			}
+			value = expandEventField(part.format, map[string]string{"{ITEM.VALUE}": value}, h, remaining)
 		}
 		value = runePrefix(value, remaining)
 		remaining -= utf8.RuneCountInString(value)
@@ -236,9 +233,9 @@ func runePrefix(s string, n int) string {
 
 // Preserve full inputs to macro functions (a regsub can match the end of a
 // sample). Plain substitutions only need the prefix that fits the event field.
-func expandEventField(template string, values map[string]string, h *config.Host, limit int) (string, error) {
+func expandEventField(template string, values map[string]string, h *config.Host, limit int) string {
 	if !strings.Contains(template, "{") {
-		return runePrefix(template, limit), nil
+		return runePrefix(template, limit)
 	}
 	var bounded map[string]string
 	for token, value := range values {
@@ -258,8 +255,12 @@ func expandEventField(template string, values map[string]string, h *config.Host,
 		values = bounded
 	}
 	result, err := config.ExpandEventMacrosIn(template, values, h.SemanticsVersion, h.Timezone)
-	if err != nil && strings.HasPrefix(err.Error(), "macro expansion exceeds") {
-		return runePrefix("*UNKNOWN*", limit), nil
+	if err != nil {
+		slog.Debug("event macro expansion failed", "host", h.Name, "profile", h.SemanticsVersion)
+		if strings.HasPrefix(err.Error(), "macro expansion exceeds") {
+			return runePrefix("*UNKNOWN*", limit)
+		}
+		return runePrefix(template, limit)
 	}
-	return runePrefix(result, limit), err
+	return runePrefix(result, limit)
 }

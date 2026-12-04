@@ -48,7 +48,8 @@ func trapArchive(ctx context.Context, path string, cursor trapCursor) (*os.File,
 	if cursor.Inode == 0 {
 		return nil, "", nil
 	}
-	entries, err := os.ReadDir(filepath.Dir(path))
+	dir := filepath.Dir(filepath.Clean(path))
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, "", err
 	}
@@ -70,7 +71,7 @@ func trapArchive(ctx context.Context, path string, cursor trapCursor) (*os.File,
 		if !ok || id.Ino != cursor.Inode || uint64(id.Dev) != cursor.Device {
 			continue
 		}
-		name := filepath.Join(filepath.Dir(path), entry.Name())
+		name := filepath.Join(dir, entry.Name())
 		f, err := config.OpenRegularFile(name)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -92,7 +93,7 @@ func trapArchive(ctx context.Context, path string, cursor trapCursor) (*os.File,
 }
 
 func rotationNumber(name, base string) (int, bool) {
-	s, ok := strings.CutPrefix(name, base+".")
+	s, ok := strings.CutPrefix(filepath.Clean(name), filepath.Clean(base)+".")
 	if !ok || len(s) > 4 {
 		return 0, false
 	}
@@ -101,16 +102,17 @@ func rotationNumber(name, base string) (int, bool) {
 }
 
 func nextTrapFile(ctx context.Context, path, archive string) (string, error) {
-	n, ok := rotationNumber(archive, path)
+	cleanPath := filepath.Clean(path)
+	n, ok := rotationNumber(archive, cleanPath)
 	if !ok || n == 0 {
 		return path, nil
 	}
-	entries, err := os.ReadDir(filepath.Dir(path))
+	entries, err := os.ReadDir(filepath.Dir(cleanPath))
 	if err != nil {
 		return "", err
 	}
 	best := -1
-	base := filepath.Base(path)
+	base := filepath.Base(cleanPath)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -120,7 +122,7 @@ func nextTrapFile(ctx context.Context, path, archive string) (string, error) {
 		}
 	}
 	if best >= 0 {
-		return path + "." + strconv.Itoa(best), nil
+		return cleanPath + "." + strconv.Itoa(best), nil
 	}
 	return path, nil
 }

@@ -34,7 +34,7 @@ func numeric(v val) (float64, bool) {
 	return v.n, v.known && !v.vector
 }
 func textValue(s string) val {
-	if len(s) > 1<<20 {
+	if len(s) > maxStringFunctionBytes {
 		return val{}
 	}
 	return val{s: s, str: true, known: true}
@@ -160,24 +160,31 @@ func extendedValueFunction(name string, v []val) (val, bool) {
 		}
 		return textValue(strings.Repeat(s, int(n))), true
 	case "mid", "insert":
-		text := []rune(valueString(a))
+		text := valueString(a)
 		start, ok := asUint(v[1])
 		length, good := asUint(v[2])
 		if !ok || !good || start < 1 || start > uint64(len(text)) {
 			return val{}, true
 		}
-		begin := int(start - 1)
-		remaining := uint64(len(text) - begin)
-		if name == "mid" {
-			if length > remaining {
-				length = remaining
-			}
-			return textValue(string(text[begin : begin+int(length)])), true
-		}
-		if length > remaining {
+		begin, _ := runeOffset(text, start-1)
+		if begin == len(text) {
 			return val{}, true
 		}
-		return textValue(string(text[:begin]) + valueString(v[3]) + string(text[begin+int(length):])), true
+		tail := text[begin:]
+		if name == "mid" {
+			scan := tail[:min(len(tail), maxStringFunctionBytes+1)]
+			end, _ := runeOffset(scan, length)
+			return boundedRuneText(scan[:end], "", ""), true
+		}
+		replacement := valueString(v[3])
+		if begin+len(replacement) > maxStringFunctionBytes {
+			return val{}, true
+		}
+		end, complete := runeOffset(tail, length)
+		if !complete {
+			return val{}, true
+		}
+		return boundedRuneText(text[:begin], replacement, tail[end:]), true
 	case "between":
 		low, ok := numeric(v[1])
 		high, good := numeric(v[2])

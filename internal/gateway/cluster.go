@@ -423,14 +423,14 @@ func (c *clusterNode) domainAgents(ctx context.Context, g *Gateway, id string, r
 		g.directoryMu.Lock()
 		d := g.directory
 		g.directoryMu.Unlock()
-		if d != nil && d.revision == snap.Revision {
+		if d != nil && d.revision >= snap.Revision {
 			return d, nil
 		}
 	}
 	tls, _, version := g.tlsDirectory(snap)
 	g.directoryMu.Lock()
 	defer g.directoryMu.Unlock()
-	if d := g.directory; d != nil && d.revision == snap.Revision && d.keyVersion == version {
+	if d := g.directory; d != nil && (d.revision > snap.Revision || d.revision == snap.Revision && d.keyVersion >= version) {
 		return d, nil
 	}
 	routes := make([]agentRoute, 0, len(snap.Hosts))

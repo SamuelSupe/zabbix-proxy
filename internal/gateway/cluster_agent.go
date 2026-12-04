@@ -71,7 +71,7 @@ func pskDigest(key string) string {
 }
 
 func (c *clusterNode) acceptAgents(ctx context.Context, ln net.Listener) error {
-	admission := agentIngress{reading: make(chan struct{}, max(32, 4*c.config.Workers)), reserved: map[string]chan struct{}{}}
+	admission := agentIngress{reading: make(chan struct{}, agentReaderLimit(c.config.Workers)), reserved: map[string]chan struct{}{}}
 	// A routed request can wait on a remote primary. Keep that wait out of
 	// the reader pool and leave one dispatch slot for each other domain.
 	if len(c.config.Domains) <= c.config.Workers {
@@ -197,7 +197,7 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 			<-admission.reading
 		}
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(agentFrameTimeout)
 	tcp.SetDeadline(time.Now().Add(time.Second))
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
@@ -217,10 +217,9 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 	if err != nil {
 		return
 	}
-	tcp.SetDeadline(deadline)
 	if encrypted {
 		tc := directory.tls
-		tc.Context, tc.Deadline = ctx, deadline
+		tc.Context, tc.Deadline = ctx, agentHandshakeDeadline(deadline)
 		tlsConn, err := native.TLS(tcp, tc, true)
 		if err != nil {
 			return
@@ -232,6 +231,9 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 			proof.Transport, proof.Identity = "psk", tlsConn.Identity
 			proof.PSKDigest = directory.pskDigests[tlsConn.Identity]
 		}
+	}
+	if err := tcp.SetDeadline(deadline); err != nil {
+		return
 	}
 	raw, releaseFrame, err := readAgentFrame(conn, c.config.MaxFrame, &c.frameBytes)
 	if err != nil {

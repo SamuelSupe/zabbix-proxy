@@ -25,12 +25,6 @@ func init() {
 	}
 }
 
-type previous struct {
-	Value     string
-	Time      float64
-	Clock, NS int64
-}
-
 func preprocess(ctx context.Context, it config.Item, value string, clock float64, get func(string) (string, error), updates map[string]string) (string, bool, error) {
 	return preprocessSample(ctx, it, value, clock, get, updates, true, nil)
 }
@@ -283,7 +277,7 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 				err = json.Unmarshal([]byte(raw), &prev)
 			}
 			if err == nil {
-				cur := value
+				next := previous{Value: value, Time: clock, Clock: seconds, NS: ns}
 				elapsed := clock - prev.Time
 				if prev.Clock != 0 {
 					elapsed = float64(seconds-prev.Clock) + float64(ns-prev.NS)/1e9
@@ -335,7 +329,8 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 						}
 					}
 				case "DISCARD_UNCHANGED":
-					discard = raw != "" && value == prev.Value
+					next.compact()
+					discard = raw != "" && next.sameValue(prev, value)
 				case "DISCARD_UNCHANGED_HEARTBEAT":
 					var d float64
 					if dur, e := config.Duration(p(0)); e != nil {
@@ -343,13 +338,17 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 					} else {
 						d = dur.Seconds()
 					}
-					discard = raw != "" && value == prev.Value && elapsed < d
+					next.compact()
+					discard = raw != "" && elapsed < d && next.sameValue(prev, value)
 				}
 				change := s.Type == "SIMPLE_CHANGE" || s.Type == "CHANGE_PER_SECOND"
 				// A valid counter observation becomes the next baseline even when
 				// a reset or nonpositive rate interval suppresses this output.
-				if err == nil && (!discard || change) {
-					b, _ := json.Marshal(previous{Value: cur, Time: clock, Clock: seconds, NS: ns})
+				if err == nil && (!discard || change || next.Digest != "" && prev.Digest == "") {
+					if discard && !change {
+						next.Time, next.Clock, next.NS = prev.Time, prev.Clock, prev.NS
+					}
+					b, _ := json.Marshal(next)
 					pending[key] = string(b)
 				} else if err == nil {
 					pending[key] = raw

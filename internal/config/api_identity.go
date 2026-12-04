@@ -63,7 +63,7 @@ func bindAPIItemIDs(ctx context.Context, base *Config, client *apiClient, hostID
 		Template                       string `json:"templateid"`
 		Status, Delay, History, Trends string
 	}
-	if err := client.call(ctx, "item.get", map[string]any{"hostids": ids, "filter": map[string]any{"flags": 0}, "output": []string{"itemid", "hostid", "key_", "templateid", "status", "delay", "history", "trends"}}, &values); err != nil {
+	if err := getAPI(ctx, client, "item.get", map[string]any{"hostids": ids, "filter": map[string]any{"flags": 0}, "output": []string{"itemid", "hostid", "key_", "templateid", "status", "delay", "history", "trends"}}, &values); err != nil {
 		return err
 	}
 	seen := map[string]bool{}
@@ -180,7 +180,7 @@ func bindAPIPrototypeIDs(ctx context.Context, base *Config, client *apiClient, h
 		query["filter"] = map[string]int{"flags": 1}
 	}
 	var rules []apiDiscoveryRule
-	if err := client.call(ctx, "discoveryrule.get", query, &rules); err != nil {
+	if err := getAPI(ctx, client, "discoveryrule.get", query, &rules); err != nil {
 		return err
 	}
 	byRule := map[string]expectedRule{}
@@ -298,7 +298,7 @@ func bindAPITriggers(ctx context.Context, base *Config, client *apiClient, hostI
 	}
 	sort.Strings(hosts)
 	var values []apiTriggerIdentity
-	if err := client.call(ctx, "trigger.get", map[string]any{"hostids": hosts, "filter": map[string]any{"flags": 0}, "output": []string{"triggerid", "description", "expression", "recovery_expression", "templateid", "status"}, "selectFunctions": "extend", "selectItems": []string{"itemid", "hostid", "key_"}, "selectHosts": []string{"hostid"}}, &values); err != nil {
+	if err := getAPI(ctx, client, "trigger.get", map[string]any{"hostids": hosts, "filter": map[string]any{"flags": 0}, "output": []string{"triggerid", "description", "expression", "recovery_expression", "templateid", "status"}, "selectFunctions": "extend", "selectItems": []string{"itemid", "hostid", "key_"}, "selectHosts": []string{"hostid"}}, &values, func(row apiTriggerIdentity) string { return row.ID }); err != nil {
 		return err
 	}
 	seen := map[string]bool{}

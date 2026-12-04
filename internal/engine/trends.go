@@ -33,12 +33,12 @@ type hourlyTrend struct {
 func trendKey(id, hour int64, kind string) string {
 	return fmt.Sprintf("trend:%d:%s:%d", id, kind, hour)
 }
-func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample store.Sample, r *store.Result) error {
+func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample store.Sample, r *store.Result, pending map[string]string) error {
 	if item.Trends == "0" || sample.Type != "float" && sample.Type != "uint" {
 		return nil
 	}
 	key := trendKey(item.ID, sample.Clock/3600*3600, sample.Type)
-	raw, ok := r.State[key]
+	raw, ok := pending[key]
 	if !ok {
 		var err error
 		raw, err = e.readState(ctx, key)

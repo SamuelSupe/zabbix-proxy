@@ -1,17 +1,32 @@
 (function () {
     var bridge = this.__zbx_call;
     delete this.__zbx_call;
+    var encode = Duktape.enc, decode = Duktape.dec;
     delete this.Duktape;
     function call(op, args) {
         var input = JSON.stringify({op: op, args: args}).replace(/[\u007f-\uffff]/g, function(c) {return '\\u' + ('0000' + c.charCodeAt(0).toString(16)).slice(-4);});
-        var response = JSON.parse(bridge(input));
+        var reply = bridge(input);
+        var response = JSON.parse(typeof reply === 'string' ? reply : reply[0]);
         if (response.error) {throw new Error(response.error);}
+        if (typeof reply !== 'string') {response.value.body = reply[1];}
         return response.value;
     }
     function binary(data) {
         if (typeof data === 'string') {return data;}
         if (data instanceof ArrayBuffer) {data = new Uint8Array(data);}
-        if (data && typeof data.length === 'number') {return Array.prototype.slice.call(data);}
+        if (data instanceof Uint8Array) {return [encode('base64', data)];}
+        if (data && typeof data.length === 'number') {
+            var bytes = new Uint8Array(Math.floor(Math.max(0, data.length || 0)));
+            for (var i = 0; i < bytes.length; i++) {
+                var value = data[i];
+                if (value === undefined || value === null || (typeof value === 'number' && !isFinite(value))) {continue;}
+                if (typeof value !== 'number' || value < 0 || value > 255 || Math.floor(value) !== value) {
+                    throw new TypeError('invalid binary byte');
+                }
+                bytes[i] = value;
+            }
+            return [encode('base64', bytes)];
+        }
         throw new TypeError('expected string or binary buffer');
     }
     this.Zabbix = {
@@ -24,7 +39,7 @@
         error: function(object) {Zabbix.log(2, JSON.stringify(object));}
     };
     this.btoa = function(data) {return call('btoa', [binary(data)]);};
-    this.atob = function(data) {return new Uint8Array(call('atob', [String(data)]));};
+    this.atob = function(data) {return new Uint8Array(decode('base64', call('atob', [String(data)])));};
     this.md5 = function(data) {return call('md5', [binary(data)]);};
     this.sha256 = function(data) {return call('sha256', [binary(data)]);};
     this.hmac = function(type, key, data) {return call('hmac', [type, binary(key), binary(data)]);};

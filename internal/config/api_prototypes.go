@@ -187,7 +187,7 @@ func readAPIItemPrototypes(ctx context.Context, client *apiClient, rules []strin
 	var values []apiItemPrototype
 	query := apiPrototypeQuery(client.version, rules, "itemid key_ templateid master_itemid interfaceid valuemapid name type status discover value_type delay timeout history trends units params snmp_oid logtimefmt")
 	query["selectPreprocessing"], query["selectTags"] = "extend", "extend"
-	if err := client.call(ctx, "itemprototype.get", query, &values); err != nil {
+	if err := getAPI(ctx, client, "itemprototype.get", query, &values); err != nil {
 		return err
 	}
 	keys := map[string]string{}
@@ -376,7 +376,7 @@ func readAPITriggerPrototypes(ctx context.Context, client *apiClient, idToHost m
 	query := apiPrototypeQuery(client.version, rules, "triggerid templateid description expression recovery_expression status discover type priority event_name recovery_mode correlation_mode correlation_tag manual_close")
 	query["selectFunctions"], query["selectItems"] = "extend", []string{"itemid", "hostid", "key_"}
 	query["selectTags"], query["selectDependencies"] = "extend", []string{"triggerid"}
-	if err := client.call(ctx, "triggerprototype.get", query, &values); err != nil {
+	if err := getAPI(ctx, client, "triggerprototype.get", query, &values); err != nil {
 		return err
 	}
 	refs := map[string]string{}
@@ -423,7 +423,7 @@ func readAPITriggerPrototypes(ctx context.Context, client *apiClient, idToHost m
 		var dependencies []apiTriggerIdentity
 		query := map[string]any{"triggerids": ids, "output": strings.Fields("triggerid description expression recovery_expression"),
 			"selectFunctions": "extend", "selectItems": strings.Fields("itemid hostid key_")}
-		if err := client.call(ctx, "trigger.get", query, &dependencies); err != nil {
+		if err := getAPI(ctx, client, "trigger.get", query, &dependencies); err != nil {
 			return err
 		}
 		for _, dep := range dependencies {

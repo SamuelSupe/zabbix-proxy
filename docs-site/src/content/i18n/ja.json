@@ -1,0 +1,16 @@
+{
+  "search.label": "ドキュメントを検索",
+  "expressiveCode.copyButtonTooltip": "クリップボードにコピー",
+  "expressiveCode.copyButtonCopied": "コピーしました",
+  "pagefind.clear_search": "クリア",
+  "pagefind.load_more": "さらに表示",
+  "pagefind.search_label": "ページを検索",
+  "pagefind.filters_label": "フィルター",
+  "pagefind.zero_results": "「[SEARCH_TERM]」に一致する結果はありません",
+  "pagefind.many_results": "「[SEARCH_TERM]」の検索結果は [COUNT] 件です",
+  "pagefind.one_result": "「[SEARCH_TERM]」の検索結果は [COUNT] 件です",
+  "pagefind.alt_search": "「[SEARCH_TERM]」に一致する結果がないため、「[DIFFERENT_TERM]」の結果を表示します",
+  "pagefind.search_suggestion": "「[SEARCH_TERM]」に一致する結果はありません。次の語句を試してください",
+  "pagefind.searching": "「[SEARCH_TERM]」を検索中…",
+  "heading.anchorLabel": "「{{title}}」セクションへのリンク"
+}

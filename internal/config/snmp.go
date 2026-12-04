@@ -106,7 +106,7 @@ func ExpandSNMP(h *Host, base string) error {
 			return fmt.Errorf("SNMP interface id must be nonempty and unique")
 		}
 		seen[s.ID] = true
-		for _, p := range []*string{&s.Address, &s.Community, &s.SecurityName, &s.SecurityLevel, &s.AuthProtocol, &s.AuthPassphrase, &s.PrivProtocol, &s.PrivPassphrase, &s.ContextName, &s.CommunityFile, &s.AuthPassphraseFile, &s.PrivPassphraseFile} {
+		for _, p := range []*string{&s.Community, &s.SecurityName, &s.SecurityLevel, &s.AuthProtocol, &s.AuthPassphrase, &s.PrivProtocol, &s.PrivPassphrase, &s.ContextName, &s.CommunityFile, &s.AuthPassphraseFile, &s.PrivPassphraseFile} {
 			v, e := ExpandProfile(*p, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 			if e != nil {
 				return fmt.Errorf("SNMP interface %s: unresolved macro", s.ID)
@@ -116,11 +116,34 @@ func ExpandSNMP(h *Host, base string) error {
 		for _, p := range []*string{&s.CommunityFile, &s.AuthPassphraseFile, &s.PrivPassphraseFile} {
 			resolve(base, p)
 		}
-		if _, port, e := net.SplitHostPort(s.Address); e != nil {
-			return fmt.Errorf("SNMP interface %s requires host:port", s.ID)
-		} else if n, e := strconv.Atoi(port); e != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("SNMP interface %s: invalid port", s.ID)
+		name, port, err := net.SplitHostPort(s.Address)
+		expand := func(value string) (string, error) {
+			return ExpandProfile(value, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 		}
+		if err != nil {
+			// Older declarations may supply the entire endpoint in one macro.
+			address, err := expand(s.Address)
+			if err != nil {
+				return fmt.Errorf("SNMP interface %s: unresolved address macro", s.ID)
+			}
+			name, port, err = net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("SNMP interface %s requires host:port", s.ID)
+			}
+		} else {
+			name, err = expand(name)
+			if err == nil {
+				port, err = expand(port)
+			}
+			if err != nil {
+				return fmt.Errorf("SNMP interface %s: unresolved address macro", s.ID)
+			}
+		}
+		n, err := strconv.Atoi(port)
+		if name == "" || strings.ContainsAny(name, "\x00\r\n") || err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("SNMP interface %s: invalid address or port", s.ID)
+		}
+		s.Address = net.JoinHostPort(name, port)
 		if err := interfaceMetadata(h, s.Address, &s.IP, &s.DNS, &s.UseIP); err != nil {
 			return fmt.Errorf("SNMP interface %s: %w", s.ID, err)
 		}

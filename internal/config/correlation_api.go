@@ -1,8 +1,11 @@
 package config
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
-func fetchCorrelations(base *Config, call func(string, any, any) error, version string) error {
+func fetchCorrelations(ctx context.Context, base *Config, client *apiClient) error {
 	var rows []struct {
 		ID          string                 `json:"correlationid"`
 		Name        string                 `json:"name"`
@@ -11,7 +14,7 @@ func fetchCorrelations(base *Config, call func(string, any, any) error, version 
 		Filter      CorrelationFilter      `json:"filter"`
 		Operations  []CorrelationOperation `json:"operations"`
 	}
-	if err := call("correlation.get", map[string]any{"output": "extend", "selectFilter": "extend", "selectOperations": "extend", "limit": 1001}, &rows); err != nil {
+	if err := client.call(ctx, "correlation.get", map[string]any{"output": "extend", "selectFilter": "extend", "selectOperations": "extend", "limit": 1001}, &rows); err != nil {
 		return err
 	}
 	if len(rows) > 1000 {
@@ -33,7 +36,7 @@ func fetchCorrelations(base *Config, call func(string, any, any) error, version 
 			ID   string `json:"groupid"`
 			Name string `json:"name"`
 		}
-		if err := call("hostgroup.get", map[string]any{"output": []string{"groupid", "name"}, "groupids": ids}, &groups); err != nil {
+		if err := getAPI(ctx, client, "hostgroup.get", map[string]any{"output": []string{"groupid", "name"}, "groupids": ids}, &groups); err != nil {
 			return err
 		}
 		for _, g := range groups {
@@ -60,7 +63,7 @@ func fetchCorrelations(base *Config, call func(string, any, any) error, version 
 		}
 		rule := Correlation{SourceID: r.ID, Name: r.Name, Description: r.Description, Status: r.Status, Filter: r.Filter, Operations: r.Operations, Meta: &Metadata{Fields: map[string][]Location{}}}
 		for _, f := range []string{"name", "source_id", "description", "status", "filter", "operations"} {
-			rule.Meta.Fields[f] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: version}, Path: "correlation.get." + r.ID + "." + f}}
+			rule.Meta.Fields[f] = []Location{{Source: Source{Kind: "api", Name: "zabbix_api", Version: client.version}, Path: "correlation.get." + r.ID + "." + f}}
 		}
 		base.Correlations = append(base.Correlations, rule)
 	}

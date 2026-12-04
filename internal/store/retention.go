@@ -66,104 +66,150 @@ func (b *pruneBatch) reserve(stringBytes int) error {
 	return nil
 }
 
-func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err error) {
-	t := &b.tx
-	var drops []int64
-	pinned := map[int64]bool{s.data.Revision: true}
-	for revision := range s.snapshotPins {
-		pinned[revision] = true
+type retentionSummary struct {
+	policies                                         map[int64]itemRetention
+	active, activeRules, retained, protectedItems    map[int64]bool
+	protectedHosts, protectedState, preprocessEpochs map[string]bool
+	drops                                            []int64
+}
+
+func summarizeRetention(revisions map[int64]json.RawMessage, current *config.Snapshot, activeRevision int64, pinned map[int64]bool) (retentionSummary, error) {
+	summary := retentionSummary{
+		policies: map[int64]itemRetention{}, active: map[int64]bool{}, activeRules: map[int64]bool{},
+		retained: map[int64]bool{}, protectedItems: map[int64]bool{}, protectedHosts: map[string]bool{},
+		protectedState: map[string]bool{}, preprocessEpochs: map[string]bool{},
 	}
-	for _, revision := range s.inboxRevisions {
-		pinned[revision] = true
-	}
-	policies := map[int64]itemRetention{}
-	maps.Copy(policies, s.data.RetiredRetention)
-	active := map[int64]bool{}
-	activeRules := map[int64]bool{}
-	retained := map[int64]bool{}
-	protectedItems := map[int64]bool{}
-	protectedHosts := map[string]bool{}
-	protectedState := map[string]bool{}
-	preprocessEpochs := map[string]bool{}
-	oldestRevision, oldestInput := s.data.Revision, s.data.NextInput+1
-	for revision := range pinned {
-		oldestRevision = min(oldestRevision, revision)
-	}
-	for input := range s.data.Inbox {
-		oldestInput = min(oldestInput, input)
-	}
-	for revision := range s.data.Snapshots {
-		var snap *config.Snapshot
-		var err error
-		if revision == s.data.Revision {
-			snap, err = s.activeView()
-		} else {
-			snap, err = s.snapshot(revision)
-		}
-		if err != nil {
-			return false, err
+	for revision, raw := range revisions {
+		snap := current
+		if revision != activeRevision || snap == nil {
+			var err error
+			snap, err = decodeSnapshot(raw)
+			if err != nil {
+				return retentionSummary{}, err
+			}
 		}
 		for _, host := range snap.Hosts {
 			if pinned[revision] {
 				identity := config.HostIdentity(host)
-				protectedHosts[identity] = true
+				summary.protectedHosts[identity] = true
 				if host.DiscoveryParent != 0 {
-					protectedState[lostHost(identity)] = true
+					summary.protectedState[lostHost(identity)] = true
 				}
 				interfaces := host.AgentInterfaces
 				if len(interfaces) == 0 {
 					interfaces = []config.AgentInterface{{Address: host.Address}}
 				}
 				for _, a := range interfaces {
-					protectedState[passiveKey(host, a, passiveEpoch(snap, host, a))] = true
+					summary.protectedState[passiveKey(host, a, passiveEpoch(snap, host, a))] = true
 				}
 				for _, a := range host.SNMPInterfaces {
 					epoch := snmpEpoch(snap, host, a)
-					protectedState[snmpStateKey(host, a, epoch)] = true
+					summary.protectedState[snmpStateKey(host, a, epoch)] = true
 					if epoch == 0 {
-						protectedState[SNMPAvailabilityKey(identity, a.ID)] = true
+						summary.protectedState[SNMPAvailabilityKey(identity, a.ID)] = true
 					}
 				}
-				protectedState["hostobject:schedule:"+host.Name] = true
-				protectedState["hostobject:queued:"+host.Name] = true
+				summary.protectedState["hostobject:schedule:"+host.Name] = true
+				summary.protectedState["hostobject:queued:"+host.Name] = true
 				for field, epoch := range snap.InventoryEpochs[host.Name] {
-					protectedState[InventoryStateKey(identity, field, epoch)] = true
+					summary.protectedState[InventoryStateKey(identity, field, epoch)] = true
 				}
 				for _, trigger := range host.Triggers {
 					if trigger.DiscoveryParent != 0 {
-						protectedState[lostTrigger(identity, trigger.ID)] = true
+						summary.protectedState[lostTrigger(identity, trigger.ID)] = true
 					}
-					protectedState[TrendEvaluationKey(identity, trigger, host.Timezone)] = true
+					summary.protectedState[TrendEvaluationKey(identity, trigger, host.Timezone)] = true
 				}
 			}
 			for _, item := range host.Items {
 				if pinned[revision] {
-					protectedItems[item.ID] = true
+					summary.protectedItems[item.ID] = true
 					if item.DiscoveryParent != 0 {
-						protectedState[lostItem(item.ID)] = true
+						summary.protectedState[lostItem(item.ID)] = true
 					}
-					preprocessEpochs[fmt.Sprintf("%d:%d", item.ID, snap.PreprocessingEpochs[item.ID])] = true
+					summary.preprocessEpochs[fmt.Sprintf("%d:%d", item.ID, snap.PreprocessingEpochs[item.ID])] = true
 					if item.InventoryLink != "" {
-						protectedState[InventoryStateKey(config.HostIdentity(host), item.InventoryLink, snap.InventoryEpochs[host.Name][item.InventoryLink])] = true
+						summary.protectedState[InventoryStateKey(config.HostIdentity(host), item.InventoryLink, snap.InventoryEpochs[host.Name][item.InventoryLink])] = true
 					}
 				}
-				if revision == s.data.Revision {
-					active[item.ID] = true
+				if revision == activeRevision {
+					summary.active[item.ID] = true
 					if item.Discovery != nil {
-						activeRules[item.ID] = true
+						summary.activeRules[item.ID] = true
 					}
 				} else if pinned[revision] {
 					// Old work may create history or trends before releasing its pin.
-					retained[item.ID] = true
+					summary.retained[item.ID] = true
 				}
-				if policies[item.ID].Revision < revision {
-					policies[item.ID] = itemRetention{revision, item.History, item.Trends}
+				if summary.policies[item.ID].Revision < revision {
+					summary.policies[item.ID] = itemRetention{revision, item.History, item.Trends}
 				}
 			}
 		}
 		if !pinned[revision] {
-			drops = append(drops, revision)
+			summary.drops = append(summary.drops, revision)
 		}
+	}
+	return summary, nil
+}
+
+func (s *Store) retentionView(ctx context.Context) (retentionSummary, int64, error) {
+	for {
+		revision := s.data.Revision
+		pinned := map[int64]bool{revision: true}
+		for rev := range s.snapshotPins {
+			pinned[rev] = true
+		}
+		for rev := range s.queuedRevisions {
+			pinned[rev] = true
+		}
+		current, _ := s.activeView()
+		revisions := maps.Clone(s.data.Snapshots)
+		s.mu.Unlock()
+		summary, err := summarizeRetention(revisions, current, revision, pinned)
+		s.mu.Lock()
+		if readyErr := s.ready(ctx); readyErr != nil {
+			return retentionSummary{}, 0, readyErr
+		}
+		if revision != s.data.Revision || len(revisions) != len(s.data.Snapshots) {
+			continue
+		}
+		// A pin acquired during decoding must protect its policies and state.
+		// A released pin can safely retain its data until the next pass.
+		newPin := false
+		for rev := range s.snapshotPins {
+			newPin = newPin || !pinned[rev]
+		}
+		for rev := range s.queuedRevisions {
+			newPin = newPin || !pinned[rev]
+		}
+		if newPin {
+			continue
+		}
+		oldest := revision
+		for rev := range pinned {
+			oldest = min(oldest, rev)
+		}
+		return summary, oldest, err
+	}
+}
+
+func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
+	summary, oldestRevision, err := s.retentionView(b.ctx)
+	if err != nil {
+		return false, err
+	}
+	t := &b.tx
+	policies := summary.policies
+	for id, policy := range s.data.RetiredRetention {
+		if policies[id].Revision < policy.Revision {
+			policies[id] = policy
+		}
+	}
+	retained := summary.retained
+	oldestInput := s.data.NextInput + 1
+	for input := range s.data.Inbox {
+		oldestInput = min(oldestInput, input)
 	}
 	// Keep the last configured policy of retired items that still own history
 	// or trends. A pending sample can create either before its pin is released.
@@ -213,9 +259,9 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		case strings.HasPrefix(key, "preprocess:"):
 			id, tail, _ := strings.Cut(strings.TrimPrefix(key, "preprocess:"), ":")
 			epoch, _, _ := strings.Cut(tail, ":")
-			return !preprocessEpochs[id+":"+epoch]
+			return !summary.preprocessEpochs[id+":"+epoch]
 		case availabilityKey(key), strings.HasPrefix(key, "lld:lost:"), strings.HasPrefix(key, "inventory:"), strings.HasPrefix(key, "trendeval:"), strings.HasPrefix(key, "hostobject:schedule:"), strings.HasPrefix(key, "hostobject:queued:"):
-			return !protectedState[key]
+			return !summary.protectedState[key]
 		case strings.HasPrefix(key, "manual:queued:"):
 			id, err := strconv.ParseInt(raw, 10, 64)
 			_, pending := s.data.Inbox[id]
@@ -227,18 +273,18 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 			return err == nil && id < oldestInput && retiredAt <= oldestRevision
 		case strings.HasPrefix(key, "snmp:usm-clock:"):
 			var clock struct{ Host string }
-			return json.Unmarshal([]byte(raw), &clock) == nil && clock.Host != "" && !protectedHosts[clock.Host]
+			return json.Unmarshal([]byte(raw), &clock) == nil && clock.Host != "" && !summary.protectedHosts[clock.Host]
 		case strings.HasPrefix(key, snmpObjectReceiptPrefix):
 			stamp, err := strconv.ParseInt(raw, 10, 64)
 			return err == nil && stamp < objectCutoff
 		case strings.HasPrefix(key, discoveryLastCheckPrefix):
 			rule, err := strconv.ParseInt(strings.TrimPrefix(key, discoveryLastCheckPrefix), 10, 64)
-			return err == nil && !activeRules[rule]
+			return err == nil && !summary.activeRules[rule]
 		}
 		for _, prefix := range []string{"item:", "hostobject:sample:", "calculated:queued:", "calculated:schedule:"} {
 			if rawID, ok := strings.CutPrefix(key, prefix); ok {
 				id, err := strconv.ParseInt(rawID, 10, 64)
-				return err == nil && !protectedItems[id]
+				return err == nil && !summary.protectedItems[id]
 			}
 		}
 		return false
@@ -278,7 +324,7 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		}
 	}
 	for id := range retained {
-		if policy := policies[id]; !active[id] && policy.Revision != 0 && s.data.RetiredRetention[id] != policy {
+		if policy := policies[id]; !summary.active[id] && policy.Revision != 0 && s.data.RetiredRetention[id] != policy {
 			if err := b.reserve(len(policy.History) + len(policy.Trends)); err != nil {
 				return false, err
 			}
@@ -286,7 +332,7 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		}
 	}
 	for id := range s.data.RetiredRetention {
-		if active[id] || !retained[id] {
+		if summary.active[id] || !retained[id] {
 			if err := b.reserve(0); err != nil {
 				return false, err
 			}
@@ -294,7 +340,7 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		}
 	}
 	for id := range s.data.Seen {
-		if !protectedItems[id] {
+		if !summary.protectedItems[id] {
 			if err := b.reserve(0); err != nil {
 				return false, err
 			}
@@ -302,7 +348,7 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		}
 	}
 	for key, id := range s.data.Identity {
-		if !protectedItems[id] && !retained[id] {
+		if !summary.protectedItems[id] && !retained[id] {
 			if err := b.reserve(len(key)); err != nil {
 				return false, err
 			}
@@ -310,7 +356,7 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		}
 	}
 	for id := range s.data.Cursors {
-		if !protectedItems[id] {
+		if !summary.protectedItems[id] {
 			if err := b.reserve(0); err != nil {
 				return false, err
 			}
@@ -318,18 +364,18 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (dropped bool, err erro
 		}
 	}
 	for host := range s.data.Hosts {
-		if !protectedHosts[host] {
+		if !summary.protectedHosts[host] {
 			if err := b.reserve(len(host)); err != nil {
 				return false, err
 			}
 			t.Hosts[host] = nil
 		}
 	}
-	for _, rev := range drops {
+	for _, rev := range summary.drops {
 		if err := b.reserve(0); err != nil {
 			return false, err
 		}
 		t.DropSnapshots = append(t.DropSnapshots, rev)
 	}
-	return len(drops) > 0, b.flush()
+	return len(summary.drops) > 0, b.flush()
 }

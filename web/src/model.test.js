@@ -80,3 +80,32 @@ test('editing a multi-valued tag preserves untouched imported tags and future in
  assert.deepEqual(patch,{host:'h',tags:{role:['a','c']}});
  assert.deepEqual(initial.tags.role,['a','b']);
 });
+
+test('console language survives reload and keeps diagnostic details and field values intact', async () => {
+ const {currentLanguage, preferredLanguage, selectLanguage, diagnostic, msg} = await import('./i18n.js');
+ const previous = currentLanguage();
+ let stored = 'unsupported';
+ const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+ Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {
+  getItem: () => stored,
+  setItem: (_key, value) => { stored = value; }
+ }});
+ try {
+  assert.equal(preferredLanguage(), 'en');
+  selectLanguage('ja');
+  assert.equal(preferredLanguage(), 'ja');
+  assert.equal(msg('显示 {0} / {1}', 2, 7), '7 件中 2 件を表示');
+  const name = 'prod-ホスト-{0}';
+  assert.equal(msg('主机 · {0}', name), 'ホスト · ' + name);
+  assert.equal(diagnostic('配置目录不可写，无法预览或发布: ' + name),
+   '設定ディレクトリに書き込めないため、プレビューと適用ができません：' + name);
+  selectLanguage('zh-CN');
+  assert.equal(diagnostic('管理员令牌不正确'), '管理员令牌不正确');
+  selectLanguage('en');
+  assert.equal(diagnostic('管理员令牌不正确'), 'Incorrect administrator token.');
+ } finally {
+  selectLanguage(previous);
+  if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+  else delete globalThis.localStorage;
+ }
+});

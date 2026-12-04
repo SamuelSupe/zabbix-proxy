@@ -72,24 +72,35 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 	return payload, nil
 }
 
-// Grow only after filling the existing allocation. The last growth is
-// clamped to the declared length, including for compressed output.
+// A declared length only buys one bounded chunk until bytes arrive.
 func readPayload(r io.Reader, size int) ([]byte, error) {
-	const chunk = 64 << 10
-	b := make([]byte, min(chunk, size))
-	for offset := 0; offset < size; {
-		if offset == len(b) {
-			next := make([]byte, offset+min(size-offset, offset))
-			copy(next, b)
-			b = next
-		}
-		end := offset + min(len(b)-offset, chunk)
-		if _, err := io.ReadFull(r, b[offset:end]); err != nil {
+	const firstChunk = 64 << 10
+	first := make([]byte, min(firstChunk, size))
+	if _, err := io.ReadFull(r, first); err != nil {
+		return nil, err
+	}
+	if len(first) == size {
+		return first, nil
+	}
+	var storage [8][]byte
+	chunks := append(storage[:0], first)
+	nextSize := 2 * firstChunk
+	for remaining := size - len(first); remaining > 0; {
+		chunk := make([]byte, min(nextSize, remaining))
+		if _, err := io.ReadFull(r, chunk); err != nil {
 			return nil, err
 		}
-		offset = end
+		chunks = append(chunks, chunk)
+		remaining -= len(chunk)
+		nextSize = min(2*nextSize, 256<<10)
 	}
-	return b, nil
+	payload := make([]byte, size)
+	offset := 0
+	for i, chunk := range chunks {
+		offset += copy(payload[offset:], chunk)
+		chunks[i] = nil
+	}
+	return payload, nil
 }
 func Write(w io.Writer, b []byte, compressed bool) error {
 	var h [13]byte
