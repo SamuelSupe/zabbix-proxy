@@ -33,7 +33,14 @@ func expandMacroTextDepth(s string, resolve func(string) (string, bool, error), 
 	if depth > 16 {
 		return "", fmt.Errorf("macro context nesting exceeds 16 levels")
 	}
+	if strings.IndexByte(s, '{') < 0 {
+		if len(s) > maxMacroExpansionBytes {
+			return "", errMacroLimit
+		}
+		return s, nil
+	}
 	var out strings.Builder
+	out.Grow(len(s))
 	for len(s) > 0 {
 		start := strings.IndexByte(s, '{')
 		if start < 0 {

@@ -227,12 +227,58 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 	if len(r.ProblemEvents) == 0 || len(plan.correlations) == 0 {
 		return nil
 	}
-	keys := plan.correlationKeys
-	if !plan.correlationNeedsOld {
-		keys = nil
-		for key := range r.State {
-			if _, ok := plan.correlationTargets[key]; ok {
-				keys = append(keys, key)
+	var localAnswers, localStack [16]config.FilterTruth
+	answers, stack := localAnswers[:], localStack[:]
+	for _, rule := range plan.correlations {
+		if n := len(rule.Filter.Conditions); n > len(answers) {
+			answers = make([]config.FilterTruth, n)
+		}
+		if n := len(rule.postfix); n > len(stack) {
+			stack = make([]config.FilterTruth, n)
+		}
+	}
+	type ruleMatch struct {
+		rule  correlationRule
+		match config.FilterTruth
+	}
+	matched := make([][]ruleMatch, len(r.ProblemEvents))
+	anyMatch, needsOld := false, false
+	for ei, event := range r.ProblemEvents {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, rule := range plan.correlations {
+			match, err := correlationMatch(rule, event.Trigger.Tags, event.Groups, nil, true, false, answers, stack)
+			if err != nil {
+				return err
+			}
+			if match == config.FilterFalse {
+				continue
+			}
+			anyMatch = true
+			if match == config.FilterUnknown || rule.closeOld {
+				needsOld = true
+			}
+			matched[ei] = append(matched[ei], ruleMatch{rule: rule, match: match})
+		}
+	}
+	if !anyMatch {
+		return nil
+	}
+	var keys []string
+	if needsOld && plan.correlationNeedsOld {
+		keys = plan.correlationKeys
+	} else {
+		seenKeys := make(map[string]bool, len(r.ProblemEvents))
+		for ei, event := range r.ProblemEvents {
+			if len(matched[ei]) == 0 {
+				continue
+			}
+			currentHost := plan.lookup.hosts[event.Host]
+			currentKey := "trigger:" + config.HostIdentity(*currentHost) + ":" + event.Trigger.ID
+			if _, ok := plan.correlationTargets[currentKey]; ok && !seenKeys[currentKey] {
+				seenKeys[currentKey] = true
+				keys = append(keys, currentKey)
 			}
 		}
 	}
@@ -327,37 +373,29 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 		prior candidate
 	}
 	var pending []closure
-	var localAnswers, localStack [16]config.FilterTruth
-	answers, stack := localAnswers[:], localStack[:]
-	for _, rule := range plan.correlations {
-		if n := len(rule.Filter.Conditions); n > len(answers) {
-			answers = make([]config.FilterTruth, n)
-		}
-		if n := len(rule.postfix); n > len(stack) {
-			stack = make([]config.FilterTruth, n)
-		}
-	}
 	var oldRules []correlationRule
 	claimed := map[string]bool{}
-	for _, event := range r.ProblemEvents {
+	for ei, event := range r.ProblemEvents {
+		if len(matched[ei]) == 0 {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		currentHost := plan.lookup.hosts[event.Host]
 		currentKey := "trigger:" + config.HostIdentity(*currentHost) + ":" + event.Trigger.ID
 		oldRules = oldRules[:0]
-		for _, rule := range plan.correlations {
+		for _, item := range matched[ei] {
+			rule, match := item.rule, item.match
 			if !rule.closeOld && closed[currentKey][event.Fault] {
 				continue
 			}
-			match, err := correlationMatch(rule, event.Trigger.Tags, event.Groups, nil, true, false, answers, stack)
-			if err != nil {
-				return err
-			}
-			if match == config.FilterFalse {
-				continue
-			}
 			if (match == config.FilterUnknown || rule.closeOld) && len(old) > 0 {
+				if match == config.FilterTrue && rule.closeNew {
+					if err := closeFault(rule, event, *currentHost, event.Trigger, event.Fault); err != nil {
+						return err
+					}
+				}
 				oldRules = append(oldRules, rule)
 				continue
 			}

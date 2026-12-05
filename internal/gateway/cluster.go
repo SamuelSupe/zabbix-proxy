@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -58,10 +59,11 @@ type clusterDomain struct {
 type clusterNode struct {
 	config     clusterConfig
 	proxies    []netip.Prefix
-	clients    map[string]*http.Client
-	walClients map[string]*http.Client
-	relaySlots chan struct{}
-	frameBytes atomic.Int64
+	clients       map[string]*http.Client
+	walClients    map[string]*http.Client
+	relaySlots    chan struct{}
+	relayReserved map[string]chan struct{}
+	frameBytes    atomic.Int64
 	local      map[string]*clusterDomain
 	agents     atomic.Pointer[agentDirectory]
 	control    func(*Gateway, string) (func(), error)
@@ -133,6 +135,9 @@ func readCluster(path string) (clusterConfig, []netip.Prefix, error) {
 		if err != nil || prefix.Bits() == 0 {
 			return c, nil, fmt.Errorf("proxy_from must contain explicit trusted CIDRs")
 		}
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
 		proxies = append(proxies, prefix)
 	}
 	return c, proxies, nil
@@ -163,7 +168,21 @@ func RunCluster(parent context.Context, path string, control func(*Gateway, stri
 	}
 	c := &clusterNode{config: cfg, proxies: proxies, local: map[string]*clusterDomain{}, clients: map[string]*http.Client{}, control: control}
 	c.walClients = make(map[string]*http.Client)
-	c.relaySlots = make(chan struct{}, cfg.Workers)
+	c.relayReserved = make(map[string]chan struct{})
+	localPrimaries := 0
+	for _, d := range cfg.Domains {
+		if cfg.Node == d.Primary {
+			localPrimaries++
+		}
+	}
+	if localPrimaries <= cfg.Workers {
+		for id, d := range cfg.Domains {
+			if cfg.Node == d.Primary {
+				c.relayReserved[id] = make(chan struct{}, 1)
+			}
+		}
+	}
+	c.relaySlots = make(chan struct{}, cfg.Workers-len(c.relayReserved))
 	for id := range cfg.Nodes {
 		tc := &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}, ServerName: id, MinVersion: tls.VersionTLS12}
 		c.clients[id] = peerClient(tc)
@@ -290,14 +309,13 @@ func (c *clusterNode) runDomain(ctx context.Context, id string, local *clusterDo
 	local.store.Store(st)
 	defer local.store.Store(nil)
 	if c.config.Node == d.Primary {
-		c.runPrimary(ctx, id, local, st)
-	} else {
-		<-ctx.Done()
+		return c.runPrimary(ctx, id, local, st)
 	}
+	<-ctx.Done()
 	return nil
 }
 
-func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterDomain, st *store.Store) {
+func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterDomain, st *store.Store) error {
 	// A replication interruption restarts the workers, but Zabbix resets the
 	// preprocessing baseline only when the primary process starts.
 	initialized := false
@@ -320,11 +338,16 @@ func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterD
 					local.active.Store(nil)
 					local.handlers.Unlock()
 					stop()
-					local.config = g.source.Load()
+					if src := g.source.Load(); src != nil {
+						local.config = src
+					}
 				}
 			}
 		}
 		if err != nil && ctx.Err() == nil {
+			if !errors.Is(err, store.ErrReplicaUnavailable) && !store.IsTransientReadError(err) {
+				return fmt.Errorf("domain %s primary failed: %w", id, err)
+			}
 			slog.Warn("domain primary unavailable", "domain", id, "error", err)
 		}
 		select {
@@ -332,6 +355,7 @@ func (c *clusterNode) runPrimary(ctx context.Context, id string, local *clusterD
 		case <-time.After(time.Second):
 		}
 	}
+	return nil
 }
 
 func (c *clusterNode) peer(r *http.Request) string {

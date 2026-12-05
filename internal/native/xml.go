@@ -8,6 +8,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 type xmlValue struct {
@@ -27,6 +28,9 @@ func XMLToJSON(value string) (string, error) {
 	if len(value) > 32<<20 {
 		return "", fmt.Errorf("XML exceeds 32 MiB")
 	}
+	if !utf8.ValidString(value) {
+		return "", fmt.Errorf("XML must be valid UTF-8")
+	}
 	decoder := xml.NewDecoder(strings.NewReader(value))
 	var root *xmlValue
 	var stack []*xmlValue
@@ -45,7 +49,8 @@ func XMLToJSON(value string) (string, error) {
 		switch token := token.(type) {
 		case xml.StartElement:
 			nodes++
-			if nodes > 100000 || len(stack) >= 128 {
+			tokens += len(token.Attr)
+			if nodes > 100000 || len(stack) >= 128 || tokens >= 500000 {
 				return "", fmt.Errorf("XML complexity limit exceeded")
 			}
 			node := &xmlValue{Name: xmlName(token.Name), Attributes: map[string]string{}}
@@ -70,6 +75,14 @@ func XMLToJSON(value string) (string, error) {
 		case xml.CharData:
 			if len(stack) > 0 {
 				stack[len(stack)-1].Text.Write(token)
+			}
+		case xml.ProcInst:
+			if strings.EqualFold(token.Target, "xml") {
+				if enc := xmlDeclaredEncoding(string(token.Inst)); enc != "" &&
+					!strings.EqualFold(enc, "utf-8") && !strings.EqualFold(enc, "utf8") &&
+					!strings.EqualFold(enc, "us-ascii") && !strings.EqualFold(enc, "ascii") {
+					return "", fmt.Errorf("unsupported XML encoding %q", enc)
+				}
 			}
 		case xml.Directive:
 			return "", fmt.Errorf("XML directives are not supported")
@@ -145,7 +158,7 @@ func JSONToXML(value string) (string, error) {
 	if decoder.Decode(new(any)) != io.EOF || len(document) != 1 {
 		return "", fmt.Errorf("XML conversion requires one root")
 	}
-	var out bytes.Buffer
+	out := limitedXMLBuffer{limit: 32 << 20}
 	encoder := xml.NewEncoder(&out)
 	nodes := 0
 	var write func(string, any, int) error
@@ -220,8 +233,64 @@ func JSONToXML(value string) (string, error) {
 	if err := encoder.Flush(); err != nil {
 		return "", err
 	}
-	if _, err := XPath(out.String(), "boolean(/*)"); err != nil {
+	if _, _, err := xpathDocument(out.buf.String(), "boolean(/*)", false); err != nil {
 		return "", err
 	}
-	return out.String(), nil
+	return out.buf.String(), nil
+}
+
+type limitedXMLBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedXMLBuffer) Write(p []byte) (int, error) {
+	if len(p) > l.limit-l.buf.Len() {
+		return 0, fmt.Errorf("XML exceeds 32 MiB")
+	}
+	return l.buf.Write(p)
+}
+
+func xmlDeclaredEncoding(inst string) string {
+	s := inst
+	for i := 0; i < len(s); {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		start := i
+		for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_' || s[i] == '-') {
+			i++
+		}
+		name := s[start:i]
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		if i >= len(s) || s[i] != '=' {
+			if i == start {
+				i++
+			}
+			continue
+		}
+		i++
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		if i >= len(s) || (s[i] != '"' && s[i] != '\'') {
+			continue
+		}
+		quote := s[i]
+		i++
+		valStart := i
+		for i < len(s) && s[i] != quote {
+			i++
+		}
+		val := s[valStart:i]
+		if i < len(s) {
+			i++
+		}
+		if strings.EqualFold(name, "encoding") {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
 }

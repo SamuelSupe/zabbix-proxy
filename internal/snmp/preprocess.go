@@ -171,7 +171,10 @@ func formatValue(value, kind, format string) (string, error) {
 			}
 			return strings.ToValidUTF8(string(data), "?"), nil
 		case "2":
-			parts := strings.Split(strings.TrimSpace(value), " ")
+			parts := strings.Fields(value)
+			if len(parts) == 0 {
+				return "", fmt.Errorf("invalid hexadecimal MAC value")
+			}
 			for _, part := range parts {
 				if len(part) != 2 {
 					return "", fmt.Errorf("invalid hexadecimal MAC value")

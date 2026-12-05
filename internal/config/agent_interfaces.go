@@ -93,18 +93,26 @@ func expandAgentInterfaces(h *Host) error {
 func expandAgentAddress(address string, h Host) (string, error) {
 	name, port, err := net.SplitHostPort(address)
 	if err != nil {
-		return "", fmt.Errorf("Agent address requires host:port")
-	}
-	name, err = ExpandProfile(name, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
-	if err != nil {
-		return "", err
-	}
-	port, err = ExpandProfile(port, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
-	if err != nil {
-		return "", err
+		expanded, expandErr := ExpandProfile(address, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+		if expandErr != nil {
+			return "", expandErr
+		}
+		name, port, err = net.SplitHostPort(expanded)
+		if err != nil {
+			return "", fmt.Errorf("Agent address requires host:port")
+		}
+	} else {
+		name, err = ExpandProfile(name, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+		if err != nil {
+			return "", err
+		}
+		port, err = ExpandProfile(port, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+		if err != nil {
+			return "", err
+		}
 	}
 	n, err := strconv.Atoi(port)
-	if name == "" || strings.ContainsAny(name, "\x00\r\n") || err != nil || n < 1 || n > 65535 {
+	if name == "" || strings.ContainsAny(name, "\x00\r\n") || err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
 		return "", fmt.Errorf("invalid Agent address or port")
 	}
 	return net.JoinHostPort(name, port), nil

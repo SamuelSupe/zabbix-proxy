@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"slices"
 	"sort"
 	"zabbix-proxy/internal/config"
@@ -9,8 +10,10 @@ import (
 type admissionHost struct {
 	agent      config.Host
 	agentEpoch map[string]int64
+	agentKeys  map[string]string
 	snmp       map[int64]config.SNMPInterface
 	snmpEpoch  map[string]int64
+	snmpKeys   map[string]string
 	passive    map[int64]config.AgentInterface
 	items      map[int64]string
 	keys       map[string]int64
@@ -31,6 +34,14 @@ type pollAvailabilityKey struct {
 }
 
 func (s *Store) admission(revision int64) (*admissionVersion, error) {
+	return s.admissionWithMode(context.Background(), revision, true)
+}
+
+func (s *Store) admissionReadOnly(ctx context.Context, revision int64) (*admissionVersion, error) {
+	return s.admissionWithMode(ctx, revision, false)
+}
+
+func (s *Store) admissionWithMode(ctx context.Context, revision int64, holdWriteGate bool) (*admissionVersion, error) {
 	if revision == 0 {
 		revision = s.data.Revision
 	}
@@ -46,12 +57,26 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 		snap, err = s.activeView()
 	} else {
 		raw := s.data.Snapshots[revision]
-		err = s.outsideWriteLock(func() error {
+		if holdWriteGate {
+			err = s.outsideWriteLock(func() error {
+				snap, err = decodeSnapshot(raw)
+				return err
+			})
+		} else {
+			s.mu.Unlock()
 			snap, err = decodeSnapshot(raw)
-			return err
-		})
+			s.mu.Lock()
+			if readErr := s.readyRead(ctx); readErr != nil {
+				return nil, readErr
+			}
+		}
 		if _, exists := s.data.Snapshots[revision]; !exists {
 			return nil, ErrEmpty
+		}
+		if err == nil {
+			if view := s.admissions[revision]; view != nil {
+				return view, nil
+			}
 		}
 	}
 	if err != nil {
@@ -63,7 +88,7 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 			v.hosts[h.Name] = &admissionHost{agent: h}
 			continue
 		}
-		host := admissionHost{snmp: map[int64]config.SNMPInterface{}, snmpEpoch: map[string]int64{}, agent: h, agentEpoch: map[string]int64{}, passive: map[int64]config.AgentInterface{}, items: map[int64]string{}, keys: map[string]int64{}}
+		host := admissionHost{snmp: map[int64]config.SNMPInterface{}, snmpEpoch: map[string]int64{}, snmpKeys: map[string]string{}, agent: h, agentEpoch: map[string]int64{}, agentKeys: map[string]string{}, passive: map[int64]config.AgentInterface{}, items: map[int64]string{}, keys: map[string]int64{}}
 		for _, it := range h.Items {
 			if !config.Active(it.Enabled) {
 				continue
@@ -75,10 +100,15 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 					return nil, err
 				}
 				host.passive[it.ID] = a
-				host.agentEpoch[a.ID] = passiveEpoch(snap, h, a)
+				epoch := passiveEpoch(snap, h, a)
+				host.agentEpoch[a.ID] = epoch
 				slot := "agent\x00" + h.Name + "\x00" + a.ID
-				if _, exists := v.pollKeys[slot]; !exists {
-					v.pollKeys[slot] = pollAvailabilityKey{current: passiveKey(h, a, host.agentEpoch[a.ID]), state: PassiveAvailability{Available: 2}}
+				if existing, exists := v.pollKeys[slot]; !exists {
+					key := passiveKey(h, a, epoch)
+					host.agentKeys[a.ID] = key
+					v.pollKeys[slot] = pollAvailabilityKey{current: key, state: PassiveAvailability{Available: 2}}
+				} else {
+					host.agentKeys[a.ID] = existing.current
 				}
 			}
 			if it.Mode == "snmp" {
@@ -87,14 +117,19 @@ func (s *Store) admission(revision int64) (*admissionVersion, error) {
 					return nil, err
 				}
 				host.snmp[it.ID] = a
-				host.snmpEpoch[a.ID] = snmpEpoch(snap, h, a)
+				epoch := snmpEpoch(snap, h, a)
+				host.snmpEpoch[a.ID] = epoch
 				slot := "snmp\x00" + h.Name + "\x00" + a.ID
-				if _, exists := v.pollKeys[slot]; !exists {
-					key := pollAvailabilityKey{current: snmpStateKey(h, a, host.snmpEpoch[a.ID]), state: PassiveAvailability{Available: 2}}
-					if host.snmpEpoch[a.ID] == 0 {
+				if existing, exists := v.pollKeys[slot]; !exists {
+					stateKey := snmpStateKey(h, a, epoch)
+					host.snmpKeys[a.ID] = stateKey
+					key := pollAvailabilityKey{current: stateKey, state: PassiveAvailability{Available: 2}}
+					if epoch == 0 {
 						key.legacy = SNMPAvailabilityKey(config.HostIdentity(h), a.ID)
 					}
 					v.pollKeys[slot] = key
+				} else {
+					host.snmpKeys[a.ID] = existing.current
 				}
 			}
 
@@ -241,6 +276,12 @@ func (s *Store) rebuildIndexes() {
 	s.rebuildAgentSessions()
 	s.snmpReceipts = nil
 	s.nonTrendState = nil
+	s.calcSchedules = nil
+	s.calcQueued = nil
+	s.hostObjectSchedules = nil
+	s.hostObjectQueued = nil
+	s.triggerKeys = nil
+	s.retentionCache = nil
 	s.trendKeys = make(map[int64][]trendKey)
 	for k, v := range s.data.State {
 		s.indexState(k, "", &v, true)
@@ -315,10 +356,15 @@ func (s *Store) addHistory(item int64, ref historyRef) {
 	s.data.History[item] = rows
 }
 
-func (s *Store) outputIDs(category string) []int64 {
-	q := s.outboxOrder[category]
+func (s *Store) compactOutputIndex(q *outputIndex) {
 	if q == nil {
-		return nil
+		return
+	}
+	if q.pending == 0 && len(q.blocked) == 0 {
+		q.ids = nil
+		q.head = 0
+		q.stale = 0
+		return
 	}
 	for q.head < len(q.ids) {
 		if _, ok := s.data.Outbox[q.ids[q.head]]; ok {
@@ -331,7 +377,7 @@ func (s *Store) outputIDs(category string) []int64 {
 		q.ids = nil
 		q.head = 0
 		q.stale = 0
-		return nil
+		return
 	}
 	// Reserved or backed-off records can remain pending while later streams deliver.
 	// Compact those holes as well as the normal consumed prefix, keeping index memory
@@ -349,6 +395,17 @@ func (s *Store) outputIDs(category string) []int64 {
 	} else if q.head >= 4096 && q.head*2 >= len(q.ids) {
 		q.ids = append([]int64(nil), q.ids[q.head:]...)
 		q.head = 0
+	}
+}
+
+func (s *Store) outputIDs(category string) []int64 {
+	q := s.outboxOrder[category]
+	if q == nil {
+		return nil
+	}
+	s.compactOutputIndex(q)
+	if q.head >= len(q.ids) {
+		return nil
 	}
 	return q.ids[q.head:]
 }

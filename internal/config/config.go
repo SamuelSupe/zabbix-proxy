@@ -281,11 +281,13 @@ type Snapshot struct {
 
 func Active(p *bool) bool { return p == nil || *p }
 func Duration(s string) (time.Duration, error) {
-	if n, e := strconv.ParseInt(s, 10, 64); e == nil {
-		if n > math.MaxInt64/int64(time.Second) || n < math.MinInt64/int64(time.Second) {
-			return 0, fmt.Errorf("duration overflow")
+	if len(s) > 0 && s[len(s)-1] >= '0' && s[len(s)-1] <= '9' {
+		if n, e := strconv.ParseInt(s, 10, 64); e == nil {
+			if n > math.MaxInt64/int64(time.Second) || n < math.MinInt64/int64(time.Second) {
+				return 0, fmt.Errorf("duration overflow")
+			}
+			return time.Duration(n) * time.Second, nil
 		}
-		return time.Duration(n) * time.Second, nil
 	}
 	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "w") {
 		n, e := strconv.ParseFloat(s[:len(s)-1], 64)
@@ -380,7 +382,10 @@ func ReadReview(path string) (*Config, error) {
 		resolve(c.Base, &c.Hosts[i].PSKFile)
 		for j := range c.Hosts[i].SNMPInterfaces {
 			for _, p := range []*string{&c.Hosts[i].SNMPInterfaces[j].CommunityFile, &c.Hosts[i].SNMPInterfaces[j].AuthPassphraseFile, &c.Hosts[i].SNMPInterfaces[j].PrivPassphraseFile} {
-				resolve(c.Base, p)
+				// Leave macro-containing paths for post-expansion resolution in ExpandSNMP.
+				if !strings.Contains(*p, "{$") && !strings.Contains(*p, "{#") {
+					resolve(c.Base, p)
+				}
 			}
 		}
 	}
@@ -574,6 +579,7 @@ func (c *configPass) compile(withHash bool) (*Snapshot, error) {
 			}
 		}
 		keys := map[string]int{}
+		itemSources := map[string]string{}
 		inventoryLinks := map[string]string{}
 		items := []Item{}
 		for _, it := range h.Items {
@@ -581,6 +587,12 @@ func (c *configPass) compile(withHash bool) (*Snapshot, error) {
 				return nil, err
 			}
 			bindLocalItemMigrations(&it)
+			if it.SourceID != "" {
+				if prior, exists := itemSources[it.SourceID]; exists {
+					return nil, fmt.Errorf("host %s: duplicate item source_id %q (keys %s and %s)", h.Name, it.SourceID, prior, it.Key)
+				}
+				itemSources[it.SourceID] = it.Key
+			}
 			assignItemProfile(&it, h.SemanticsVersion)
 			it.OriginalKey = it.Key
 			if err := ExpandItem(&it, h.Macros, h.Name, h.MacroPriority); err != nil {
@@ -682,14 +694,8 @@ func (c *configPass) compile(withHash bool) (*Snapshot, error) {
 				return nil, err
 			}
 		}
-		for i := range h.Items {
-			if d := h.Items[i].Discovery; d != nil {
-				for j := range d.Triggers {
-					if err := ExpandTrigger(&d.Triggers[j], h); err != nil {
-						return nil, err
-					}
-				}
-			}
+		if err := expandDiscoveryTriggers(h.Items, h); err != nil {
+			return nil, err
 		}
 
 		sort.Slice(h.Items, func(i, j int) bool { return h.Items[i].Key < h.Items[j].Key })
@@ -725,6 +731,24 @@ func (c *configPass) compile(withHash bool) (*Snapshot, error) {
 }
 func (c *configPass) expandHost(h Host) (Host, error) {
 	return c.expandHostWithRegex(h, c.RegularExpressions, false)
+}
+
+func expandDiscoveryTriggers(items []Item, h Host) error {
+	for i := range items {
+		d := items[i].Discovery
+		if d == nil {
+			continue
+		}
+		for j := range d.Triggers {
+			if err := ExpandTrigger(&d.Triggers[j], h); err != nil {
+				return err
+			}
+		}
+		if err := expandDiscoveryTriggers(d.Prototypes, h); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *configPass) expandHostWithRegex(h Host, regex map[string][]RegularExpression, share bool) (Host, error) {

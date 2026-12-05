@@ -3,8 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -120,11 +120,23 @@ func (f itemFilter) test(x *expr, h config.Host, it config.Item) bool {
 	p := f.atoms[x.literal.u]
 	match := false
 	if p.group {
-		match = slices.Contains(h.Groups, p.name)
+		for _, g := range h.Groups {
+			if g == p.name || p.name != "" && strings.HasPrefix(g, p.name+"/") {
+				match = true
+				break
+			}
+		}
 	} else {
-		match = len(it.Tags[p.name]) > 0 && (!p.withValue || it.Tags.Has(p.name, p.value))
+		match = hasFilterTag(it.Tags, p) || hasFilterTag(h.Tags, p)
 	}
 	return match != p.negative
+}
+
+func hasFilterTag(tags config.Tags, p filterPredicate) bool {
+	if len(tags[p.name]) == 0 {
+		return false
+	}
+	return !p.withValue || tags.Has(p.name, p.value)
 }
 func (f itemFilter) matches(h config.Host, it config.Item) bool {
 	if !config.Active(h.Enabled) || !config.Active(it.Enabled) || f.host != "*" && h.Name != f.host {
@@ -186,7 +198,7 @@ func validateForeach(fn string, args []string, host string, profile string) (ite
 			return filter, fmt.Errorf("bucket_percentile requires percentage")
 		}
 		p, err := strconv.ParseFloat(args[2], 64)
-		if err != nil || p < 0 || p > 100 {
+		if err != nil || math.IsNaN(p) || p < 0 || p > 100 {
 			return filter, fmt.Errorf("invalid bucket percentile")
 		}
 	}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"cmp"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,20 @@ func availabilityKey(key string) bool {
 	return strings.HasPrefix(key, "agent:availability:") || strings.HasPrefix(key, "snmp:reachability:") || strings.HasPrefix(key, "snmp:availability:")
 }
 
+func availabilityScheduleChanged(old, next string) bool {
+	if old == next {
+		return false
+	}
+	if old == "" || next == "" || old[0] != '{' || next[0] != '{' {
+		return true
+	}
+	var a, b PassiveAvailability
+	if json.Unmarshal([]byte(old), &a) != nil || json.Unmarshal([]byte(next), &b) != nil {
+		return true
+	}
+	return a.Available != b.Available || a.ErrorsFrom != b.ErrorsFrom || a.DisableUntil != b.DisableUntil || a.ProbeItem != b.ProbeItem
+}
+
 // Only key membership matters for trend retention. Updating an hourly
 // accumulator leaves its position in the expiry index unchanged.
 func (s *Store) indexState(key string, old string, value *string, rebuilding bool) {
@@ -42,7 +57,76 @@ func (s *Store) indexState(key string, old string, value *string, rebuilding boo
 		return
 	}
 	if availabilityKey(key) {
-		s.availabilityVersion++
+		next := ""
+		if value != nil {
+			next = *value
+		}
+		if rebuilding || availabilityScheduleChanged(old, next) {
+			s.availabilityVersion++
+		}
+	}
+	if rawID, ok := strings.CutPrefix(key, "calculated:schedule:"); ok {
+		if id, err := strconv.ParseInt(rawID, 10, 64); err == nil {
+			if value == nil || *value == "" {
+				delete(s.calcSchedules, id)
+			} else {
+				if s.calcSchedules == nil {
+					s.calcSchedules = make(map[int64]calcScheduleEntry)
+				}
+				var parsed struct {
+					Next        int64
+					Fingerprint string
+				}
+				if json.Unmarshal([]byte(*value), &parsed) != nil {
+					s.calcSchedules[id] = calcScheduleEntry{invalid: true}
+				} else {
+					s.calcSchedules[id] = calcScheduleEntry{next: parsed.Next, fingerprint: parsed.Fingerprint}
+				}
+			}
+		}
+	} else if rawID, ok := strings.CutPrefix(key, "calculated:queued:"); ok {
+		if id, err := strconv.ParseInt(rawID, 10, 64); err == nil {
+			if value == nil || *value == "" {
+				delete(s.calcQueued, id)
+			} else {
+				if s.calcQueued == nil {
+					s.calcQueued = make(map[int64]struct{})
+				}
+				s.calcQueued[id] = struct{}{}
+			}
+		}
+	} else if host, ok := strings.CutPrefix(key, "hostobject:schedule:"); ok {
+		if value == nil || *value == "" {
+			delete(s.hostObjectSchedules, host)
+		} else {
+			if s.hostObjectSchedules == nil {
+				s.hostObjectSchedules = make(map[string]hostObjectScheduleEntry)
+			}
+			var parsed struct{ Next, Revision int64 }
+			if json.Unmarshal([]byte(*value), &parsed) != nil {
+				s.hostObjectSchedules[host] = hostObjectScheduleEntry{invalid: true}
+			} else {
+				s.hostObjectSchedules[host] = hostObjectScheduleEntry{next: parsed.Next, revision: parsed.Revision}
+			}
+		}
+	} else if host, ok := strings.CutPrefix(key, "hostobject:queued:"); ok {
+		if value == nil || *value == "" {
+			delete(s.hostObjectQueued, host)
+		} else {
+			if s.hostObjectQueued == nil {
+				s.hostObjectQueued = make(map[string]struct{})
+			}
+			s.hostObjectQueued[host] = struct{}{}
+		}
+	} else if strings.HasPrefix(key, "trigger:") && !strings.HasPrefix(key, "trigger:retired:") {
+		if value == nil || *value == "" {
+			delete(s.triggerKeys, key)
+		} else {
+			if s.triggerKeys == nil {
+				s.triggerKeys = make(map[string]struct{})
+			}
+			s.triggerKeys[key] = struct{}{}
+		}
 	}
 	if strings.HasPrefix(key, "snmp:receipt:") {
 		if value == nil {
@@ -127,7 +211,7 @@ func (s *Store) trimTrendPrefixes(state map[string]*string) {
 			delete(s.trendKeys, id)
 		} else {
 			live := rows[n:]
-			if n >= max(64, len(live)/4) {
+			if n >= max(64, len(live)/4) || cap(live) > 2*len(live) && cap(live)-len(live) > 256 {
 				live = slices.Clone(live)
 			}
 			s.trendKeys[id] = live

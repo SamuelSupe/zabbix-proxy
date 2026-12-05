@@ -167,8 +167,12 @@ func run() error {
 			}
 			preview = assessment.BuildPreview(next, base.Snapshot, base.Local, "baseline file")
 		} else {
-			if c != nil {
-				if _, e := os.Stat(filepath.Join(c.StateDir, "checkpoint")); e == nil {
+			checkDir := dir
+			if checkDir == "" && c != nil {
+				checkDir = c.StateDir
+			}
+			if checkDir != "" {
+				if _, e := os.Stat(filepath.Join(checkDir, "checkpoint")); e == nil {
 					return fmt.Errorf("active baseline unavailable; start the service or use -against baseline.yaml")
 				}
 			}

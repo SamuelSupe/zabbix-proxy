@@ -55,7 +55,7 @@
         this._proxy = null; this._auth = 0; this._user = ''; this._password = ''; this._response = {status: 0, headers: {}};
     };
     var p = HttpRequest.prototype;
-    p.addHeader = function(value) {value = String(value); this._headerSize += value.length; if (this._headerSize > 131072) {throw new Error('HTTP headers exceed 128 KiB');} this._headers.push(value);};
+    p.addHeader = function(value) {value = String(value); if (this._headerSize + value.length > 131072) {throw new Error('HTTP headers exceed 128 KiB');} this._headerSize += value.length; this._headers.push(value);};
     p.clearHeader = function() {this._headers = []; this._headerSize = 0;};
     p.setProxy = function(proxy) {this._proxy = String(proxy);};
     p.setHttpAuth = function(mask, user, password) {this._auth = mask; this._user = user === undefined ? '' : String(user); this._password = password === undefined ? '' : String(password);};

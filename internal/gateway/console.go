@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 	"zabbix-proxy/internal/assessment"
@@ -61,7 +62,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if r.URL.Path == "/console/api/session" && r.Method == "DELETE" {
-		http.SetCookie(w, &http.Cookie{Name: consoleCookie, Path: "/console/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: consoleCookie, Path: "/console/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(g.Config.Console.Origin, "https://")})
 		consoleJSON(w, 200, map[string]bool{"authenticated": false})
 		return
 	}
@@ -183,10 +184,14 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 422, fmt.Errorf("尚未启用 Zabbix Server 同步"))
 			return
 		}
-		g.reloadMu.Lock()
-		defer g.reloadMu.Unlock()
+		beforeRev := g.ConfigurationStatus(ctx).ActiveRevision
+		unlock()
 		preview, _, previewErr := g.consolePreview(ctx, draft)
-		_, _ = g.recordStage(preview, previewErr)
+		g.reloadMu.Lock()
+		if g.ConfigurationStatus(ctx).ActiveRevision == beforeRev {
+			_, _ = g.recordStage(preview, previewErr)
+		}
+		g.reloadMu.Unlock()
 		if previewErr != nil && preview.Report.SchemaVersion == 0 {
 			consoleError(w, 422, previewErr)
 			return
@@ -248,6 +253,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		consoleJSON(w, 200, p)
 		return
 	case "POST /console/api/publish":
+		unlock()
 		p, publishErr := g.publishConsole(ctx, draft, request.PlanHash, request.ConfirmDataway)
 		if publishErr != nil {
 			consoleJSON(w, 409, map[string]any{"error": publishErr.Error(), "preview": p})
@@ -289,6 +295,10 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			err = fmt.Errorf("导出包含不支持的配置: %s", part.Diagnostics[0].Message)
 			break
 		}
+		if configHasSecretMacroMarker(part) {
+			err = fmt.Errorf("导入配置包含 Vault 或密文宏，必须通过服务端配置文件管理")
+			break
+		}
 		// Keep the original export and its field presence rather than serializing
 		// normalized objects, which would turn defaults into explicit overrides.
 		name := ".console-imports/" + assessment.Hash(request.Content) + ".yaml"
@@ -323,43 +333,68 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			if source.Name != request.Host {
 				continue
 			}
-			host, expandErr := candidate.Merged.ExpandHost(source)
+			redactedHost, expandErr := candidate.Merged.ExpandHostRedacted(source)
 			if expandErr != nil {
 				consoleError(w, 422, expandErr)
 				return
 			}
+			var secrets []string
 			if r.URL.Path == "/console/api/collect" {
 				if request.Item.Mode != "snmp" {
 					consoleError(w, 422, fmt.Errorf("仅支持 SNMP 只读采集测试"))
 					return
 				}
-				if err := config.ExpandSNMP(&host, candidate.Merged.Base); err != nil {
+				active, activeErr := g.Store.ActiveSnapshotView(ctx)
+				if activeErr != nil {
+					consoleError(w, 503, activeErr)
+					return
+				}
+				liveHost, liveErr := candidate.Merged.ExpandHostContext(ctx, source)
+				if liveErr != nil {
+					consoleError(w, 422, liveErr)
+					return
+				}
+				if err := config.ExpandSNMP(&liveHost, candidate.Merged.Base); err != nil {
 					consoleError(w, 422, err)
 					return
 				}
+				if err := g.validateExpandedSNMPFiles(active, liveHost); err != nil {
+					consoleError(w, 422, err)
+					return
+				}
+				secrets = collectConsoleHostSecrets(candidate.Merged, liveHost)
 				item := request.Item
 				if item.Timeout == "" {
 					item.Timeout = "3s"
 				}
-				if err := config.ExpandItem(&item, host.Macros, host.Name, host.MacroPriority); err != nil {
+				if err := config.ExpandItem(&item, redactedHost.Macros, redactedHost.Name, redactedHost.MacroPriority); err != nil {
+					consoleError(w, 422, scrubConsoleError(err, secrets))
+					return
+				}
+				targetIface, ifaceErr := config.SNMPForItem(liveHost, item)
+				if ifaceErr != nil {
+					consoleError(w, 422, scrubConsoleError(ifaceErr, secrets))
+					return
+				}
+				if err := allowConsoleSNMPTarget(active, targetIface); err != nil {
 					consoleError(w, 422, err)
 					return
 				}
 				probe, cancel := context.WithTimeout(ctx, 20*time.Second)
 				defer cancel()
-				result := snmp.Collect(probe, host, []config.Item{item}, 1<<20)[0]
+				result := snmp.Collect(probe, liveHost, []config.Item{item}, 1<<20)[0]
 				if result.Err != nil {
-					consoleError(w, 422, result.Err)
+					consoleError(w, 422, scrubConsoleError(result.Err, secrets))
 					return
 				}
-				request.Item = item
 				request.Samples = []engine.TestSample{{Value: result.Value, Clock: float64(time.Now().Unix())}}
 			}
-			results, testErr := engine.TestItem(native.WithoutScriptHTTP(ctx), host, request.Item, request.Samples)
+			results, testErr := engine.TestItem(native.WithoutScriptHTTP(ctx), redactedHost, request.Item, request.Samples)
 			if testErr != nil {
-				consoleError(w, 422, testErr)
+				consoleError(w, 422, scrubConsoleError(testErr, secrets))
 				return
 			}
+			scrubConsoleTestResults(results, secrets)
 			consoleJSON(w, 200, results)
 			return
 		}

@@ -1,6 +1,11 @@
 package config
 
-import "gopkg.in/yaml.v3"
+import (
+	"bytes"
+	"encoding/json"
+
+	"gopkg.in/yaml.v3"
+)
 
 type exportInterface struct {
 	Meta    *Metadata         `yaml:"-"`
@@ -43,6 +48,20 @@ func (s *exportSNMPDetails) UnmarshalYAML(n *yaml.Node) error {
 	*s = exportSNMPDetails(p)
 	s.Meta = m
 	return err
+}
+func (s *exportSNMPDetails) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		*s = exportSNMPDetails{}
+		return nil
+	}
+	type plain exportSNMPDetails
+	var p plain
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return err
+	}
+	*s = exportSNMPDetails(p)
+	return nil
 }
 func snmpInterfaceMeta(s exportInterface) *Metadata {
 	return endpointMetadata(mergeMeta(mappedMeta(s.Meta, map[string]string{"interface_ref": "id", "default": "main", "ip": "address", "dns": "address", "port": "address", "useip": "address"}), mappedMeta(s.Details.Meta, map[string]string{"securityname": "security_name", "securitylevel": "security_level", "authprotocol": "auth_protocol", "authpassphrase": "auth_passphrase", "privprotocol": "priv_protocol", "privpassphrase": "priv_passphrase", "contextname": "context_name", "bulk": "combined_requests"})), s.Meta)

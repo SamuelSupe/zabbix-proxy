@@ -4,10 +4,10 @@
 
 ## 下载并安装
 
-在 [GitHub 发布页](https://github.com/SamuelSupe/zabbix-proxy/releases) 下载对应架构的 `.tar.gz` 和同版本 `SHA256SUMS`。`uname -m` 显示 `aarch64` 时选择 `arm64`，显示 `x86_64` 时选择 `amd64`。以下命令以 `v1.0.0` 为例，在下载目录执行。
+在 [GitHub 发布页](https://github.com/SamuelSupe/zabbix-proxy/releases) 下载对应架构的 `.tar.gz` 和同版本 `SHA256SUMS`。`uname -m` 显示 `aarch64` 时选择 `arm64`，显示 `x86_64` 时选择 `amd64`。以下命令以 `v1.0.1` 为例，在下载目录执行。
 
 ```sh
-version=v1.0.0
+version=v1.0.1
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -61,6 +61,8 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 
 ## 升级与回退
 
+1.0.1 可能写入 1.0.0 无法读取的合并历史检查点帧。回退时请恢复升级前停服备份中的完整状态和旧二进制。
+
 1. 校验新包，记录当前 `zabbix-proxy version`，停止服务 `sudo systemctl stop zabbix-proxy`。
 2. 备份完整的 `state_dir`、`/etc/zabbix-proxy` 和旧二进制。若启用了控制台，同时保存配置引用的导入、私有凭据和发布文件。
 3. 安装新二进制。使用环境变量、文件或 Vault 外部宏时，先按 [状态加密与离线迁移](storage.md#状态加密与离线迁移) 配置状态密钥并迁移已有状态。同步主备在同一窗口升级并使用同一把状态密钥。单元有变化时更新单元并执行 `sudo systemctl daemon-reload`。用服务账号运行 `check-config`，启动服务并检查 `/readyz`、`status` 和 DataWay 数据。
@@ -68,4 +70,4 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 
 ## 从源码构建发布包
 
-在已提交的源代码版本中运行 `make release VERSION=v1.0.0`。构建机需要支持两种 Linux 平台的 Docker、Git 和 `shasum`。Docker 分别运行 `linux/arm64` 和 `linux/amd64` 构建环境。两套归档和 `SHA256SUMS` 生成在 `dist/release/v1.0.0/`。`zabbix-proxy version` 会显示版本、平台和构建所用的提交。
+在已提交的源代码版本中运行 `make release VERSION=v1.0.1`。构建机需要支持两种 Linux 平台的 Docker、Git 和 `shasum`。Docker 分别运行 `linux/arm64` 和 `linux/amd64` 构建环境。两套安装归档、对应源码包和 `SHA256SUMS` 生成在 `dist/release/v1.0.1/`。`zabbix-proxy version` 会显示版本、平台和构建所用的提交。

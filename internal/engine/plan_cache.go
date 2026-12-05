@@ -19,6 +19,12 @@ type compiledVersion struct {
 
 // The front of the small fixed cache is the most recently used revision.
 func (e *Engine) cached(revision int64, hash string, private bool, attach *config.Snapshot) (compiledVersion, bool) {
+	if hot := e.hotVersion.Load(); hot != nil && hot.plan != nil && hot.revision == revision &&
+		((!private && hot.hash == hash) || (private && hot.snapshot != nil)) {
+		if hot.snapshot != nil || attach == nil {
+			return *hot, true
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for i, v := range e.versions {
@@ -28,6 +34,8 @@ func (e *Engine) cached(revision int64, hash string, private bool, attach *confi
 			}
 			copy(e.versions[1:i+1], e.versions[:i])
 			e.versions[0] = v
+			hotCopy := v
+			e.hotVersion.Store(&hotCopy)
 			return v, true
 		}
 	}
@@ -74,6 +82,8 @@ func (e *Engine) buildVersion(s, detached *config.Snapshot) (compiledVersion, er
 	e.mu.Lock()
 	copy(e.versions[1:], e.versions[:len(e.versions)-1])
 	e.versions[0] = v
+	hotCopy := v
+	e.hotVersion.Store(&hotCopy)
 	versions, workers := e.versions, e.javascript
 	e.mu.Unlock()
 	if workers != [4]*native.JavaScriptRuntime{} {

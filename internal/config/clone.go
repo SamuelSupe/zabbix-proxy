@@ -211,6 +211,40 @@ func runtimeHostCloner() hostClone {
 	}}
 }
 
+func hasHostPrototypes(d *Discovery) bool {
+	if d == nil {
+		return false
+	}
+	if len(d.Hosts) > 0 {
+		return true
+	}
+	for i := range d.Prototypes {
+		if hasHostPrototypes(d.Prototypes[i].Discovery) {
+			return true
+		}
+	}
+	return false
+}
+
+// CloneItem detaches an item definition (including nested discovery prototypes)
+// without re-running snapshot validation.
+func CloneItem(it Item) Item {
+	if hasHostPrototypes(it.Discovery) {
+		return runtimeHostCloner().item(it)
+	}
+	return hostClone{}.item(it)
+}
+
+// CloneTrigger detaches a trigger definition without re-running snapshot validation.
+func CloneTrigger(t Trigger) Trigger {
+	return hostClone{}.trigger(t)
+}
+
+// CloneHost detaches a host definition without re-running snapshot validation.
+func CloneHost(h Host) Host {
+	return runtimeHostCloner().host(h)
+}
+
 func cloneSnapshot(s Snapshot) Snapshot {
 	runtime := runtimeHostCloner()
 	s.preparedProjection = nil

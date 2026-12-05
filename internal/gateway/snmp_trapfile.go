@@ -88,6 +88,8 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 	var buffer []byte
 	var scan trapHeaderScan
 	var offset int64
+	var fileIndexSnap *config.Snapshot
+	var fileIndex trapPeerIndex
 	var changed time.Time
 	var blocked, eof, truncated, draining bool
 	chunk := make([]byte, 65536)
@@ -186,6 +188,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			draining = n == len(chunk) && !eof
 		}
 		blocked = false
+		settled := time.Since(changed) >= time.Second
 		for len(buffer) > 0 {
 			if droppingLine {
 				n := bytes.IndexByte(buffer, '\n')
@@ -216,7 +219,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			end := 0
 			if len(headers) > 1 {
 				end = headers[1][0]
-			} else if (eof || truncated) && time.Since(changed) >= time.Second && buffer[len(buffer)-1] == '\n' {
+			} else if (eof || truncated) && settled && buffer[len(buffer)-1] == '\n' {
 				end = len(buffer)
 			}
 			if end == 0 {
@@ -242,9 +245,13 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			if err != nil {
 				return err
 			}
+			if fileIndexSnap != snapshot {
+				fileIndex = indexTrapPeers(snapshot)
+				fileIndexSnap = snapshot
+			}
 			// A just-published hostname must be resolved before committing this
 			// record's cursor. Retry off-pin while the background resolver works.
-			if peers.revision.Load() != snapshot.Revision {
+			if fileIndex.hasHostnames && peers.revision.Load() != snapshot.Revision {
 				release()
 				blocked = true
 				break
@@ -252,16 +259,13 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			now := time.Now()
 			receipt := fmt.Sprintf("file:%d:%d:%d:%d:%x", cursor.Device, cursor.Inode, cursor.Generation, offset, sha256.Sum256(buffer[:end]))
 			committed := true
-			for _, host := range snapshot.Hosts {
-				if !config.Active(host.Enabled) {
-					continue
-				}
+			routes := fileIndex.matchSource(source, peers)
+			for i := 0; i < len(routes); {
+				host := fileIndex.routes[routes[i]].host
 				var values []wire.Value
-				for _, iface := range host.SNMPInterfaces {
-					if !trapFilePeer(iface, source, &peers.addresses) {
-						continue
-					}
-					for _, item := range matchingTrapItems(host, iface.ID, message) {
+				for ; i < len(routes) && fileIndex.routes[routes[i]].host == host; i++ {
+					route := &fileIndex.routes[routes[i]]
+					for _, item := range route.matchItems(message) {
 						v := message
 						timestamp := int64(0)
 						if item.ValueType == "log" {
@@ -309,7 +313,7 @@ func (g *Gateway) readSNMPTrapFile(ctx context.Context, peers *trapPeerCache) er
 			scan = trapHeaderScan{}
 		}
 		if !blocked && (eof || truncated) && (rotated || truncated) {
-			if len(buffer) > 0 && time.Since(changed) >= time.Second {
+			if len(buffer) > 0 && settled {
 				// An incomplete old record cannot be joined to the new file.
 				slog.Warn("discarding incomplete SNMP trap at rotation", "path", path, "offset", offset, "bytes", len(buffer))
 				buffer = nil

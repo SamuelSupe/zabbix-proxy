@@ -61,6 +61,8 @@ The gateway commits admitted samples before acknowledging them. Delivery to Data
 
 ## Get started
 
+v1.0.1 improves state recovery, configuration previews, and collection and delivery under load. Before upgrading, take a cold backup of the full state directory. The rollback procedure and console trial requirements are in the [release notes](https://github.com/SamuelSupe/zabbix-proxy/releases/tag/v1.0.1).
+
 1. Download the Debian 12 `amd64` or `arm64` package and `SHA256SUMS` from the [release page](https://github.com/SamuelSupe/zabbix-proxy/releases/latest). Verify the archive and install the runtime dependencies using the [Linux deployment guide](docs-site/src/content/docs/deployment.md).
 2. Copy [the sample configuration](examples/proxy.yaml), set the Agent technical name, authentication, persistent state directory, and DataWay destination. For a local end-to-end check, use the [mock DataWay quick start](docs-site/src/content/docs/quickstart.md).
 3. Validate the configuration, then start the gateway.

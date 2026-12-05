@@ -200,7 +200,7 @@ func (e *Engine) eventName(h *config.Host, tp *triggerPlan, values map[string]st
 			remaining -= utf8.RuneCountInString(text)
 			continue
 		}
-		v := part.expression.eval(call)
+		v := part.expression.evalWithRegex(call, h.RegularExpressions)
 		if *readErr != nil {
 			return "", *readErr
 		}

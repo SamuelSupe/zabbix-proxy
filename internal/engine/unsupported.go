@@ -8,7 +8,12 @@ import (
 )
 
 func unsupportedValue(it config.Item, problem string) (value string, discard bool, remaining string, err error) {
-	for _, step := range it.Preprocessing {
+	value, discard, remaining, _, err = unsupportedValueIndex(it, problem)
+	return
+}
+
+func unsupportedValueIndex(it config.Item, problem string) (value string, discard bool, remaining string, matchedIdx int, err error) {
+	for idx, step := range it.Preprocessing {
 		if step.Type != "CHECK_NOT_SUPPORTED" {
 			continue
 		}
@@ -23,11 +28,11 @@ func unsupportedValue(it config.Item, problem string) (value string, discard boo
 		groups := []string{problem}
 		if scope != "-1" {
 			if len(step.Params) < 2 {
-				return "", false, "", fmt.Errorf("unsupported-value pattern required")
+				return "", false, "", idx, fmt.Errorf("unsupported-value pattern required")
 			}
 			groups, err = native.Regex(step.Params[1], problem)
 			if err != nil {
-				return "", false, "", err
+				return "", false, "", idx, err
 			}
 			matched = len(groups) > 0
 			if scope == "1" {
@@ -41,22 +46,22 @@ func unsupportedValue(it config.Item, problem string) (value string, discard boo
 		if it.SemanticsVersion != "6.0" {
 			replacement, err = config.RegexOutputChecked(replacement, groups)
 			if err != nil {
-				return "", false, "", err
+				return "", false, "", idx, err
 			}
 		}
 		switch step.OnFail {
 		case "value":
-			return replacement, false, "", nil
+			return replacement, false, "", idx, nil
 		case "discard":
-			return "", true, "", nil
+			return "", true, "", idx, nil
 		case "error":
 			if replacement == "" {
 				replacement = problem
 			}
-			return "", false, replacement, nil
+			return "", false, replacement, idx, nil
 		default:
-			return "", false, problem, nil
+			return "", false, problem, idx, nil
 		}
 	}
-	return "", false, problem, nil
+	return "", false, problem, -1, nil
 }

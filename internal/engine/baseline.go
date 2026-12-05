@@ -173,15 +173,15 @@ func (e *Engine) baseline(ctx context.Context, h *config.Host, item *config.Item
 		values = append(values, value.n)
 		if fn == "baselinewma" {
 			weight := float64(options.count - i + 1)
-			weighted += value.n * weight
 			weights += weight
+			weighted += (value.n - weighted) * (weight / weights)
 		}
 	}
 	if fn == "baselinewma" {
 		if weights == 0 {
 			return val{}
 		}
-		return num(weighted / weights)
+		return num(weighted)
 	}
 	if len(values) < 2 {
 		return val{}
@@ -195,8 +195,7 @@ func (e *Engine) baseline(ctx context.Context, h *config.Host, item *config.Item
 	}
 	mean := 0.0
 	for _, value := range values {
-		mean += value
+		mean += value / float64(len(values))
 	}
-	mean /= float64(len(values))
 	return num(math.Abs(values[0]-mean) / variance.n)
 }

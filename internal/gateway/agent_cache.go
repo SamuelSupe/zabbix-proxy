@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"zabbix-proxy/internal/config"
@@ -13,10 +14,14 @@ import (
 
 // A cache belongs to its gateway/receiver. Verify identity on both sides of a
 // miss so an atomic replacement cannot associate bytes with the wrong inode.
-type credentialFiles struct{ entries sync.Map }
+type credentialFiles struct {
+	entries sync.Map
+	gen     atomic.Uint64
+}
 type credentialFile struct {
 	info     os.FileInfo
 	data     string
+	digest   string
 	cachedAt time.Time
 }
 
@@ -25,48 +30,78 @@ const (
 	credentialRecheck     = 30 * time.Second
 )
 
-func (c *credentialFiles) read(path string, limit int64) (string, error) {
+func (c *credentialFiles) delete(path string) {
+	if _, loaded := c.entries.LoadAndDelete(path); loaded {
+		c.gen.Add(1)
+	}
+}
+
+func (c *credentialFiles) readEntry(path string, limit int64) (credentialFile, error) {
 	now := time.Now()
 	info, err := os.Stat(path)
 	if err != nil {
-		c.entries.Delete(path)
-		return "", err
+		c.delete(path)
+		return credentialFile{}, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
-		return "", fmt.Errorf("invalid credential file")
+		c.delete(path)
+		return credentialFile{}, fmt.Errorf("invalid credential file")
 	}
+	var prev credentialFile
+	var hasPrev bool
 	if cached, ok := c.entries.Load(path); ok {
-		entry := cached.(credentialFile)
+		prev, hasPrev = cached.(credentialFile), true
 		// A file read close to its mtime may have been rewritten in the same tick.
-		if now.Sub(entry.cachedAt) < credentialRecheck &&
-			entry.cachedAt.Sub(info.ModTime()) >= credentialMtimeWindow &&
-			sameCredentialFile(info, entry.info) {
-			return entry.data, nil
+		if now.Sub(prev.cachedAt) < credentialRecheck &&
+			prev.cachedAt.Sub(info.ModTime()) >= credentialMtimeWindow &&
+			sameCredentialFile(info, prev.info) {
+			return prev, nil
 		}
 	}
 	f, err := config.OpenRegularFile(path)
 	if err != nil {
-		return "", err
+		c.delete(path)
+		return credentialFile{}, err
 	}
 	defer f.Close()
 	before, err := f.Stat()
 	if err != nil {
-		return "", err
+		c.delete(path)
+		return credentialFile{}, err
 	}
 	if before.Size() > limit {
-		return "", fmt.Errorf("invalid credential file")
+		c.delete(path)
+		return credentialFile{}, fmt.Errorf("invalid credential file")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return "", err
+		c.delete(path)
+		return credentialFile{}, err
 	}
 	after, err := f.Stat()
 	if err != nil || int64(len(b)) > limit || !sameCredentialFile(before, after) {
-		return "", fmt.Errorf("credential file changed while reading")
+		c.delete(path)
+		return credentialFile{}, fmt.Errorf("credential file changed while reading")
 	}
 	data := string(b)
-	c.entries.Store(path, credentialFile{after, data, now})
-	return data, nil
+	digest := prev.digest
+	if !hasPrev || data != prev.data {
+		digest = pskDigest(data)
+		c.gen.Add(1)
+	}
+	entry := credentialFile{after, data, digest, now}
+	c.entries.Store(path, entry)
+	return entry, nil
+}
+
+func (c *credentialFiles) read(path string, limit int64) (string, error) {
+	entry, err := c.readEntry(path, limit)
+	return entry.data, err
+}
+
+func (c *credentialFiles) readDigest(path string, limit int64) (string, error) {
+	entry, err := c.readEntry(path, limit)
+	return entry.digest, err
 }
 
 func sameCredentialFile(a, b os.FileInfo) bool {

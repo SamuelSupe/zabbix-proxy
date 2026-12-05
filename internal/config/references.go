@@ -20,7 +20,7 @@ func rebindReferences(value string, names map[string]string) string {
 			}
 			continue
 		}
-		if ch == '"' || ch == '\'' {
+		if ch == '"' {
 			quote = ch
 			out.WriteByte(ch)
 			i++

@@ -214,7 +214,7 @@ func (c *Config) importExport(x export, source Source) error {
 		}
 		owner := ""
 		for _, name := range names {
-			if strings.Contains(trigger.Expression, "/"+name+"/") {
+			if expressionHasHostRef(trigger.Expression, name) {
 				owner = name
 				break
 			}
@@ -234,6 +234,32 @@ func (c *Config) importExport(x export, source Source) error {
 		}
 	}
 	return nil
+}
+
+func expressionHasHostRef(expr, name string) bool {
+	if name == "" {
+		return false
+	}
+	quoted := false
+	for i := 0; i < len(expr); i++ {
+		ch := expr[i]
+		if quoted {
+			if ch == '\\' && i+1 < len(expr) {
+				i++
+			} else if ch == '"' {
+				quoted = false
+			}
+			continue
+		}
+		if ch == '"' {
+			quoted = true
+			continue
+		}
+		if ch == '/' && i+len(name)+1 < len(expr) && expr[i+1:i+1+len(name)] == name && expr[i+1+len(name)] == '/' {
+			return true
+		}
+	}
+	return false
 }
 
 func hostInventoryExportDefaults(h *exportHost) {
@@ -596,10 +622,7 @@ func xmlMap(b []byte) (map[string]any, error) {
 					m[t.Name.Local] = v
 				}
 			case xml.EndElement:
-				if len(m) == 0 {
-					return strings.TrimSpace(txt.String()), nil
-				}
-				if k, ok := xmlContainerElement[start.Name.Local]; ok {
+				if k, ok := xmlContainerElement[start.Name.Local]; ok && (len(m) > 0 || strings.TrimSpace(txt.String()) == "") {
 					v, exists := m[k]
 					if !exists {
 						return []any{}, nil
@@ -608,6 +631,9 @@ func xmlMap(b []byte) (map[string]any, error) {
 						return a, nil
 					}
 					return []any{v}, nil
+				}
+				if len(m) == 0 {
+					return txt.String(), nil
 				}
 				return m, nil
 			}
@@ -684,9 +710,30 @@ func bindExport(h *exportHost, source Source, path string) {
 	}
 }
 
+func looksLikeJSONObject(b []byte) bool {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+		i++
+	}
+	if i >= len(b) || b[i] != '{' {
+		return false
+	}
+	i++
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+		i++
+	}
+	return i < len(b) && (b[i] == '"' || b[i] == '}')
+}
+
 func decodeExport(b []byte) (export, error) {
-	if bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) && json.Valid(b) {
-		return decodeJSONExport(b)
+	if looksLikeJSONObject(b) {
+		exp, err := decodeJSONExport(b)
+		if err == nil {
+			return exp, nil
+		}
+		if _, ok := err.(*importAuditError); ok || json.Valid(b) {
+			return exp, err
+		}
 	}
 	if bytes.HasPrefix(bytes.TrimSpace(b), []byte("<")) {
 		m, e := xmlMap(b)

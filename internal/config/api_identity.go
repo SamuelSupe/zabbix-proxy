@@ -68,6 +68,18 @@ func bindAPIItemIDs(ctx context.Context, base *Config, client *apiClient, hostID
 	}
 	seen := map[string]bool{}
 	seenKeys := map[string]bool{}
+	directItems := make(map[*Host]map[string]*Item, len(hosts))
+	for _, h := range hosts {
+		idx := make(map[string]*Item, len(h.Items))
+		for i := range h.Items {
+			if h.Items[i].SourceID == "" {
+				if _, exists := idx[h.Items[i].Key]; !exists {
+					idx[h.Items[i].Key] = &h.Items[i]
+				}
+			}
+		}
+		directItems[h] = idx
+	}
 	scope := "api:" + digest([]byte(endpoint))[:16] + ":item:"
 	for _, v := range values {
 		key := v.Host + "\x00" + v.Key
@@ -93,12 +105,9 @@ func bindAPIItemIDs(ctx context.Context, base *Config, client *apiClient, hostID
 		}
 		source := scope + v.ID
 		// Keep the existing direct-item declaration identity for local overlays.
-		for i := range h.Items {
-			if h.Items[i].Key == it.Key && h.Items[i].SourceID == "" {
-				h.Items[i].SourceID = source
-				it.SourceID = source
-				break
-			}
+		if direct := directItems[h][it.Key]; direct != nil && direct.SourceID == "" {
+			direct.SourceID = source
+			it.SourceID = source
 		}
 		binding := apiObjectBinding{definition: it.SourceID, native: source}
 		if v.Template != "" && v.Template != "0" {
@@ -302,6 +311,20 @@ func bindAPITriggers(ctx context.Context, base *Config, client *apiClient, hostI
 		return err
 	}
 	seen := map[string]bool{}
+	directTriggers := make(map[*Host]map[string]*Trigger, len(owners))
+	for _, h := range owners {
+		idx := make(map[string]*Trigger, len(h.Triggers))
+		for i := range h.Triggers {
+			t := &h.Triggers[i]
+			if t.SourceID == "" {
+				tref := triggerReference(t.Name, t.Expression, t.Recovery)
+				if _, exists := idx[tref]; !exists {
+					idx[tref] = t
+				}
+			}
+		}
+		directTriggers[h] = idx
+	}
 	scope := "api:" + digest([]byte(endpoint))[:16] + ":trigger:"
 	for _, value := range values {
 		if err := value.expand(idToHost); err != nil {
@@ -325,13 +348,9 @@ func bindAPITriggers(ctx context.Context, base *Config, client *apiClient, hostI
 				h.apiTriggers = map[string]apiObjectBinding{}
 			}
 			source := scope + value.ID
-			for i := range h.Triggers {
-				t := &h.Triggers[i]
-				if t.SourceID == "" && triggerReference(t.Name, t.Expression, t.Recovery) == ref {
-					t.SourceID, t.ID = source, source
-					target = *t
-					break
-				}
+			if direct := directTriggers[h][ref]; direct != nil && direct.SourceID == "" {
+				direct.SourceID, direct.ID = source, source
+				target = *direct
 			}
 			binding := apiObjectBinding{definition: target.SourceID, native: source}
 			if value.Template != "" && value.Template != "0" {
@@ -403,7 +422,8 @@ func bindPrototypeRuntimeIDs(previous Item, next *Item) error {
 			if after.SourceID != "" && before.SourceID == "" && (before.Key == after.Key || after.PreviousKey != "" && before.Key == after.PreviousKey) {
 				before.SourceID = after.SourceID
 			}
-			if before.SourceID != "" && before.SourceID == after.SourceID {
+			if before.SourceID != "" && before.SourceID == after.SourceID ||
+				before.SourceID == "" && after.SourceID == "" && (before.Key == after.Key || after.PreviousKey != "" && before.Key == after.PreviousKey) {
 				if err := bindPrototypeRuntimeIDs(*before, after); err != nil {
 					return err
 				}

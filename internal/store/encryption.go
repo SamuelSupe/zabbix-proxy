@@ -88,19 +88,37 @@ func (c *stateCipher) seal(p []byte, purpose string, sequence uint64) ([]byte, e
 		return p, nil
 	}
 	const headerSize = len(sealedMagicV2) + stateSaltSize + stateNonceSize
-	encoded := make([]byte, headerSize, headerSize+len(p)+stateTagSize)
-	copy(encoded, sealedMagicV2)
-	salt := encoded[len(sealedMagicV2) : len(sealedMagicV2)+stateSaltSize]
-	nonce := encoded[len(sealedMagicV2)+stateSaltSize:]
-	if _, err := rand.Read(encoded[len(sealedMagicV2):]); err != nil {
+	dst := make([]byte, 0, headerSize+len(p)+stateTagSize)
+	return c.sealAppend(dst, p, purpose, sequence)
+}
+
+func (c *stateCipher) sealedSize(plainLen int) int {
+	if c == nil {
+		return plainLen
+	}
+	return len(sealedMagicV2) + stateSaltSize + stateNonceSize + plainLen + stateTagSize
+}
+
+func (c *stateCipher) sealAppend(dst, p []byte, purpose string, sequence uint64) ([]byte, error) {
+	if c == nil {
+		return append(dst, p...), nil
+	}
+	const headerSize = len(sealedMagicV2) + stateSaltSize + stateNonceSize
+	start := len(dst)
+	dst = append(dst, make([]byte, headerSize)...)
+	copy(dst[start:], sealedMagicV2)
+	salt := dst[start+len(sealedMagicV2) : start+len(sealedMagicV2)+stateSaltSize]
+	nonce := dst[start+len(sealedMagicV2)+stateSaltSize : start+headerSize]
+	if _, err := rand.Read(dst[start+len(sealedMagicV2) : start+headerSize]); err != nil {
 		return nil, err
 	}
 	aead, err := c.recordAEAD(salt, purpose)
 	if err != nil {
 		return nil, err
 	}
-	aad := binary.LittleEndian.AppendUint64([]byte(purpose), sequence)
-	return aead.Seal(encoded, nonce, p, aad), nil
+	var aadBuf [64]byte
+	aad := binary.LittleEndian.AppendUint64(append(aadBuf[:0], purpose...), sequence)
+	return aead.Seal(dst, nonce, p, aad), nil
 }
 
 func (c *stateCipher) unseal(p []byte, purpose string, sequence uint64) ([]byte, error) {

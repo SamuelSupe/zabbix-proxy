@@ -30,24 +30,40 @@ func Security(s config.SNMPInterface) (*gosnmp.UsmSecurityParameters, gosnmp.Snm
 		return nil, 0, err
 	}
 	u := &gosnmp.UsmSecurityParameters{UserName: s.SecurityName}
-	flags := gosnmp.NoAuthNoPriv
-	if s.SecurityLevel != "noAuthNoPriv" {
+	level := s.SecurityLevel
+	if level == "" {
+		level = "noAuthNoPriv"
+	}
+	switch level {
+	case "noAuthNoPriv":
+		return u, gosnmp.NoAuthNoPriv, nil
+	case "authNoPriv", "authPriv":
+		authProto, ok := authProtocols[s.AuthProtocol]
+		if !ok {
+			return nil, 0, fmt.Errorf("unsupported SNMPv3 authentication protocol %q", s.AuthProtocol)
+		}
 		if len(auth) < 8 {
 			return nil, 0, fmt.Errorf("SNMPv3 authentication passphrase must contain at least 8 bytes")
 		}
-		u.AuthenticationProtocol = authProtocols[s.AuthProtocol]
+		u.AuthenticationProtocol = authProto
 		u.AuthenticationPassphrase = auth
-		flags = gosnmp.AuthNoPriv
-	}
-	if s.SecurityLevel == "authPriv" {
-		if len(priv) < 8 {
-			return nil, 0, fmt.Errorf("SNMPv3 privacy passphrase must contain at least 8 bytes")
+		flags := gosnmp.AuthNoPriv
+		if level == "authPriv" {
+			privProto, ok := privProtocols[s.PrivProtocol]
+			if !ok {
+				return nil, 0, fmt.Errorf("unsupported SNMPv3 privacy protocol %q", s.PrivProtocol)
+			}
+			if len(priv) < 8 {
+				return nil, 0, fmt.Errorf("SNMPv3 privacy passphrase must contain at least 8 bytes")
+			}
+			u.PrivacyProtocol = privProto
+			u.PrivacyPassphrase = priv
+			flags = gosnmp.AuthPriv
 		}
-		u.PrivacyProtocol = privProtocols[s.PrivProtocol]
-		u.PrivacyPassphrase = priv
-		flags = gosnmp.AuthPriv
+		return u, flags, nil
+	default:
+		return nil, 0, fmt.Errorf("unsupported SNMPv3 security level %q", s.SecurityLevel)
 	}
-	return u, flags, nil
 }
 
 func Client(ctx context.Context, s config.SNMPInterface, timeout string) (*gosnmp.GoSNMP, error) {
@@ -55,7 +71,13 @@ func Client(ctx context.Context, s config.SNMPInterface, timeout string) (*gosnm
 	if err != nil {
 		return nil, fmt.Errorf("invalid SNMP address")
 	}
-	n, _ := strconv.ParseUint(port, 10, 16)
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return nil, fmt.Errorf("invalid SNMP port")
+	}
+	if s.MaxRepetitions < 0 {
+		return nil, fmt.Errorf("invalid SNMP max_repetitions")
+	}
 	duration, err := config.Duration(timeout)
 	if err != nil {
 		return nil, err
@@ -104,6 +126,20 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 		fail(err)
 		return out
 	}
+	specs := make([]Spec, len(items))
+	var oids []string
+	for i, it := range items {
+		specs[i], err = ParseSpec(it.SNMPOID)
+		if err != nil {
+			fail(err)
+			return out
+		}
+		if len(items) > 1 && specs[i].Kind != "scalar" {
+			fail(fmt.Errorf("only scalar SNMP OIDs can be combined"))
+			return out
+		}
+		oids = append(oids, specs[i].OIDs[0])
+	}
 	x, err := Client(ctx, s, items[0].Timeout)
 	if err != nil {
 		fail(err)
@@ -138,20 +174,6 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 			x.Close()
 		}
 	}()
-	specs := make([]Spec, len(items))
-	var oids []string
-	for i, it := range items {
-		specs[i], err = ParseSpec(it.SNMPOID)
-		if err != nil {
-			fail(err)
-			return out
-		}
-		if len(items) > 1 && specs[i].Kind != "scalar" {
-			fail(fmt.Errorf("only scalar SNMP OIDs can be combined"))
-			return out
-		}
-		oids = append(oids, specs[i].OIDs[0])
-	}
 	if len(items) > 1 {
 		healthy = getMany(x, oids, out, 0)
 		return out
@@ -187,38 +209,56 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 		healthy = getMany(x, []string{found}, out, 0)
 	case "walk":
 		var text strings.Builder
+		appendWalkPDU := func(pdu gosnmp.SnmpPDU) error {
+			line, err := FormatPDU(pdu, true)
+			if err != nil {
+				return err
+			}
+			if len(line)+1 > maxBytes-text.Len() {
+				return fmt.Errorf("SNMP walk exceeds configured frame limit")
+			}
+			text.WriteString(line)
+			text.WriteByte('\n')
+			return nil
+		}
+		totalRows := 0
 		for _, oid := range spec.OIDs {
 			var err error
 			if strings.HasSuffix(oid, ".0") {
 				var scalar *gosnmp.SnmpPDU
 				scalar, err = readWalkScalar(x, oid)
 				if err == nil && scalar != nil {
-					var line string
-					line, err = FormatPDU(*scalar, true)
-					if err == nil && text.Len()+len(line)+1 > maxBytes {
-						err = fmt.Errorf("SNMP walk exceeds configured frame limit")
-					}
-					if err == nil {
-						text.WriteString(line)
-						text.WriteByte('\n')
+					if totalRows >= maxWalkRows {
+						err = errWalkBudget
+					} else if err = appendWalkPDU(*scalar); err == nil {
+						totalRows++
 						out[0].Reachable = true
 						continue
 					}
 				}
 			}
 			if err == nil {
-				_, err = walkPDUs(x, oid, oid, "", maxBytes-text.Len(), true, func(row gosnmp.SnmpPDU) (int, error) {
-					line, err := FormatPDU(row, true)
-					if err != nil {
+				walkRows := 0
+				_, err = walkPDUsBounded(x, oid, oid, "", maxBytes-text.Len(), maxWalkRows-totalRows, config.Active(s.Combined), func(row gosnmp.SnmpPDU) (int, error) {
+					before := text.Len()
+					if err := appendWalkPDU(row); err != nil {
 						return 0, err
 					}
-					if len(line)+1 > maxBytes-text.Len() {
-						return 0, fmt.Errorf("SNMP walk exceeds configured frame limit")
-					}
-					text.WriteString(line)
-					text.WriteByte('\n')
-					return len(line) + 1, nil
+					walkRows++
+					totalRows++
+					return text.Len() - before, nil
 				})
+				if err == nil && walkRows == 0 && !strings.HasSuffix(oid, ".0") {
+					var scalar *gosnmp.SnmpPDU
+					scalar, err = readWalkScalar(x, oid)
+					if err == nil && scalar != nil {
+						if totalRows >= maxWalkRows {
+							err = errWalkBudget
+						} else if err = appendWalkPDU(*scalar); err == nil {
+							totalRows++
+						}
+					}
+				}
 			}
 			if err != nil {
 				healthy = err != errWalkTransport
@@ -231,8 +271,9 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 	case "discovery":
 		objects := map[string]map[string]string{}
 		remaining := maxBytes
+		totalRows := 0
 		for i, oid := range spec.OIDs {
-			size, err := walkPDUs(x, oid, oid, "", remaining, config.Active(s.Combined), func(row gosnmp.SnmpPDU) (int, error) {
+			size, err := walkPDUsBounded(x, oid, oid, "", remaining, maxWalkRows-totalRows, config.Active(s.Combined), func(row gosnmp.SnmpPDU) (int, error) {
 				index := strings.TrimPrefix(strings.TrimPrefix(row.Name, oid), ".")
 				v, err := PlainValue(row)
 				if err != nil {
@@ -242,6 +283,7 @@ func (c *Collector) Collect(ctx context.Context, h config.Host, items []config.I
 					objects[index] = map[string]string{"{#SNMPINDEX}": index}
 				}
 				objects[index][spec.Fields[i]] = v
+				totalRows++
 				return len(index) + len(v) + len(spec.Fields[i]) + 1, nil
 			})
 			if err != nil {
@@ -277,9 +319,11 @@ var (
 	errGetTransport  = errors.New("SNMP request timed out or transport/authentication failed")
 )
 
+const maxWalkRows = 100000
+
 func readWalkScalar(x *gosnmp.GoSNMP, oid string) (*gosnmp.SnmpPDU, error) {
 	response, err := x.Get([]string{oid})
-	if err != nil {
+	if err != nil || response.PDUType != gosnmp.GetResponse {
 		return nil, errWalkTransport
 	}
 	if response.Error == gosnmp.NoSuchName {
@@ -308,7 +352,7 @@ func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) bool {
 		return transportFailure(out)
 	}
 	response, err := x.Get(oids)
-	if err != nil {
+	if err != nil || response.PDUType != gosnmp.GetResponse {
 		return transportFailure(out)
 	}
 	switch response.Error {
@@ -368,16 +412,21 @@ func PlainValue(p gosnmp.SnmpPDU) (string, error) {
 	case gosnmp.OpaqueFloat, gosnmp.OpaqueDouble:
 		return fmt.Sprint(p.Value), nil
 	case gosnmp.OctetString:
-		if b, ok := p.Value.([]byte); ok && !hasDisplayHint(p.Name) && utf8.Valid(b) && !strings.ContainsRune(string(b), '\x00') {
-			printable := true
-			for _, r := range string(b) {
-				if r < 32 && r != '\n' && r != '\r' && r != '\t' {
-					printable = false
-					break
-				}
+		if b, ok := p.Value.([]byte); ok {
+			if len(b) == 0 {
+				return "", nil
 			}
-			if printable {
-				return string(b), nil
+			if !hasDisplayHint(p.Name) && utf8.Valid(b) {
+				printable := true
+				for _, c := range b {
+					if (c < 32 && (c < '\t' || c > '\r')) || c == 0x7f {
+						printable = false
+						break
+					}
+				}
+				if printable {
+					return string(b), nil
+				}
 			}
 		}
 	case gosnmp.Null:
@@ -420,6 +469,10 @@ func collectWalk(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk 
 // end bounds a table walk to the columns the caller uses. An empty end walks
 // the whole subtree, as required by Zabbix walk and discovery items.
 func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk bool, size func(gosnmp.SnmpPDU) (int, error)) (int, error) {
+	return walkPDUsBounded(x, root, cursor, end, maxBytes, maxWalkRows, bulk, size)
+}
+
+func walkPDUsBounded(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes, maxRows int, bulk bool, size func(gosnmp.SnmpPDU) (int, error)) (int, error) {
 	rows := 0
 	bytes := 0
 	reps := x.MaxRepetitions
@@ -432,7 +485,7 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 		} else {
 			response, err = x.GetNext([]string{cursor})
 		}
-		if err != nil {
+		if err != nil || response.PDUType != gosnmp.GetResponse {
 			return 0, errWalkTransport
 		}
 		if response.Error == gosnmp.TooBig {
@@ -461,12 +514,17 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 		}
 		for _, v := range response.Variables {
 			v.Name = "." + strings.TrimPrefix(v.Name, ".")
-			if v.Type == gosnmp.EndOfMibView || v.Type == gosnmp.NoSuchObject || v.Type == gosnmp.NoSuchInstance || !strings.HasPrefix(v.Name, root+".") ||
-				end != "" && compareOIDs(v.Name, end) >= 0 {
+			if v.Type == gosnmp.EndOfMibView || v.Type == gosnmp.NoSuchObject || v.Type == gosnmp.NoSuchInstance {
 				return bytes, nil
 			}
 			if compareOIDs(v.Name, cursor) <= 0 {
 				return 0, fmt.Errorf("SNMP walk returned non-increasing OIDs")
+			}
+			if !strings.HasPrefix(v.Name, root+".") || end != "" && compareOIDs(v.Name, end) >= 0 {
+				return bytes, nil
+			}
+			if rows >= maxRows {
+				return 0, errWalkBudget
 			}
 			cursor = v.Name
 			n, e := size(v)
@@ -474,7 +532,7 @@ func walkPDUs(x *gosnmp.GoSNMP, root, cursor, end string, maxBytes int, bulk boo
 				return 0, e
 			}
 			bytes += n
-			if bytes > maxBytes || rows >= 100000 {
+			if bytes > maxBytes {
 				return 0, errWalkBudget
 			}
 			rows++

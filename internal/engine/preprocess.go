@@ -49,23 +49,80 @@ func preprocessPipelineAt(ctx context.Context, it config.Item, value string, sec
 	return preprocessPipelineWithJS(ctx, it, value, seconds, ns, get, updates, convert, trace, nil, nil)
 }
 func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error), js *native.JavaScriptRuntime, cache *parsedPayload) (out string, dropped bool, pipelineErr error) {
-	clock := float64(seconds) + float64(ns)/1e9
-	prefix := preprocessingPrefix(it)
-	pending := map[string]string{}
-	resetPreprocessing(it, pending)
-	stepFailed := false
-	// Replace the complete cache for this invocation at the calculation commit.
-	// Unreached steps lose their cache; unhandled errors invalidate every step.
-	defer func() {
-		for key, state := range pending {
-			if pipelineErr != nil && (stepFailed || it.SemanticsVersion == "6.0") {
-				state = ""
-			}
-			updates[key] = state
+	return preprocessPipelineWithJSFrom(ctx, it, value, seconds, ns, get, updates, convert, trace, js, cache, 0)
+}
+
+func convertPreprocessedValue(it config.Item, value string) (string, error) {
+	switch it.ValueType {
+	case "float":
+		f, e := strconv.ParseFloat(strings.Trim(value, " \t\r\n"), 64)
+		if e != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return value, fmt.Errorf("invalid finite float")
 		}
-	}()
-	for idx, s := range it.Preprocessing {
-		key := fmt.Sprint(prefix, idx)
+		return strconv.FormatFloat(f, 'g', -1, 64), nil
+	case "uint":
+		trimmed := strings.Trim(value, " \t\r\n")
+		n, err := strconv.ParseUint(trimmed, 10, 64)
+		if err != nil {
+			if it.SemanticsVersion == "6.0" {
+				return trimmed, fmt.Errorf("invalid unsigned integer")
+			}
+			n, err = unsignedValue(trimmed)
+			if err != nil {
+				return trimmed, err
+			}
+			return strconv.FormatUint(n, 10), nil
+		}
+		// Fast path: already canonical unsigned decimal digits without leading zero padding.
+		if len(trimmed) == 1 || trimmed[0] != '0' {
+			return trimmed, nil
+		}
+		return strconv.FormatUint(n, 10), nil
+	}
+	return value, nil
+}
+
+func preprocessPipelineWithJSFrom(ctx context.Context, it config.Item, value string, seconds, ns int64, get func(string) (string, error), updates map[string]string, convert bool, trace func(string, string, bool, error), js *native.JavaScriptRuntime, cache *parsedPayload, startIdx int) (out string, dropped bool, pipelineErr error) {
+	if len(it.Preprocessing) == 0 {
+		if !convert {
+			return value, false, nil
+		}
+		v, err := convertPreprocessedValue(it, value)
+		return v, false, err
+	}
+	hasStateful := false
+	for _, s := range it.Preprocessing {
+		if statefulStep(s.Type) {
+			hasStateful = true
+			break
+		}
+	}
+	var clock float64
+	var prefix string
+	var pending map[string]string
+	stepFailed := false
+	if hasStateful {
+		clock = float64(seconds) + float64(ns)/1e9
+		prefix = preprocessingPrefix(it)
+		pending = make(map[string]string)
+		resetPreprocessing(it, pending)
+		// Replace the complete cache for this invocation at the calculation commit.
+		// Unreached steps lose their cache; unhandled errors invalidate every step.
+		defer func() {
+			for key, state := range pending {
+				if pipelineErr != nil && (stepFailed || it.SemanticsVersion == "6.0") {
+					state = ""
+				}
+				updates[key] = state
+			}
+		}()
+	}
+	for idx := startIdx; idx < len(it.Preprocessing); idx++ {
+		s := it.Preprocessing[idx]
+		var key string
+		if hasStateful && statefulStep(s.Type) {
+			key = prefix + strconv.Itoa(idx)
+		}
 		p := func(i int) string {
 			if i >= len(s.Params) {
 				return ""
@@ -90,38 +147,41 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 			}
 		case "MULTIPLIER":
 			input := strings.Trim(value, " \t\r\n")
+			multParam := strings.Trim(p(0), " \t\r\n")
 			integer, integerError := strconv.ParseUint(input, 10, 64)
-			if it.ValueType == "uint" || it.ValueType != "float" && integerError == nil {
-				if it.ValueType == "uint" {
+			multInt, multIntError := strconv.ParseUint(multParam, 10, 64)
+			if it.ValueType == "uint" {
+				if integerError != nil {
 					integer, err = unsignedValue(input)
 				}
 				if err == nil {
-					if multiplier, e := strconv.ParseUint(p(0), 10, 64); e == nil {
-						high, product := bits.Mul64(integer, multiplier)
+					if multIntError == nil {
+						high, product := bits.Mul64(integer, multInt)
 						if high != 0 {
 							err = fmt.Errorf("unsigned multiplier overflow")
 						} else {
 							value = strconv.FormatUint(product, 10)
 						}
 					} else {
-						var multiplier float64
-						multiplier, err = strconv.ParseFloat(p(0), 64)
-						if err == nil && (math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier < 0) {
-							err = fmt.Errorf("unsigned multiplier must be finite and nonnegative")
-						}
+						var scaled uint64
+						scaled, err = multiplyUintDecimal(integer, multParam)
 						if err == nil {
-							product := new(big.Float).SetPrec(128).Mul(new(big.Float).SetUint64(integer), big.NewFloat(multiplier))
-							var scaled uint64
-							scaled, err = boundedUint(product)
 							value = strconv.FormatUint(scaled, 10)
 						}
 					}
+				}
+			} else if it.ValueType != "float" && integerError == nil && multIntError == nil {
+				high, product := bits.Mul64(integer, multInt)
+				if high != 0 {
+					err = fmt.Errorf("unsigned multiplier overflow")
+				} else {
+					value = strconv.FormatUint(product, 10)
 				}
 			} else {
 				var a, b float64
 				a, err = strconv.ParseFloat(input, 64)
 				if err == nil {
-					b, err = strconv.ParseFloat(p(0), 64)
+					b, err = strconv.ParseFloat(multParam, 64)
 					if err == nil && !finiteFloat(a*b) {
 						err = fmt.Errorf("multiplier requires a finite result")
 					} else if err == nil {
@@ -392,28 +452,8 @@ func preprocessPipelineWithJS(ctx context.Context, it config.Item, value string,
 	if !convert {
 		return value, false, nil
 	}
-	switch it.ValueType {
-	case "float":
-		f, e := strconv.ParseFloat(strings.Trim(value, " \t\r\n"), 64)
-		if e != nil || math.IsInf(f, 0) || math.IsNaN(f) {
-			return value, false, fmt.Errorf("invalid finite float")
-		}
-		value = strconv.FormatFloat(f, 'g', -1, 64)
-	case "uint":
-		value = strings.Trim(value, " \t\r\n")
-		n, err := strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			if it.SemanticsVersion == "6.0" {
-				return value, false, fmt.Errorf("invalid unsigned integer")
-			}
-			n, err = unsignedValue(value)
-			if err != nil {
-				return value, false, err
-			}
-		}
-		value = strconv.FormatUint(n, 10)
-	}
-	return value, false, nil
+	v, err := convertPreprocessedValue(it, value)
+	return v, false, err
 }
 
 func finiteFloat(n float64) bool {
@@ -426,6 +466,110 @@ func boundedUint(n *big.Float) (uint64, error) {
 	}
 	value, _ := n.Uint64()
 	return value, nil
+}
+
+// multiplyUintDecimal computes floor(integer * mult) using exact decimal
+// rational arithmetic so decimal multipliers like "0.51" do not lose 1 ULP
+// to binary floating-point rounding.
+func multiplyUintDecimal(integer uint64, s string) (uint64, error) {
+	if s == "" {
+		return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+	}
+	i := 0
+	neg := false
+	if s[i] == '+' {
+		i++
+	} else if s[i] == '-' {
+		neg = true
+		i++
+	}
+	numStart := i
+	firstNonZero := -1
+	intDigits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		if firstNonZero < 0 && s[i] != '0' {
+			firstNonZero = i
+		}
+		intDigits++
+		i++
+	}
+	fracDigits := 0
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			if firstNonZero < 0 && s[i] != '0' {
+				firstNonZero = i
+			}
+			fracDigits++
+			i++
+		}
+	}
+	if intDigits+fracDigits == 0 {
+		return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+	}
+	exp := int64(0)
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		expNeg := false
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			expNeg = s[i] == '-'
+			i++
+		}
+		expStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			if exp < 1_000_000 {
+				exp = exp*10 + int64(s[i]-'0')
+			}
+			i++
+		}
+		if i == expStart {
+			return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+		}
+		if expNeg {
+			exp = -exp
+		}
+	}
+	if i != len(s) {
+		return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+	}
+	if firstNonZero < 0 {
+		// Exact zero (including "-0" / "0.0")
+		return 0, nil
+	}
+	if neg {
+		return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+	}
+	if integer == 0 {
+		return 0, nil
+	}
+	// Compute decimal order of magnitude (floor(log10(mult))) without allocating.
+	var order int64
+	dotPos := numStart + intDigits
+	if firstNonZero < dotPos {
+		order = int64(dotPos-firstNonZero-1) + exp
+	} else {
+		// firstNonZero is after the decimal point at dotPos.
+		order = -int64(firstNonZero-dotPos) + exp
+	}
+	if order > 20 {
+		return 0, fmt.Errorf("unsigned integer overflow")
+	}
+	if order < -21 {
+		return 0, nil
+	}
+	if exp > 400 || exp < -400 {
+		return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return 0, fmt.Errorf("unsigned multiplier must be finite and nonnegative")
+	}
+	num := new(big.Int).Mul(new(big.Int).SetUint64(integer), rat.Num())
+	q := num.Quo(num, rat.Denom())
+	if q.Sign() < 0 || q.BitLen() > 64 {
+		return 0, fmt.Errorf("unsigned integer overflow")
+	}
+	return q.Uint64(), nil
 }
 
 func unsignedValue(value string) (uint64, error) {

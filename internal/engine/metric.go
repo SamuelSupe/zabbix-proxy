@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"encoding/binary"
+	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"unicode/utf8"
@@ -16,10 +19,20 @@ type metricTag struct {
 	value string
 }
 
+type metricPBTemplate struct {
+	ready    bool
+	valTag   byte // 0x10 (Field_I), 0x18 (Field_U), or 0x21 (Field_F)
+	pbPrefix []byte
+	fieldKey []byte
+	pbMid    []byte
+	pbSuffix []byte
+}
+
 type metricOutput struct {
 	measurement string
 	field       string
 	tags        []metricTag
+	pb          metricPBTemplate
 }
 
 func compileMetricOutput(h *config.Host, it config.Item) metricOutput {
@@ -53,32 +66,203 @@ func compileMetricOutput(h *config.Host, it config.Item) metricOutput {
 	for _, name := range slices.Sorted(maps.Keys(values)) {
 		output.tags = append(output.tags, metricTag{name, values[name]})
 	}
+	if it.ValueType == "float" || it.ValueType == "uint" {
+		output.pb = buildMetricPBTemplate(output.measurement, output.field, output.tags, it.ValueType == "float")
+	}
 	return output
 }
 
+func buildMetricPBTemplate(measurement, field string, tags []metricTag, isFloat bool) metricPBTemplate {
+	nTags := len(tags)
+	fields := make([]point.Field, nTags+1)
+	strVals := make([]point.Field_S, nTags)
+	kvs := make(point.KVs, nTags+1)
+	for i, tag := range tags {
+		strVals[i].S = tag.value
+		fields[i] = point.Field{
+			Key:   tag.name,
+			Val:   &strVals[i],
+			IsTag: true,
+		}
+		kvs[i] = &fields[i]
+	}
+	if isFloat {
+		fields[nTags] = point.Field{Key: field, Val: &point.Field_F{F: 1}}
+	} else {
+		fields[nTags] = point.Field{Key: field, Val: &point.Field_U{U: 1}}
+	}
+	kvs[nTags] = &fields[nTags]
+	pt := point.NewPoint(measurement, kvs, point.WithTimestamp(1))
+	pb := pt.PBPoint()
+	if pb == nil {
+		return metricPBTemplate{}
+	}
+	metricIdx := -1
+	var valTag byte
+	for i, f := range pb.Fields {
+		if f.IsTag {
+			continue
+		}
+		if metricIdx >= 0 || f.Type != 0 || f.Unit != "" || f.Description != "" {
+			return metricPBTemplate{}
+		}
+		switch f.Val.(type) {
+		case *point.Field_F:
+			if !isFloat {
+				return metricPBTemplate{}
+			}
+			valTag = 0x21
+		case *point.Field_I:
+			if isFloat {
+				return metricPBTemplate{}
+			}
+			valTag = 0x10
+		case *point.Field_U:
+			if isFloat {
+				return metricPBTemplate{}
+			}
+			valTag = 0x18
+		default:
+			return metricPBTemplate{}
+		}
+		metricIdx = i
+	}
+	if metricIdx < 0 {
+		return metricPBTemplate{}
+	}
+	prefixBytes, err := (&point.PBPoint{Name: pb.Name, Fields: pb.Fields[:metricIdx]}).Marshal()
+	if err != nil {
+		return metricPBTemplate{}
+	}
+	keyBytes, err := (&point.Field{Key: pb.Fields[metricIdx].Key}).Marshal()
+	if err != nil {
+		return metricPBTemplate{}
+	}
+	var midBytes []byte
+	if metricIdx+1 < len(pb.Fields) {
+		midBytes, err = (&point.PBPoint{Fields: pb.Fields[metricIdx+1:]}).Marshal()
+		if err != nil {
+			return metricPBTemplate{}
+		}
+	}
+	var suffixBytes []byte
+	if len(pb.Warns) > 0 || len(pb.Debugs) > 0 {
+		suffixBytes, err = (&point.PBPoint{Warns: pb.Warns, Debugs: pb.Debugs}).Marshal()
+		if err != nil {
+			return metricPBTemplate{}
+		}
+	}
+	return metricPBTemplate{
+		ready:    true,
+		valTag:   valTag,
+		pbPrefix: prefixBytes,
+		fieldKey: keyBytes,
+		pbMid:    midBytes,
+		pbSuffix: suffixBytes,
+	}
+}
+
 func (m metricOutput) sample(in *store.Input, valueType, value string) (store.Output, error) {
-	var numeric any
-	if valueType == "float" {
+	var fVal float64
+	var uVal uint64
+	isFloat := valueType == "float"
+	if isFloat {
 		n, err := strconv.ParseFloat(value, 64)
 		if err != nil {
 			return store.Output{}, err
 		}
-		numeric = n
+		if !finiteFloat(n) {
+			return store.Output{}, fmt.Errorf("non-finite float metric %q", value)
+		}
+		fVal = n
 	} else {
 		n, err := strconv.ParseUint(value, 10, 64)
 		if err != nil {
 			return store.Output{}, err
 		}
-		numeric = n
+		uVal = n
 	}
 
-	// The point encoder can modify Field values during validation.
-	kvs := make(point.KVs, 0, len(m.tags)+1)
-	for _, tag := range m.tags {
-		kvs = append(kvs, point.NewKV(tag.name, tag.value, point.WithKVTagSet(true)))
+	ts := in.Value.Clock*1e9 + in.Value.NS
+	if m.pb.ready && ts >= 0 && isFloat == (m.pb.valTag == 0x21) && (isFloat || m.pb.valTag == 0x18 || uVal <= math.MaxInt64) {
+		var valBuf [10]byte
+		var valLen int
+		if isFloat {
+			valLen = 8
+		} else {
+			valLen = binary.PutUvarint(valBuf[:], uVal)
+		}
+		fieldInnerLen := len(m.pb.fieldKey) + 1 + valLen
+		var fieldLenBuf [10]byte
+		fieldLenBytes := binary.PutUvarint(fieldLenBuf[:], uint64(fieldInnerLen))
+		fieldTotalLen := 1 + fieldLenBytes + fieldInnerLen
+
+		var timeBuf [10]byte
+		timeVarLen := 0
+		timeTotalLen := 0
+		if ts != 0 {
+			timeVarLen = binary.PutUvarint(timeBuf[:], uint64(ts))
+			timeTotalLen = 1 + timeVarLen
+		}
+
+		pbPointLen := len(m.pb.pbPrefix) + fieldTotalLen + len(m.pb.pbMid) + timeTotalLen + len(m.pb.pbSuffix)
+		var outerLenBuf [10]byte
+		outerLenBytes := binary.PutUvarint(outerLenBuf[:], uint64(pbPointLen))
+		out := make([]byte, 1+outerLenBytes+pbPointLen)
+		p := 0
+		out[p] = 0x0a
+		p++
+		p += copy(out[p:], outerLenBuf[:outerLenBytes])
+		p += copy(out[p:], m.pb.pbPrefix)
+		out[p] = 0x12
+		p++
+		p += copy(out[p:], fieldLenBuf[:fieldLenBytes])
+		p += copy(out[p:], m.pb.fieldKey)
+		out[p] = m.pb.valTag
+		p++
+		if isFloat {
+			binary.LittleEndian.PutUint64(out[p:], math.Float64bits(fVal))
+			p += 8
+		} else {
+			p += copy(out[p:], valBuf[:valLen])
+		}
+		p += copy(out[p:], m.pb.pbMid)
+		if ts != 0 {
+			out[p] = 0x18
+			p++
+			p += copy(out[p:], timeBuf[:timeVarLen])
+		}
+		copy(out[p:], m.pb.pbSuffix)
+		return store.Output{Category: "metric", Payload: out}, nil
 	}
-	kvs = append(kvs, point.NewKV(m.field, numeric))
-	return encode("metric", m.measurement, kvs, in.Value.Clock*1e9+in.Value.NS)
+
+	// Fallback path (e.g. ts < 0, u64 > MaxInt64 warning, or rejected metric field).
+	nTags := len(m.tags)
+	fields := make([]point.Field, nTags+1)
+	strVals := make([]point.Field_S, nTags)
+	kvs := make(point.KVs, nTags+1)
+	for i, tag := range m.tags {
+		strVals[i].S = tag.value
+		fields[i] = point.Field{
+			Key:   tag.name,
+			Val:   &strVals[i],
+			IsTag: true,
+		}
+		kvs[i] = &fields[i]
+	}
+	if isFloat {
+		fields[nTags] = point.Field{
+			Key: m.field,
+			Val: &point.Field_F{F: fVal},
+		}
+	} else {
+		fields[nTags] = point.Field{
+			Key: m.field,
+			Val: &point.Field_U{U: uVal},
+		}
+	}
+	kvs[nTags] = &fields[nTags]
+	return encode("metric", m.measurement, kvs, ts)
 }
 
 func metricItemKey(key string) string {

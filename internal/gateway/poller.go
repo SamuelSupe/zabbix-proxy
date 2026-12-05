@@ -56,6 +56,7 @@ func (g *Gateway) poll(ctx context.Context) {
 	}
 	defer func() { close(jobs); close(icmpJobs); wg.Wait() }()
 	var plan *pollPlan
+	var seenAvailVersion uint64
 	busy := pollBusy{ids: map[int64]bool{}, slots: map[string]int{}}
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
@@ -73,20 +74,26 @@ func (g *Gateway) poll(ctx context.Context) {
 				continue
 			}
 			if plan == nil || plan.snap.Revision != snap.Revision {
-				g.current.Store(snap)
+				g.advanceCurrent(snap)
 				plan = newPollPlan(g, snap, plan, &busy, time.Now())
+				seenAvailVersion = 0
 			}
 			status, err := g.Store.Status(ctx)
 			ready = err == nil && status["inbox"]+status["outbox"]+status["failed"] < int64(g.Config.MaxPending)
 			if !ready {
 				continue
 			}
-			states, err := g.Store.PollAvailability(ctx, snap.Revision)
+			states, version, changed, err := g.Store.PollAvailabilityIfChanged(ctx, snap.Revision, seenAvailVersion)
 			if err != nil {
 				ready = false
 				continue
 			}
-			plan.refresh(states)
+			if changed {
+				seenAvailVersion = version
+				plan.refresh(states)
+			} else if len(plan.held) > 0 {
+				plan.releaseHeld()
+			}
 		}
 	drain:
 		for {
@@ -120,7 +127,7 @@ func (g *Gateway) poll(ctx context.Context) {
 }
 func (g *Gateway) collectPoll(ctx context.Context, snmpCollector *snmp.Collector, j *pollJob) {
 	if j.device.host != nil {
-		j.objectNext = g.collectSNMPObject(ctx, j.snap, j.device, j.namespace, j.interval)
+		j.objectNext = g.collectSNMPObject(ctx, snmpCollector, j.snap, j.device, j.namespace, j.interval)
 		return
 	}
 	var values []wire.Value

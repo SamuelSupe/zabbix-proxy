@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"zabbix-proxy/internal/assessment"
@@ -12,17 +11,29 @@ import (
 	"zabbix-proxy/internal/dataway"
 )
 
+func normalizeConsoleURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
 func (g *Gateway) allowConsoleProbe(destination, active string) error {
-	if destination != active && !slices.Contains(g.Config.Console.ProbeURLs, destination) {
-		return fmt.Errorf("该探测地址未在服务端 console.probe_urls 中授权")
+	dest := normalizeConsoleURL(destination)
+	if dest == normalizeConsoleURL(active) {
+		return nil
 	}
-	return nil
+	for _, allowed := range g.Config.Console.ProbeURLs {
+		if dest == normalizeConsoleURL(allowed) {
+			return nil
+		}
+	}
+	return fmt.Errorf("该探测地址未在服务端 console.probe_urls 中授权")
 }
 
 func (g *Gateway) consoleTokenPath(kind, destination, path, activeURL, activePath string) (string, error) {
 	if path == "" {
 		return "", fmt.Errorf("请提供新 Token")
 	}
+	destination = normalizeConsoleURL(destination)
+	activeURL = normalizeConsoleURL(activeURL)
 	resolve := func(path string) string {
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(filepath.Dir(g.Config.Path), path)

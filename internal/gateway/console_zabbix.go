@@ -13,9 +13,24 @@ import (
 
 func (g *Gateway) consoleZabbix(a config.API, token string, selection bool) (config.API, string, error) {
 	a.URL = strings.TrimRight(strings.TrimSpace(a.URL), "/")
-	if parsed, err := url.Parse(a.URL); err == nil && !strings.HasSuffix(parsed.Path, ".php") {
-		parsed.Path += "/api_jsonrpc.php"
-		a.URL = parsed.String()
+	var active config.API
+	if source := g.source.Load(); source != nil && source.API != nil {
+		active = *source.API
+	}
+	keepRaw := a.URL == normalizeConsoleURL(active.URL)
+	if !keepRaw {
+		for _, allowed := range g.Config.Console.ProbeURLs {
+			if a.URL == normalizeConsoleURL(allowed) {
+				keepRaw = true
+				break
+			}
+		}
+	}
+	if !keepRaw {
+		if parsed, err := url.Parse(a.URL); err == nil && !strings.HasSuffix(parsed.Path, ".php") {
+			parsed.Path += "/api_jsonrpc.php"
+			a.URL = parsed.String()
+		}
 	}
 	a.TokenFile = strings.TrimSpace(a.TokenFile)
 	if a.Interval == "" {
@@ -36,10 +51,6 @@ func (g *Gateway) consoleZabbix(a config.API, token string, selection bool) (con
 	if token != "" {
 		token, err = config.ValidateAPIToken(token)
 	} else {
-		var active config.API
-		if source := g.source.Load(); source != nil && source.API != nil {
-			active = *source.API
-		}
 		path, err := g.consoleTokenPath("zabbix", a.URL, a.TokenFile, active.URL, active.TokenFile)
 		if err != nil {
 			return a, "", err

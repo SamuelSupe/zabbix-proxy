@@ -48,11 +48,14 @@ func snapshotSecrets(s *config.Snapshot) (map[string]bool, map[string]bool, bool
 		template *config.Template
 	}
 	visited := map[scopedTemplate]bool{}
+	visitedDiscovery := map[*config.Discovery]bool{}
+	visitedHost := map[*config.Host]bool{}
 	var host func(config.Host) bool
 	var items func([]config.Item)
 	items = func(list []config.Item) {
 		for _, it := range list {
-			if d := it.Discovery; d != nil {
+			if d := it.Discovery; d != nil && !visitedDiscovery[d] {
+				visitedDiscovery[d] = true
 				items(d.Prototypes)
 				for i := range d.Hosts {
 					p := &d.Hosts[i]
@@ -79,7 +82,8 @@ func snapshotSecrets(s *config.Snapshot) (map[string]bool, map[string]bool, bool
 			add(iface.PrivPassphrase)
 		}
 		items(h.Items)
-		if h.DiscoveryDefinition != nil {
+		if h.DiscoveryDefinition != nil && !visitedHost[h.DiscoveryDefinition] {
+			visitedHost[h.DiscoveryDefinition] = true
 			sensitive = host(*h.DiscoveryDefinition) || sensitive
 		}
 		return sensitive
@@ -89,7 +93,8 @@ func snapshotSecrets(s *config.Snapshot) (map[string]bool, map[string]bool, bool
 	}
 	// Derived hosts can carry inherited credentials under a newly expanded
 	// hostname. Match their stored values against credentials already scoped
-	// and collected from the static graph.
+	// and collected from the static graph, and propagate sensitivity transitively
+	// across multi-hop nested discovered hosts.
 	for _, h := range s.Hosts {
 		if h.DiscoveryParent != 0 && !sensitiveHosts[h.Name] {
 			for _, value := range h.Macros {
@@ -100,11 +105,26 @@ func snapshotSecrets(s *config.Snapshot) (map[string]bool, map[string]bool, bool
 			}
 		}
 	}
+	for changed := true; changed; {
+		changed = false
+		for _, h := range s.Hosts {
+			if h.DiscoveryParent != 0 && !sensitiveHosts[h.Name] && sensitiveHosts[h.DiscoveryOwner] {
+				sensitiveHosts[h.Name] = true
+				changed = true
+			}
+		}
+	}
 	return values, sensitiveHosts, legacy
 }
 
 func redactActiveObjects(r *Report, s *config.Snapshot) {
 	values, sensitiveHosts, legacy := snapshotSecrets(s)
+	redactedHosts := map[string]bool{}
+	for _, origin := range s.Origins {
+		if origin.Kind == "host" && slices.Contains(origin.RedactedFields, "host") {
+			redactedHosts[origin.Host] = true
+		}
+	}
 	derivedHosts := map[string]bool{}
 	derivedItems := map[string]bool{}
 	for _, h := range s.Hosts {
@@ -127,20 +147,36 @@ func redactActiveObjects(r *Report, s *config.Snapshot) {
 			}
 		}
 	}
-	if legacy || len(derivedHosts)+len(derivedItems) > 0 {
+	if legacy || len(derivedHosts)+len(derivedItems)+len(redactedHosts) > 0 {
 		for i := range r.Objects {
 			o := &r.Objects[i]
 			if legacy || derivedHosts[o.Host] || derivedItems[o.Ref] {
+				if o.Kind == "trigger_prototype" {
+					o.Name = "<redacted>"
+				}
 				for _, field := range macroDisplayFields(o.Kind) {
 					if _, ok := o.Effective[field]; ok {
 						o.Effective[field] = "<redacted>"
 					}
 				}
 			}
+			if redactedHosts[o.Host] {
+				if o.Kind == "host" {
+					o.Name = "<redacted>"
+				}
+				o.Host = "<redacted>"
+			}
 		}
 	}
 	if len(values) > 0 {
-		scrubObjects(r, secretReplacer(slices.Collect(maps.Keys(values))))
+		scrub := secretReplacer(slices.Collect(maps.Keys(values)))
+		scrubObjects(r, scrub)
+		if len(r.Sources) > 0 {
+			r.Sources = slices.Clone(r.Sources)
+			for i := range r.Sources {
+				r.Sources[i].Name = scrub(r.Sources[i].Name)
+			}
+		}
 	}
 }
 
@@ -149,6 +185,13 @@ func markDerivedItem(refs map[string]bool, host, key, kind string, it config.Ite
 	if d := it.Discovery; d != nil {
 		for _, p := range d.Prototypes {
 			markDerivedItem(refs, host, key+"/prototype/"+p.Key, "item_prototype", p)
+		}
+		for _, tr := range d.Triggers {
+			tkey := tr.ID
+			if tkey == "" {
+				tkey = tr.Name
+			}
+			refs[Hash([]string{"trigger_prototype", host, key + "/" + tkey})[:24]] = true
 		}
 	}
 }
@@ -192,7 +235,7 @@ func scrubObjects(r *Report, scrub func(string) string) {
 func macroDisplayFields(kind string) []string {
 	switch kind {
 	case "item", "item_prototype":
-		return []string{"delay", "timeout", "history", "snmp_interface", "snmp_oid", "icmp_interface"}
+		return []string{"delay", "timeout", "history", "agent_interface", "snmp_interface", "snmp_oid", "icmp_interface"}
 	case "agent_interface":
 		return []string{"address", "ip", "dns"}
 	case "snmp_interface":

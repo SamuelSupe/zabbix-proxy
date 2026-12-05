@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -31,6 +32,9 @@ func (ids receiptIDs) contains(id uint64) bool {
 }
 
 func (ids receiptIDs) add(id uint64) receiptIDs {
+	if id == 0 {
+		return ids
+	}
 	i := sort.Search(len(ids), func(i int) bool { return ids[i][1] >= id-1 })
 	if i == len(ids) {
 		return boundRanges(append(ids, [2]uint64{id, id}))
@@ -117,8 +121,8 @@ func (s *Store) dropAgentSession(session string) {
 
 func (s *Store) rebuildAgentSessions() {
 	s.agentSessions = nil
-	for key, ids := range s.data.AgentReceipts {
-		s.data.AgentReceipts[key] = boundRanges(ids)
+	for _, key := range slices.Sorted(maps.Keys(s.data.AgentReceipts)) {
+		s.data.AgentReceipts[key] = boundRanges(s.data.AgentReceipts[key])
 		s.trackAgentSession(key, false)
 	}
 }

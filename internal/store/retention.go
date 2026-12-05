@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,13 +15,36 @@ import (
 )
 
 func InventoryStateKey(host, field string, epoch int64) string {
-	sum := sha256.Sum256([]byte(host + "\x00" + field))
-	return fmt.Sprintf("inventory:%s:%d", hex.EncodeToString(sum[:16]), epoch)
+	h := sha256.New()
+	var zero [1]byte
+	h.Write([]byte(host))
+	h.Write(zero[:])
+	h.Write([]byte(field))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var buf [64]byte
+	out := append(buf[:0], "inventory:"...)
+	var hexBuf [32]byte
+	hex.Encode(hexBuf[:], sum[:16])
+	out = append(out, hexBuf[:]...)
+	out = append(out, ':')
+	out = strconv.AppendInt(out, epoch, 10)
+	return string(out)
 }
 
 func TrendEvaluationKey(host string, trigger config.Trigger, zone string) string {
-	sum := sha256.Sum256([]byte(trigger.Expression + "\x00" + trigger.Recovery + "\x00" + zone))
-	return "trendeval:" + host + ":" + trigger.ID + ":" + hex.EncodeToString(sum[:16])
+	h := sha256.New()
+	var zero [1]byte
+	h.Write([]byte(trigger.Expression))
+	h.Write(zero[:])
+	h.Write([]byte(trigger.Recovery))
+	h.Write(zero[:])
+	h.Write([]byte(zone))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var hexBuf [32]byte
+	hex.Encode(hexBuf[:], sum[:16])
+	return "trendeval:" + host + ":" + trigger.ID + ":" + string(hexBuf[:])
 }
 
 // Keep crash-recoverable retention decisions ahead of the snapshot drops
@@ -71,6 +93,11 @@ type retentionSummary struct {
 	active, activeRules, retained, protectedItems    map[int64]bool
 	protectedHosts, protectedState, preprocessEpochs map[string]bool
 	drops                                            []int64
+}
+
+type cachedRetention struct {
+	revision int64
+	summary  retentionSummary
 }
 
 func summarizeRetention(revisions map[int64]json.RawMessage, current *config.Snapshot, activeRevision int64, pinned map[int64]bool) (retentionSummary, error) {
@@ -156,6 +183,31 @@ func summarizeRetention(revisions map[int64]json.RawMessage, current *config.Sna
 func (s *Store) retentionView(ctx context.Context) (retentionSummary, int64, error) {
 	for {
 		revision := s.data.Revision
+		singleActive := len(s.data.Snapshots) == 1
+		if singleActive {
+			if _, ok := s.data.Snapshots[revision]; !ok {
+				singleActive = false
+			}
+		}
+		if singleActive {
+			for rev := range s.snapshotPins {
+				if rev != revision {
+					singleActive = false
+					break
+				}
+			}
+		}
+		if singleActive {
+			for rev := range s.queuedRevisions {
+				if rev != revision {
+					singleActive = false
+					break
+				}
+			}
+		}
+		if singleActive && s.retentionCache != nil && s.retentionCache.revision == revision {
+			return s.retentionCache.summary, revision, nil
+		}
 		pinned := map[int64]bool{revision: true}
 		for rev := range s.snapshotPins {
 			pinned[rev] = true
@@ -186,6 +238,9 @@ func (s *Store) retentionView(ctx context.Context) (retentionSummary, int64, err
 		if newPin {
 			continue
 		}
+		if err == nil && singleActive && len(summary.drops) == 0 {
+			s.retentionCache = &cachedRetention{revision: revision, summary: summary}
+		}
 		oldest := revision
 		for rev := range pinned {
 			oldest = min(oldest, rev)
@@ -200,25 +255,69 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
 		return false, err
 	}
 	t := &b.tx
-	policies := summary.policies
-	for id, policy := range s.data.RetiredRetention {
-		if policies[id].Revision < policy.Revision {
-			policies[id] = policy
+	policyOf := func(id int64) itemRetention {
+		p := summary.policies[id]
+		if retired, ok := s.data.RetiredRetention[id]; ok && p.Revision < retired.Revision {
+			return retired
 		}
+		return p
 	}
-	retained := summary.retained
+	var retained map[int64]bool
+	if len(summary.retained) > 0 {
+		retained = maps.Clone(summary.retained)
+	}
+	markRetained := func(id int64) {
+		if summary.active[id] {
+			return
+		}
+		if retained == nil {
+			hint := len(s.trendKeys) - len(summary.active)
+			if hint < 8 {
+				hint = 8
+			}
+			retained = make(map[int64]bool, hint)
+		}
+		retained[id] = true
+	}
+	for s.inboxHead < len(s.inboxOrder) {
+		if _, ok := s.data.Inbox[s.inboxOrder[s.inboxHead]]; ok {
+			break
+		}
+		s.inboxHead++
+	}
 	oldestInput := s.data.NextInput + 1
-	for input := range s.data.Inbox {
-		oldestInput = min(oldestInput, input)
+	if s.inboxHead < len(s.inboxOrder) {
+		oldestInput = s.inboxOrder[s.inboxHead]
+	}
+	var durations map[string]time.Duration
+	parseDuration := func(raw string) (time.Duration, error) {
+		switch raw {
+		case "7d":
+			return 7 * 24 * time.Hour, nil
+		case "365d":
+			return 365 * 24 * time.Hour, nil
+		}
+		if d, ok := durations[raw]; ok {
+			return d, nil
+		}
+		d, err := config.Duration(raw)
+		if err != nil {
+			return 0, err
+		}
+		if durations == nil {
+			durations = make(map[string]time.Duration)
+		}
+		durations[raw] = d
+		return d, nil
 	}
 	// Keep the last configured policy of retired items that still own history
 	// or trends. A pending sample can create either before its pin is released.
 	for id, rows := range s.data.History {
-		duration := policies[id].History
+		duration := policyOf(id).History
 		if duration == "" {
 			duration = "7d"
 		}
-		d, err := config.Duration(duration)
+		d, err := parseDuration(duration)
 		if err != nil {
 			return false, err
 		}
@@ -230,11 +329,12 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
 			t.Prune[id] = cutoff
 		}
 		if len(rows) > 0 && rows[len(rows)-1].Clock >= cutoff {
-			retained[id] = true
+			markRetained(id)
 		}
 	}
 	objectCutoff := now.Add(-24 * time.Hour).UnixNano()
 	receiptCutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	usmClockCutoff := now.Add(-30 * 24 * time.Hour).Unix()
 	for session := range s.data.AgentReceipts {
 		key := agentReceiptLastSeen + session
 		stamp, _ := strconv.ParseInt(s.data.State[key], 10, 64)
@@ -272,8 +372,17 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
 			retiredAt, _ := strconv.ParseInt(revision, 10, 64)
 			return err == nil && id < oldestInput && retiredAt <= oldestRevision
 		case strings.HasPrefix(key, "snmp:usm-clock:"):
-			var clock struct{ Host string }
-			return json.Unmarshal([]byte(raw), &clock) == nil && clock.Host != "" && !summary.protectedHosts[clock.Host]
+			var clock struct {
+				Host     string
+				Observed int64
+			}
+			if json.Unmarshal([]byte(raw), &clock) != nil {
+				return false
+			}
+			if clock.Host != "" && !summary.protectedHosts[clock.Host] {
+				return true
+			}
+			return clock.Observed > 0 && clock.Observed < usmClockCutoff
 		case strings.HasPrefix(key, snmpObjectReceiptPrefix):
 			stamp, err := strconv.ParseInt(raw, 10, 64)
 			return err == nil && stamp < objectCutoff
@@ -301,18 +410,21 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
 		}
 	}
 	for id, rows := range s.trendKeys {
-		duration := policies[id].Trends
+		duration := policyOf(id).Trends
 		if duration == "" {
 			duration = "365d"
 		}
-		d, err := config.Duration(duration)
+		d, err := parseDuration(duration)
 		if err != nil {
 			return false, err
 		}
 		cutoff := now.Add(-d).Unix() - 3600
-		end := sort.Search(len(rows), func(i int) bool { return rows[i].hour >= cutoff })
+		end := 0
+		if len(rows) > 0 && rows[0].hour < cutoff {
+			end = trendCutoffIndex(rows, cutoff)
+		}
 		if end < len(rows) {
-			retained[id] = true
+			markRetained(id)
 		}
 		// Maintenance apply removes whole prefixes without shifting the remaining keys.
 		for i := 0; i < end; i++ {
@@ -324,7 +436,7 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
 		}
 	}
 	for id := range retained {
-		if policy := policies[id]; !summary.active[id] && policy.Revision != 0 && s.data.RetiredRetention[id] != policy {
+		if policy := policyOf(id); !summary.active[id] && policy.Revision != 0 && s.data.RetiredRetention[id] != policy {
 			if err := b.reserve(len(policy.History) + len(policy.Trends)); err != nil {
 				return false, err
 			}
@@ -378,4 +490,17 @@ func (s *Store) pruneState(b *pruneBatch, now time.Time) (bool, error) {
 		t.DropSnapshots = append(t.DropSnapshots, rev)
 	}
 	return len(summary.drops) > 0, b.flush()
+}
+
+func trendCutoffIndex(rows []trendKey, cutoff int64) int {
+	lo, hi := 0, len(rows)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if rows[mid].hour < cutoff {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }

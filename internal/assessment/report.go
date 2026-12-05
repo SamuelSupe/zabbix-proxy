@@ -178,6 +178,7 @@ func inventory(c *config.Config, compiled bool) []Object {
 		for _, s := range h.SNMPInterfaces {
 			out = append(out, object("snmp_interface", h.Name, s.ID, true, s.Meta, map[string]any{"address": s.Address, "ip": s.IP, "dns": s.DNS, "use_ip": s.UseIP, "version": s.Version, "security_name": s.SecurityName, "security_level": s.SecurityLevel, "auth_protocol": s.AuthProtocol, "priv_protocol": s.PrivProtocol, "max_repetitions": s.MaxRepetitions, "combined_requests": config.Active(s.Combined), "community_configured": s.Community != "" || s.CommunityFile != "", "authentication_configured": s.AuthPassphrase != "" || s.AuthPassphraseFile != "", "privacy_configured": s.PrivPassphrase != "" || s.PrivPassphraseFile != ""}))
 		}
+		visitedDiscovery := map[*config.Discovery]bool{}
 		var item func(config.Item, string, bool)
 		item = func(it config.Item, key string, prototype bool) {
 			kind := "item"
@@ -220,7 +221,8 @@ func inventory(c *config.Config, compiled bool) []Object {
 				fields["snmp_oid"] = SafeKey(it.SNMPOID)
 			}
 			out = append(out, object(kind, h.Name, key, config.Active(h.Enabled) && config.Active(it.Enabled), it.Meta, fields))
-			if d := it.Discovery; d != nil {
+			if d := it.Discovery; d != nil && !visitedDiscovery[d] {
+				visitedDiscovery[d] = true
 				for _, p := range d.Prototypes {
 					if p.Mode == "" {
 						p.Mode = mode
@@ -237,7 +239,15 @@ func inventory(c *config.Config, compiled bool) []Object {
 					item(p, key+"/prototype/"+p.Key, true)
 				}
 				for _, tr := range d.Triggers {
-					out = append(out, object("trigger_prototype", h.Name, key+"/"+tr.Name, config.Active(tr.Enabled), tr.Meta, map[string]any{"severity": tr.Severity}))
+					tkey := tr.ID
+					if tkey == "" {
+						tkey = tr.Name
+					}
+					obj := object("trigger_prototype", h.Name, key+"/"+tkey, config.Active(tr.Enabled), tr.Meta, map[string]any{"severity": tr.Severity})
+					if tr.Name != "" {
+						obj.Name = SafeKey(key) + "/" + SafeKey(tr.Name)
+					}
+					out = append(out, obj)
 				}
 			}
 		}
@@ -280,51 +290,113 @@ func capabilities() []Capability {
 		{"other_collectors", "out_of_scope", "Additional simple checks, Server-Proxy protocol, notifications and remote command actions are excluded.", "See the Agent, SNMP and ICMP capability entries."},
 	}
 }
-func redactReport(r *Report, c *config.Config) {
-	if c == nil || len(r.Diagnostics) == 0 {
-		return
+func collectConfigSecrets(c *config.Config, includeFiles bool) []string {
+	if c == nil {
+		return nil
 	}
 	secrets := append([]string(nil), c.ResolvedSecrets...)
-	add := func(m map[string]string) {
+	addValue := func(v string) {
+		if v != "" {
+			secrets = append(secrets, v)
+		}
+	}
+	addMacros := func(m map[string]string) {
 		for name, v := range m {
 			if v != "" && config.SensitiveMacroName(name) {
 				secrets = append(secrets, v)
 			}
 		}
 	}
+	seenFiles := map[string]bool{}
 	addFile := func(path string) {
-		if path == "" {
+		if !includeFiles || path == "" || seenFiles[path] {
 			return
 		}
+		seenFiles[path] = true
 		if b, err := config.ReadRegularFile(path, 65536); err == nil {
 			if value := strings.TrimSpace(string(b)); value != "" {
 				secrets = append(secrets, value)
 			}
 		}
 	}
-	add(c.Macros)
-	for _, h := range c.Hosts {
-		add(h.Macros)
-		addFile(h.PSKFile)
-		for _, s := range h.SNMPInterfaces {
-			for _, value := range []string{s.Community, s.AuthPassphrase, s.PrivPassphrase} {
-				if value != "" {
-					secrets = append(secrets, value)
+	visitedDiscovery := map[*config.Discovery]bool{}
+	visitedHost := map[*config.Host]bool{}
+	visitedTemplate := map[*config.Template]bool{}
+	var collectHost func(config.Host)
+	var collectItems func([]config.Item)
+	collectItems = func(items []config.Item) {
+		for _, it := range items {
+			if d := it.Discovery; d != nil && !visitedDiscovery[d] {
+				visitedDiscovery[d] = true
+				collectItems(d.Prototypes)
+				for i := range d.Hosts {
+					hp := &d.Hosts[i]
+					addMacros(hp.Macros)
+					collectHost(hp.Host)
+					for j := range hp.Templates {
+						tpl := &hp.Templates[j]
+						if !visitedTemplate[tpl] {
+							visitedTemplate[tpl] = true
+							addMacros(tpl.Macros)
+							collectItems(tpl.Items)
+						}
+					}
 				}
-			}
-			for _, path := range []string{s.CommunityFile, s.AuthPassphraseFile, s.PrivPassphraseFile} {
-				addFile(path)
 			}
 		}
 	}
+	collectHost = func(h config.Host) {
+		addMacros(h.Macros)
+		addFile(h.PSKFile)
+		for _, s := range h.SNMPInterfaces {
+			addValue(s.Community)
+			addValue(s.AuthPassphrase)
+			addValue(s.PrivPassphrase)
+			addFile(s.CommunityFile)
+			addFile(s.AuthPassphraseFile)
+			addFile(s.PrivPassphraseFile)
+		}
+		collectItems(h.Items)
+		if h.DiscoveryDefinition != nil && !visitedHost[h.DiscoveryDefinition] {
+			visitedHost[h.DiscoveryDefinition] = true
+			collectHost(*h.DiscoveryDefinition)
+		}
+	}
+	addMacros(c.Macros)
+	for _, h := range c.Hosts {
+		collectHost(h)
+	}
 	for _, t := range c.Templates {
-		add(t.Macros)
+		addMacros(t.Macros)
+		collectItems(t.Items)
 	}
 	addFile(c.Dataway.TokenFile)
+	addFile(c.Console.TokenFile)
 	if c.API != nil {
 		addFile(c.API.TokenFile)
 	}
+	if c.Vault != nil {
+		addFile(c.Vault.TokenFile)
+	}
+	return secrets
+}
+
+func redactReport(r *Report, c *config.Config) {
+	if c == nil {
+		return
+	}
+	secrets := collectConfigSecrets(c, true)
 	scrub := secretReplacer(secrets)
+	if len(secrets) > 0 {
+		scrubObjects(r, scrub)
+		r.Sources = slices.Clone(r.Sources)
+		for i := range r.Sources {
+			r.Sources[i].Name = scrub(r.Sources[i].Name)
+		}
+	}
+	if len(r.Diagnostics) == 0 {
+		return
+	}
 	// Use the full structured key, including quoted or nested brackets. Guessed
 	// closing brackets in free-form errors can expose part of a parameter.
 	keys := make(map[string]string)
@@ -347,6 +419,12 @@ func redactReport(r *Report, c *config.Config) {
 		d.Message = scrub(message)
 		d.Object = scrub(SafeKey(d.Object))
 		d.Host = scrub(d.Host)
+		if d.Location != nil {
+			loc := *d.Location
+			loc.Path = scrub(loc.Path)
+			loc.Source.Name = scrub(loc.Source.Name)
+			d.Location = &loc
+		}
 	}
 }
 func Prepare(ctx context.Context, path string, current ...*config.Snapshot) *Candidate {
@@ -425,10 +503,6 @@ func PrepareConfig(ctx context.Context, c *config.Config, current ...*config.Sna
 		}
 	}
 	out.Report.Diagnostics = dedup
-	// A literal field can coincide with a secret used elsewhere in the config.
-	if len(merged.ResolvedSecrets) > 0 {
-		scrubObjects(&out.Report, secretReplacer(slices.Clone(merged.ResolvedSecrets)))
-	}
 	redactReport(&out.Report, merged)
 	return out
 }
@@ -442,22 +516,31 @@ func (c *Candidate) Error() error {
 // ActiveReport uses only durable snapshot metadata. It remains available while
 // local files are invalid or the upstream API is unreachable.
 func ActiveReport(s *config.Snapshot) Report {
+	if s == nil {
+		return Report{SchemaVersion: 1, Status: "active", View: "active", Counts: map[string]int{}, Capabilities: capabilities(), Preprocessing: engine.PreprocessingTypes(), Functions: engine.ExpressionFunctions(), Diagnostics: []config.Diagnostic{}, Objects: []Object{}, GraphValidation: "passed"}
+	}
 	r := Report{SchemaVersion: 1, Status: "active", View: "active", ActiveRevision: s.Revision, ActiveHash: s.Hash, Sources: s.Sources, Counts: map[string]int{}, Capabilities: capabilities(), Preprocessing: engine.PreprocessingTypes(), Functions: engine.ExpressionFunctions(), Diagnostics: []config.Diagnostic{}, GraphValidation: "passed", Objects: inventory(&config.Config{Hosts: s.Hosts, Correlations: s.Correlations}, true)}
 	indexed := map[string]config.ObjectOrigin{}
 	masks := make(map[string][]string)
 	for _, origin := range s.Origins {
 		ref := Hash([]string{origin.Kind, origin.Host, origin.Key})[:24]
 		indexed[ref] = origin
+		protoRef := ""
+		if origin.Kind == "item" && strings.Contains(origin.Key, "/prototype/") {
+			protoRef = Hash([]string{"item_prototype", origin.Host, origin.Key})[:24]
+			indexed[protoRef] = origin
+		}
 		if len(origin.RedactedFields) > 0 {
 			masks[ref] = origin.RedactedFields
-			if origin.Kind == "item" && strings.Contains(origin.Key, "/prototype/") {
-				masks[Hash([]string{"item_prototype", origin.Host, origin.Key})[:24]] = origin.RedactedFields
+			if protoRef != "" {
+				masks[protoRef] = origin.RedactedFields
 			}
 		}
 		if origin.Kind == "template" {
 			r.Objects = append(r.Objects, object("template", "", origin.Key, true, &config.Metadata{Fields: origin.Fields}, nil))
 		}
 	}
+	sort.Slice(r.Objects, func(i, j int) bool { return r.Objects[i].Ref < r.Objects[j].Ref })
 	for i := range r.Objects {
 		o := &r.Objects[i]
 		if o.Kind == "service" {
@@ -474,6 +557,18 @@ func ActiveReport(s *config.Snapshot) Report {
 		}
 		r.Counts[o.Kind]++
 		for _, field := range masks[o.Ref] {
+			if field == "name" && o.Kind == "trigger_prototype" {
+				if origin, ok := indexed[o.Ref]; ok {
+					if idx := strings.LastIndex(origin.Key, "/"); idx >= 0 {
+						o.Name = SafeKey(origin.Key[:idx]) + "/<redacted>"
+					} else {
+						o.Name = "<redacted>"
+					}
+				} else {
+					o.Name = "<redacted>"
+				}
+				continue
+			}
 			if _, exists := o.Effective[field]; exists {
 				o.Effective[field] = "<redacted>"
 			}

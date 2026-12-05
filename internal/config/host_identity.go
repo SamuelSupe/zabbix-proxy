@@ -47,6 +47,9 @@ func alignHostIdentities(previous []Host, next *Snapshot, revision int64) error 
 		if h.SourceID == "" {
 			found = false
 		}
+		if !found && h.PreviousName != "" {
+			index, found = byName[h.PreviousName]
+		}
 		if !found {
 			index, found = byName[h.Name]
 			if owner, exists := reserved[index]; found && exists && owner != i {
@@ -57,10 +60,7 @@ func alignHostIdentities(previous []Host, next *Snapshot, revision int64) error 
 			}
 		}
 		if !found && h.PreviousName != "" {
-			index, found = byName[h.PreviousName]
-			if !found {
-				return fmt.Errorf("host %s: previous_host %s does not identify an existing host", h.Name, h.PreviousName)
-			}
+			return fmt.Errorf("host %s: previous_host %s does not identify an existing host", h.Name, h.PreviousName)
 		}
 		if !found {
 			if h.StateIdentity == "" && identitiesInUse[h.Name] {
@@ -126,26 +126,26 @@ func alignTriggerIdentities(old, next *Host) {
 		first, ok := byNative[native]
 		if !ok {
 			first = len(old.Triggers)
-		}
-		for _, j := range bySource[after.SourceID] {
-			before := old.Triggers[j]
-			if native == "" || nativeObjectID(before.APISourceID, before.SourceID, "trigger") == "" {
-				first = min(first, j)
-				break
+			for _, j := range bySource[after.SourceID] {
+				before := old.Triggers[j]
+				if native == "" || nativeObjectID(before.APISourceID, before.SourceID, "trigger") == "" {
+					first = min(first, j)
+					break
+				}
 			}
-		}
-		for _, j := range byLegacyName[after.Name] {
-			if j >= first {
-				break
-			}
-			before := old.Triggers[j]
-			if native != "" && before.APISourceID != "" {
-				continue
-			}
-			legacy := before.AutoID || before.ID == digest([]byte(HostIdentity(*old) + "\x00" + before.Name))[:32]
-			if before.ID == after.SourceID || legacy && (after.AutoID || after.SourceID != "" && rebindReferences(before.Expression, renames) == after.Expression && rebindReferences(before.Recovery, renames) == after.Recovery) {
-				first = j
-				break
+			for _, j := range byLegacyName[after.Name] {
+				if j >= first {
+					break
+				}
+				before := old.Triggers[j]
+				if native != "" && before.APISourceID != "" {
+					continue
+				}
+				legacy := before.AutoID || before.ID == digest([]byte(HostIdentity(*old) + "\x00" + before.Name))[:32]
+				if before.ID == after.SourceID || legacy && (after.AutoID || after.SourceID != "" && rebindReferences(before.Expression, renames) == after.Expression && rebindReferences(before.Recovery, renames) == after.Recovery) {
+					first = j
+					break
+				}
 			}
 		}
 		if first < len(old.Triggers) {

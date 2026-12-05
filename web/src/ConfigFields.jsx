@@ -11,9 +11,9 @@ export function TemplateBindings({templates,value=[],exclude,onChange}){
 }
 
 export function MappingField({label,value={},original=value,local={},onChange,onValidity,macro=false}){
- const [rows,setRows]=useState(()=>Object.entries(value).flatMap(([key,value])=>(Array.isArray(value)?value:[value]).map(value=>({key,value}))).map((row,id)=>({...row,id}))),[error,setError]=useFeedback();
- const nextId=useRef(rows.length),initial=useRef(original);
- const hasInherited=rows.some(row=>Object.hasOwn(initial.current,row.key)&&!Object.hasOwn(local,row.key));
+ const [rows,setRows]=useState(()=>Object.entries(value).flatMap(([key,val])=>(Array.isArray(val)?val:[val]).map(val=>({key,value:val}))).map((row,id)=>({...row,id,inherited:Object.hasOwn(original||{},row.key)&&!Object.hasOwn(local||{},row.key)}))),[error,setError]=useFeedback();
+ const nextId=useRef(rows.length);
+ const hasInherited=rows.some(row=>row.inherited);
  function edit(next){
   setRows(next);
   const keys=next.map(row=>row.key.trim());
@@ -21,8 +21,8 @@ export function MappingField({label,value={},original=value,local={},onChange,on
   setError(message);onValidity(Boolean(message));
   if(!message){const result=Object.create(null);next.forEach((row,i)=>{const key=keys[i];if(macro||!Object.hasOwn(result,key))result[key]=row.value;else result[key]=[...(Array.isArray(result[key])?result[key]:[result[key]]),row.value];});onChange(result);}
  }
- return <div className="mapping-field"><div className="section-title"><h3>{label}</h3><Button type="button" quiet onClick={()=>edit([...rows,{id:nextId.current++,key:'',value:''}])}>{msg("添加{0}", macro?msg("宏"):msg("标签"))}</Button></div>
-  {!!rows.length&&<div className="table-scroll"><table><thead><tr><th>{msg("名称")}</th><th>{msg("值")}</th>{hasInherited&&<th>{msg("来源")}</th>}<th>{msg("操作")}</th></tr></thead><tbody>{rows.map((row,i)=>{const inherited=Object.hasOwn(initial.current,row.key)&&!Object.hasOwn(local,row.key);return <tr key={row.id}><td><input aria-label={msg("{0} {1} 名称", label, i+1)} className="mono" placeholder={macro?'{$NAME}':'env'} readOnly={inherited} value={row.key} onChange={e=>edit(rows.map((r,j)=>j===i?{...r,key:e.target.value}:r))}/></td><td><input aria-label={msg("{0} {1} 值", label, i+1)} value={row.value} onChange={e=>edit(rows.map((r,j)=>j===i?{...r,value:e.target.value}:r))}/></td>{hasInherited&&<td><small>{inherited?msg("继承 / 导入"):msg("本地")}</small></td>}<td>{!inherited?<button type="button" className="text-button" aria-label={msg("移除{0} {1}", label, i+1)} onClick={()=>edit(rows.filter((_,j)=>i!==j))}>{msg("移除")}</button>:<small title={msg("继承值可在此覆盖；移除请修改原模板或导入来源。")}>{msg("可覆盖值")}</small>}</td></tr>;})}</tbody></table></div>}
+ return <div className="mapping-field"><div className="section-title"><h3>{label}</h3><Button type="button" quiet onClick={()=>edit([...rows,{id:nextId.current++,key:'',value:'',inherited:false}])}>{msg("添加{0}", macro?msg("宏"):msg("标签"))}</Button></div>
+  {!!rows.length&&<div className="table-scroll"><table><thead><tr><th>{msg("名称")}</th><th>{msg("值")}</th>{hasInherited&&<th>{msg("来源")}</th>}<th>{msg("操作")}</th></tr></thead><tbody>{rows.map((row,i)=>{const inherited=Boolean(row.inherited);return <tr key={row.id}><td><input aria-label={msg("{0} {1} 名称", label, i+1)} className="mono" placeholder={macro?'{$NAME}':'env'} readOnly={inherited} value={row.key} onChange={e=>edit(rows.map((r,j)=>j===i?{...r,key:e.target.value}:r))}/></td><td><input aria-label={msg("{0} {1} 值", label, i+1)} value={row.value} onChange={e=>edit(rows.map((r,j)=>j===i?{...r,value:e.target.value}:r))}/></td>{hasInherited&&<td><small>{inherited?msg("继承 / 导入"):msg("本地")}</small></td>}<td>{!inherited?<button type="button" className="text-button" aria-label={msg("移除{0} {1}", label, i+1)} onClick={()=>edit(rows.filter((_,j)=>i!==j))}>{msg("移除")}</button>:<small title={msg("继承值可在此覆盖；移除请修改原模板或导入来源。")}>{msg("可覆盖值")}</small>}</td></tr>;})}</tbody></table></div>}
   {error&&<p className="error-text" role="alert">{error}</p>}
  </div>;
 }

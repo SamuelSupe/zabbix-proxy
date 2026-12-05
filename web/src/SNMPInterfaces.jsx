@@ -1,14 +1,17 @@
 import {msg} from './i18n.js';
 import React from 'react';
-import {Button,Field} from './ui';
+import {Button,CommaListInput,Field} from './ui';
 
 const authProtocols=['MD5','SHA1','SHA224','SHA256','SHA384','SHA512'];
 const privProtocols=['DES','AES128','AES192','AES256','AES192C','AES256C'];
 
 export default function SNMPInterfaces({value=[],onChange}){
- const update=(index,patch)=>onChange(value.map((row,i)=>i===index?{...row,...patch}:row));
+ const update=(index,patch)=>onChange(value.map((row,i)=>{if(i!==index)return row;const next={...row,...patch};for(const [k,v] of Object.entries(patch)){if(v===undefined)delete next[k];}return next;}));
  function secret(index,key,next){
-  const row={...value[index],[key]:next};if(next)delete row[key+'_file'];onChange(value.map((v,i)=>i===index?row:v));
+  const row={...value[index]};
+  if(next==='')delete row[key];
+  else row[key]=next;
+  onChange(value.map((v,i)=>i===index?row:v));
  }
  function add(){let n=1;while(value.some(v=>v.id==='snmp'+n))n++;onChange([...value,{id:'snmp'+n,address:'',version:'2c',main:!value.length,max_repetitions:10,combined_requests:true}]);}
  return <fieldset className="form-section"><legend>{msg("SNMP 接口")}</legend>
@@ -30,11 +33,11 @@ export default function SNMPInterfaces({value=[],onChange}){
    </div>
    <details><summary>{msg("请求选项、凭据引用与 Trap 来源")}</summary><div className="form-grid">
     <Field label={msg("传输方式")}><select value={row.transport||'udp'} onChange={e=>update(index,{transport:e.target.value})}><option value="udp">UDP</option><option value="tcp">TCP</option></select></Field>
-    <Field label={msg("最大重复次数")} hint={msg("v2c/v3 的 walk 与 discovery；1–2147483647")}><input type="number" min="1" max="2147483647" value={row.max_repetitions??10} onChange={e=>update(index,{max_repetitions:Number(e.target.value)})}/></Field>
-    <Field label={msg("重试次数")}><input type="number" min="0" max="5" value={row.retries??1} onChange={e=>update(index,{retries:Number(e.target.value)})}/></Field>
+    <Field label={msg("最大重复次数")} hint={msg("v2c/v3 的 walk 与 discovery；1–2147483647")}><input type="number" min="1" max="2147483647" placeholder="10" value={row.max_repetitions??''} onChange={e=>update(index,{max_repetitions:e.target.value===''?undefined:Number(e.target.value)})}/></Field>
+    <Field label={msg("重试次数")}><input type="number" min="0" max="5" placeholder="1" value={row.retries??''} onChange={e=>update(index,{retries:e.target.value===''?undefined:Number(e.target.value)})}/></Field>
     <Field label={msg("普通 OID 请求")}><label className="checkbox"><input type="checkbox" checked={row.combined_requests!==false} onChange={e=>update(index,{combined_requests:e.target.checked})}/>{msg("合并请求")}</label></Field>
-    {(row.version==='3'?['auth_passphrase','priv_passphrase']:['community']).map(key=><Field key={key} label={{community:msg("Community 文件"),auth_passphrase:msg("认证口令文件"),priv_passphrase:msg("加密口令文件")}[key]}><input value={row[key+'_file']||''} onChange={e=>update(index,{[key+'_file']:e.target.value})}/></Field>)}
-    <Field label={msg("允许的 Trap 来源")} hint={msg("留空使用设备地址；也可填写 IP、DNS 或 CIDR，逗号分隔。")}><input value={(row.trap_sources||[]).join(', ')} onChange={e=>update(index,{trap_sources:e.target.value.split(',').map(v=>v.trim()).filter(Boolean)})}/></Field>
+    {(row.version==='3'?['auth_passphrase','priv_passphrase']:['community']).map(key=><Field key={key} label={{community:msg("Community 文件"),auth_passphrase:msg("认证口令文件"),priv_passphrase:msg("加密口令文件")}[key]}><input value={row[key+'_file']||''} onChange={e=>update(index,{[key+'_file']:e.target.value,[key]:e.target.value?undefined:row[key]})}/></Field>)}
+    <Field label={msg("允许的 Trap 来源")} hint={msg("留空使用设备地址；也可填写 IP、DNS 或 CIDR，逗号分隔。")}><CommaListInput value={row.trap_sources||[]} onChange={v=>update(index,{trap_sources:v})}/></Field>
    </div></details>
   </section>)}
   <Button type="button" icon="plus" onClick={add}>{msg("添加 SNMP 接口")}</Button>

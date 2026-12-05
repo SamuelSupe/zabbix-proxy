@@ -153,7 +153,7 @@ func TestCredentialCacheRevalidatesInPlaceRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache.entries.Store(path, credentialFile{info, oldKey, mtime})
+	cache.entries.Store(path, credentialFile{info: info, data: oldKey, cachedAt: mtime})
 	assertKey(rotatedKey)
 
 	// Simulate matching file metadata on a coarse-timestamp filesystem, and
@@ -166,7 +166,7 @@ func TestCredentialCacheRevalidatesInPlaceRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache.entries.Store(path, credentialFile{info, oldKey, time.Now().Add(-credentialRecheck)})
+	cache.entries.Store(path, credentialFile{info: info, data: oldKey, cachedAt: time.Now().Add(-credentialRecheck)})
 	assertKey(rotatedKey)
 	assertKey(rotatedKey)
 }

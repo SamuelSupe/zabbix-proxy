@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"time"
 
@@ -118,6 +119,45 @@ func (c *clusterNode) agentSource(tcp *net.TCPConn) (string, error) {
 // the original socket. This listener requires a trusted PROXY v1 sender.
 func readProxySource(r io.Reader) (string, error) {
 	var line [107]byte
+	if sc, ok := r.(syscall.Conn); ok {
+		if raw, err := sc.SyscallConn(); err == nil {
+			total := 0
+			var peek [107]byte
+			for total < len(line) {
+				var n int
+				var recvErr error
+				ctlErr := raw.Read(func(fd uintptr) bool {
+					for {
+						n, _, recvErr = syscall.Recvfrom(int(fd), peek[:len(line)-total], syscall.MSG_PEEK)
+						if recvErr != syscall.EINTR {
+							break
+						}
+					}
+					return recvErr != syscall.EAGAIN && recvErr != syscall.EWOULDBLOCK
+				})
+				if ctlErr != nil {
+					return "", ctlErr
+				}
+				if recvErr != nil {
+					return "", recvErr
+				}
+				if n == 0 {
+					return "", io.EOF
+				}
+				if idx := bytes.IndexByte(peek[:n], '\n'); idx >= 0 {
+					if _, err := io.ReadFull(r, line[total:total+idx+1]); err != nil {
+						return "", err
+					}
+					return parseProxyV1Line(line[:total+idx])
+				}
+				if _, err := io.ReadFull(r, line[total:total+n]); err != nil {
+					return "", err
+				}
+				total += n
+			}
+			return "", fmt.Errorf("invalid PROXY v1 TCP header")
+		}
+	}
 	for i := range line {
 		if _, err := io.ReadFull(r, line[i:i+1]); err != nil {
 			return "", err
@@ -125,23 +165,27 @@ func readProxySource(r io.Reader) (string, error) {
 		if line[i] != '\n' {
 			continue
 		}
-		if i == 0 || line[i-1] != '\r' {
-			break
-		}
-		parts := strings.Split(string(line[:i-1]), " ")
-		if len(parts) != 6 || parts[0] != "PROXY" || parts[1] != "TCP4" && parts[1] != "TCP6" {
-			break
-		}
-		src, srcErr := netip.ParseAddr(parts[2])
-		dst, dstErr := netip.ParseAddr(parts[3])
-		_, sportErr := strconv.ParseUint(parts[4], 10, 16)
-		_, dportErr := strconv.ParseUint(parts[5], 10, 16)
-		ipv4 := parts[1] == "TCP4"
-		if srcErr == nil && dstErr == nil && sportErr == nil && dportErr == nil &&
-			src.Is4() == ipv4 && dst.Is4() == ipv4 && src.Zone() == "" && dst.Zone() == "" {
-			return src.Unmap().String(), nil
-		}
-		break
+		return parseProxyV1Line(line[:i])
+	}
+	return "", fmt.Errorf("invalid PROXY v1 TCP header")
+}
+
+func parseProxyV1Line(raw []byte) (string, error) {
+	if len(raw) == 0 || raw[len(raw)-1] != '\r' {
+		return "", fmt.Errorf("invalid PROXY v1 TCP header")
+	}
+	parts := strings.Split(string(raw[:len(raw)-1]), " ")
+	if len(parts) != 6 || parts[0] != "PROXY" || parts[1] != "TCP4" && parts[1] != "TCP6" {
+		return "", fmt.Errorf("invalid PROXY v1 TCP header")
+	}
+	src, srcErr := netip.ParseAddr(parts[2])
+	dst, dstErr := netip.ParseAddr(parts[3])
+	_, sportErr := strconv.ParseUint(parts[4], 10, 16)
+	_, dportErr := strconv.ParseUint(parts[5], 10, 16)
+	ipv4 := parts[1] == "TCP4"
+	if srcErr == nil && dstErr == nil && sportErr == nil && dportErr == nil &&
+		src.Is4() == ipv4 && dst.Is4() == ipv4 && src.Zone() == "" && dst.Zone() == "" {
+		return src.Unmap().String(), nil
 	}
 	return "", fmt.Errorf("invalid PROXY v1 TCP header")
 }
@@ -241,17 +285,11 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 	}
 	release := sync.OnceFunc(releaseFrame)
 	defer release()
-	var header struct {
-		Host string
-		Data [1]struct{ Host string }
-	}
-	if err := json.Unmarshal(raw, &header); err != nil {
+	host, fastValid, ok := extractAgentRouteHost(raw)
+	if !ok {
 		return
 	}
-	if header.Host == "" {
-		header.Host = header.Data[0].Host
-	}
-	route := directory.routes[header.Host]
+	route := directory.routes[host]
 	if route.Domain == "" {
 		release()
 		agentFailure(conn, "host route unavailable or ambiguous")
@@ -282,6 +320,9 @@ func (c *clusterNode) acceptAgent(parent context.Context, tcp *net.TCPConn, admi
 		} else {
 			agentFailure(conn, "domain primary unavailable")
 		}
+		return
+	}
+	if !fastValid && !json.Valid(raw) {
 		return
 	}
 	resp, err := c.forwardAgent(ctx, d.Primary, route.Domain, proof, raw, release)
@@ -340,6 +381,22 @@ func agentFailure(w io.Writer, message string) {
 	wire.JSON(w, map[string]string{"response": "failed", "info": message})
 }
 
+func (c *clusterNode) dispatchRelay(id string) chan struct{} {
+	if reserved := c.relayReserved[id]; reserved != nil {
+		select {
+		case reserved <- struct{}{}:
+			return reserved
+		default:
+		}
+	}
+	select {
+	case c.relaySlots <- struct{}{}:
+		return c.relaySlots
+	default:
+		return nil
+	}
+}
+
 func (c *clusterNode) relayAgent(w http.ResponseWriter, r *http.Request) {
 	if c.peer(r) == "" {
 		http.Error(w, "unknown peer", http.StatusForbidden)
@@ -351,13 +408,12 @@ func (c *clusterNode) relayAgent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "domain primary unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	select {
-	case c.relaySlots <- struct{}{}:
-		defer func() { <-c.relaySlots }()
-	default:
+	slot := c.dispatchRelay(id)
+	if slot == nil {
 		http.Error(w, "agent relay busy", 503)
 		return
 	}
+	defer func() { <-slot }()
 	limit := int64(c.config.MaxFrame) + (64 << 10)
 	if r.ContentLength > limit {
 		http.Error(w, "invalid agent relay", 400)
@@ -372,18 +428,26 @@ func (c *clusterNode) relayAgent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent relay busy", 503)
 		return
 	}
-	var proof agentRelay
-	var req wire.Request
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	valid := err == nil && json.Unmarshal(raw, &proof) == nil && proof.Epoch == c.config.Domains[id].Epoch &&
-		proof.FrameBytes >= 0 && max(proof.FrameBytes, len(proof.Request)) <= c.config.MaxFrame && json.Unmarshal(proof.Request, &req) == nil
+	var req wire.Request
+	env := relayEnvelope{Request: relayRequestDecoder{maxFrame: c.config.MaxFrame, target: &req}}
+	valid := err == nil && json.Unmarshal(raw, &env) == nil && env.Epoch == c.config.Domains[id].Epoch &&
+		env.FrameBytes >= 0 && max(env.FrameBytes, env.Request.length) <= c.config.MaxFrame && env.Request.seen
 	c.frameBytes.Add(-size)
 	if !valid {
 		http.Error(w, "invalid agent relay or epoch", 400)
 		return
 	}
-	proof.FrameBytes = max(proof.FrameBytes, len(proof.Request))
-	proof.Request = nil
+	proof := agentRelay{
+		Epoch:      env.Epoch,
+		FrameBytes: max(env.FrameBytes, env.Request.length),
+		IP:         env.IP,
+		Transport:  env.Transport,
+		Identity:   env.Identity,
+		Subject:    env.Subject,
+		Issuer:     env.Issuer,
+		PSKDigest:  env.PSKDigest,
+	}
 	local := c.local[id]
 	local.handlers.RLock()
 	defer local.handlers.RUnlock()
@@ -393,6 +457,364 @@ func (c *clusterNode) relayAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	c.respondRelay(r.Context(), w, g, req, proof)
+}
+
+type relayEnvelope struct {
+	Epoch                     uint64
+	FrameBytes                int
+	IP, Transport             string
+	Identity, Subject, Issuer string
+	PSKDigest                 string
+	Request                   relayRequestDecoder
+}
+
+type relayRequestDecoder struct {
+	maxFrame int
+	target   *wire.Request
+	length   int
+	seen     bool
+}
+
+func (d *relayRequestDecoder) UnmarshalJSON(data []byte) error {
+	d.seen = true
+	d.length = len(data)
+	if d.length > d.maxFrame {
+		return fmt.Errorf("agent frame exceeds limit")
+	}
+	*d.target = wire.Request{}
+	return json.Unmarshal(data, d.target)
+}
+
+// extractAgentRouteHost reads top-level "host" (or data[0].host) in a single
+// zero-allocation scan while strictly validating JSON syntax. Falls back to
+// json.Unmarshal on escaped strings or unusual syntax.
+func extractAgentRouteHost(raw []byte) (host string, fastValid bool, ok bool) {
+	if h, valid := scanAgentRouteHost(raw); valid {
+		return h, true, true
+	}
+	var header struct {
+		Host string
+		Data [1]struct{ Host string }
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return "", false, false
+	}
+	if header.Host == "" {
+		header.Host = header.Data[0].Host
+	}
+	return header.Host, false, true
+}
+
+func eqASCII4(b []byte, a0, a1, a2, a3 byte) bool {
+	return len(b) == 4 && (b[0]|0x20) == a0 && (b[1]|0x20) == a1 && (b[2]|0x20) == a2 && (b[3]|0x20) == a3
+}
+
+func scanAgentRouteHost(b []byte) (string, bool) {
+	skipWS := func(i int) int {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+			i++
+		}
+		return i
+	}
+	scanSimpleStr := func(i int) ([]byte, int, bool) {
+		if i >= len(b) || b[i] != '"' {
+			return nil, 0, false
+		}
+		start := i + 1
+		for j := start; j < len(b); j++ {
+			c := b[j]
+			if c == '"' {
+				return b[start:j], j + 1, true
+			}
+			if c == '\\' || c < 0x20 {
+				return nil, 0, false
+			}
+		}
+		return nil, 0, false
+	}
+	skipStr := func(i int) (int, bool) {
+		if i >= len(b) || b[i] != '"' {
+			return 0, false
+		}
+		i++
+		for i < len(b) {
+			c := b[i]
+			if c == '"' {
+				return i + 1, true
+			}
+			if c == '\\' {
+				i++
+				if i >= len(b) {
+					return 0, false
+				}
+				switch b[i] {
+				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+					i++
+				case 'u':
+					if i+4 >= len(b) {
+						return 0, false
+					}
+					for k := 1; k <= 4; k++ {
+						h := b[i+k]
+						if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
+							return 0, false
+						}
+					}
+					i += 5
+				default:
+					return 0, false
+				}
+				continue
+			}
+			if c < 0x20 {
+				return 0, false
+			}
+			i++
+		}
+		return 0, false
+	}
+	skipNum := func(i int) (int, bool) {
+		if i < len(b) && b[i] == '-' {
+			i++
+		}
+		if i >= len(b) {
+			return 0, false
+		}
+		if b[i] == '0' {
+			i++
+		} else if b[i] >= '1' && b[i] <= '9' {
+			i++
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		} else {
+			return 0, false
+		}
+		if i < len(b) && b[i] == '.' {
+			i++
+			if i >= len(b) || b[i] < '0' || b[i] > '9' {
+				return 0, false
+			}
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		}
+		if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+			i++
+			if i < len(b) && (b[i] == '+' || b[i] == '-') {
+				i++
+			}
+			if i >= len(b) || b[i] < '0' || b[i] > '9' {
+				return 0, false
+			}
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		}
+		return i, true
+	}
+	var skipVal func(i, depth int) (int, bool)
+	skipVal = func(i, depth int) (int, bool) {
+		if depth > 64 {
+			return 0, false
+		}
+		i = skipWS(i)
+		if i >= len(b) {
+			return 0, false
+		}
+		switch b[i] {
+		case '"':
+			return skipStr(i)
+		case '{':
+			i = skipWS(i + 1)
+			if i >= len(b) {
+				return 0, false
+			}
+			if b[i] == '}' {
+				return i + 1, true
+			}
+			for {
+				var ok bool
+				i, ok = skipStr(i)
+				if !ok {
+					return 0, false
+				}
+				i = skipWS(i)
+				if i >= len(b) || b[i] != ':' {
+					return 0, false
+				}
+				i, ok = skipVal(i+1, depth+1)
+				if !ok {
+					return 0, false
+				}
+				i = skipWS(i)
+				if i >= len(b) {
+					return 0, false
+				}
+				if b[i] == '}' {
+					return i + 1, true
+				}
+				if b[i] != ',' {
+					return 0, false
+				}
+				i = skipWS(i + 1)
+			}
+		case '[':
+			i = skipWS(i + 1)
+			if i >= len(b) {
+				return 0, false
+			}
+			if b[i] == ']' {
+				return i + 1, true
+			}
+			for {
+				var ok bool
+				i, ok = skipVal(i, depth+1)
+				if !ok {
+					return 0, false
+				}
+				i = skipWS(i)
+				if i >= len(b) {
+					return 0, false
+				}
+				if b[i] == ']' {
+					return i + 1, true
+				}
+				if b[i] != ',' {
+					return 0, false
+				}
+				i = skipWS(i + 1)
+			}
+		case 't':
+			if i+4 <= len(b) && string(b[i:i+4]) == "true" {
+				return i + 4, true
+			}
+			return 0, false
+		case 'f':
+			if i+5 <= len(b) && string(b[i:i+5]) == "false" {
+				return i + 5, true
+			}
+			return 0, false
+		case 'n':
+			if i+4 <= len(b) && string(b[i:i+4]) == "null" {
+				return i + 4, true
+			}
+			return 0, false
+		default:
+			return skipNum(i)
+		}
+	}
+	i := skipWS(0)
+	if i >= len(b) || b[i] != '{' {
+		return "", false
+	}
+	i = skipWS(i + 1)
+	if i >= len(b) {
+		return "", false
+	}
+	var host, dataHost string
+	if b[i] == '}' {
+		return "", skipWS(i+1) == len(b)
+	}
+	for {
+		k, next, ok := scanSimpleStr(i)
+		if !ok {
+			return "", false
+		}
+		i = skipWS(next)
+		if i >= len(b) || b[i] != ':' {
+			return "", false
+		}
+		i = skipWS(i + 1)
+		switch {
+		case eqASCII4(k, 'h', 'o', 's', 't'):
+			if i+4 <= len(b) && string(b[i:i+4]) == "null" {
+				i += 4
+			} else {
+				v, next, ok := scanSimpleStr(i)
+				if !ok {
+					return "", false
+				}
+				host = string(v)
+				i = next
+			}
+		case eqASCII4(k, 'd', 'a', 't', 'a'):
+			dataHost = ""
+			if i < len(b) && b[i] == '[' {
+				j := skipWS(i + 1)
+				if j < len(b) && b[j] == '{' {
+					j = skipWS(j + 1)
+					if j < len(b) && b[j] != '}' {
+						for {
+							fk, fnext, fok := scanSimpleStr(j)
+							if !fok {
+								return "", false
+							}
+							j = skipWS(fnext)
+							if j >= len(b) || b[j] != ':' {
+								return "", false
+							}
+							j = skipWS(j + 1)
+							if eqASCII4(fk, 'h', 'o', 's', 't') {
+								if j+4 <= len(b) && string(b[j:j+4]) == "null" {
+									j += 4
+								} else {
+									v, fnext, fok := scanSimpleStr(j)
+									if !fok {
+										return "", false
+									}
+									dataHost = string(v)
+									j = fnext
+								}
+							} else {
+								j, fok = skipVal(j, 2)
+								if !fok {
+									return "", false
+								}
+							}
+							j = skipWS(j)
+							if j >= len(b) {
+								return "", false
+							}
+							if b[j] == '}' {
+								break
+							}
+							if b[j] != ',' {
+								return "", false
+							}
+							j = skipWS(j + 1)
+						}
+					}
+				}
+			}
+			i, ok = skipVal(i, 1)
+			if !ok {
+				return "", false
+			}
+		default:
+			i, ok = skipVal(i, 1)
+			if !ok {
+				return "", false
+			}
+		}
+		i = skipWS(i)
+		if i >= len(b) {
+			return "", false
+		}
+		if b[i] == '}' {
+			if skipWS(i+1) != len(b) {
+				return "", false
+			}
+			if host == "" {
+				host = dataHost
+			}
+			return host, true
+		}
+		if b[i] != ',' {
+			return "", false
+		}
+		i = skipWS(i + 1)
+	}
 }
 
 func (c *clusterNode) respondRelay(ctx context.Context, w io.Writer, g *Gateway, req wire.Request, proof agentRelay) {
@@ -425,6 +847,6 @@ func (c *clusterNode) respondRelay(ctx context.Context, w io.Writer, g *Gateway,
 		return
 	}
 	defer release()
-	g.current.Store(snap)
+	g.advanceCurrent(snap)
 	g.respondAgent(ctx, w, snap, req, secure, proof.IP, proof.PSKDigest)
 }

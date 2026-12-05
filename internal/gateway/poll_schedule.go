@@ -95,12 +95,14 @@ type pollJob struct {
 	interval   time.Duration
 	lane       int
 	recheck    bool
+	pooled     bool
 	objectNext time.Time
 }
 type pollBusy struct {
-	ids   map[int64]bool
-	slots map[string]int
-	count [3]int
+	ids      map[int64]bool
+	slots    map[string]int
+	count    [3]int
+	itemPool [][]config.Item
 }
 type pollPlan struct {
 	snap      *config.Snapshot
@@ -136,7 +138,7 @@ func newPollPlan(g *Gateway, snap *config.Snapshot, old *pollPlan, busy *pollBus
 				}
 			}
 		}
-		zone, err := time.LoadLocation(h.Timezone)
+		zone, err := config.LoadLocation(h.Timezone)
 		if err != nil {
 			zone = time.UTC
 		}
@@ -287,21 +289,51 @@ func (p *pollPlan) refresh(states map[string]store.PassiveAvailability) {
 	}
 }
 
+func (p *pollPlan) releaseHeld() {
+	for slot := range p.held {
+		delete(p.held, slot)
+		for _, g := range p.bySlot[slot] {
+			p.update(g)
+		}
+	}
+}
+
 func (p *pollPlan) take(g *pollGroup, now time.Time, maxBatch int) pollJob {
 	j := pollJob{icmp: g.icmp, snap: p.snap, host: g.host, agent: g.slot, lane: g.lane, device: g.device, namespace: p.namespace, interval: p.interval}
 	retry := p.states[g.slot].ErrorsFrom != 0
 	j.recheck = retry
+	if g.lane != objectPoll && maxBatch > 0 {
+		capHint := 1
+		if !retry {
+			capHint = min(maxBatch, len(g.items))
+		}
+		if capHint > 0 {
+			if n := len(p.busy.itemPool); n > 0 {
+				buf := p.busy.itemPool[n-1]
+				p.busy.itemPool[n-1] = nil
+				p.busy.itemPool = p.busy.itemPool[:n-1]
+				if cap(buf) >= capHint {
+					j.items = buf[:0]
+				} else {
+					j.items = make([]config.Item, 0, capHint)
+				}
+			} else {
+				j.items = make([]config.Item, 0, capHint)
+			}
+			j.pooled = true
+		}
+	}
 	for g.lane != objectPoll && len(j.items) < maxBatch {
 		var e *pollItem
 		if retry {
 			e = p.probe(g.slot)
+			g.items.update(e, false)
 		} else {
 			if len(g.items) == 0 || g.items[0].at.After(now) {
 				break
 			}
-			e = g.items[0]
+			e = heap.Pop(&g.items).(*pollItem)
 		}
-		g.items.update(e, false)
 		j.items = append(j.items, *e.item)
 		p.busy.ids[e.item.ID] = true
 		e.at = e.interval.Next(now.In(g.zone), uint64(e.item.ID))
@@ -344,17 +376,30 @@ func (p *pollPlan) complete(j pollJob) {
 			}
 		}
 	}
+	var lastGroup *pollGroup
 	for _, it := range j.items {
 		delete(p.busy.ids, it.ID)
 		if e := p.byID[it.ID]; e != nil {
 			p.enqueueItem(e)
-			p.update(e.group)
+			if e.group != lastGroup {
+				if lastGroup != nil {
+					p.update(lastGroup)
+				}
+				lastGroup = e.group
+			}
 		}
+	}
+	if lastGroup != nil {
+		p.update(lastGroup)
 	}
 	if p.states[j.agent].ErrorsFrom != 0 {
 		if e := p.probe(j.agent); e != nil {
 			p.update(e.group)
 		}
+	}
+	if j.pooled && cap(j.items) > 0 && cap(j.items) <= 128 && len(p.busy.itemPool) < 64 {
+		clear(j.items)
+		p.busy.itemPool = append(p.busy.itemPool, j.items[:0])
 	}
 }
 func (p *pollPlan) next(now time.Time, workers, icmpWorkers int) *pollGroup {

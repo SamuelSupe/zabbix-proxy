@@ -17,10 +17,22 @@ type jsonFilter struct {
 	literal     val
 	left, right *jsonFilter
 	constant    bool
+	constIdx    int
 }
 type jsonFilterParser struct {
 	s               string
 	i, depth, nodes int
+	consts          int
+}
+
+func (p *jsonFilterParser) assignConst(f *jsonFilter) *jsonFilter {
+	if f.constant {
+		f.constIdx = p.consts
+		p.consts++
+	} else {
+		f.constIdx = -1
+	}
+	return f
 }
 
 func parseJSONFilter(s string) (*jsonFilter, error) {
@@ -71,7 +83,7 @@ func (p *jsonFilterParser) parse(min int) (*jsonFilter, error) {
 		if err != nil {
 			return nil, err
 		}
-		x = &jsonFilter{op: string(ch), left: r, constant: r.rootConstant()}
+		x = p.assignConst(&jsonFilter{op: string(ch), left: r, constant: r.rootConstant()})
 	case ch == '\'' || ch == '"':
 		s, n, err := jsonQuoted(p.s[p.i:])
 		if err != nil {
@@ -104,7 +116,7 @@ func (p *jsonFilterParser) parse(min int) (*jsonFilter, error) {
 		if err != nil {
 			return nil, err
 		}
-		x = &jsonFilter{path: path, steps: steps, constant: ch == '$'}
+		x = p.assignConst(&jsonFilter{path: path, steps: steps, constant: ch == '$'})
 	case ch >= '0' && ch <= '9' || ch == '.':
 		start := p.i
 		for p.i < len(p.s) && strings.ContainsRune("0123456789.eE", rune(p.s[p.i])) {
@@ -150,7 +162,7 @@ func (p *jsonFilterParser) parse(min int) (*jsonFilter, error) {
 		if err != nil {
 			return nil, err
 		}
-		x = &jsonFilter{op: op, left: x, right: r, constant: x.rootConstant() && r.rootConstant()}
+		x = p.assignConst(&jsonFilter{op: op, left: x, right: r, constant: x.rootConstant() && r.rootConstant()})
 	}
 	return x, nil
 }
@@ -160,10 +172,59 @@ func (x *jsonFilter) rootConstant() bool {
 
 var errJSONPathWork = errors.New("JSONPath byte work limit exceeded")
 
+type filterVal struct {
+	val
+	composite     any
+	compositeSize int
+}
+
+func (v *filterVal) materialize() (string, error) {
+	if v.composite == nil {
+		return jsonFilterText(v.val), nil
+	}
+	text, err := marshalJSONText(v.composite)
+	if err != nil {
+		return "", err
+	}
+	v.s = text
+	v.str = true
+	v.composite = nil
+	return text, nil
+}
+
+type constFilterSlot struct {
+	ready bool
+	val   filterVal
+}
+
 type jsonPathWork struct {
 	root           any
 	visited, bytes int
-	constants      map[*jsonFilter]val
+	constInline    [8]constFilterSlot
+	constExtra     []constFilterSlot
+	constOwner     *jsonFilter
+}
+
+func (w *jsonPathWork) resetConstants(owner *jsonFilter) {
+	if w.constOwner == owner {
+		return
+	}
+	w.constOwner = owner
+	w.constInline = [8]constFilterSlot{}
+	clear(w.constExtra)
+}
+
+func (w *jsonPathWork) constSlot(idx int) *constFilterSlot {
+	if idx < len(w.constInline) {
+		return &w.constInline[idx]
+	}
+	extraIdx := idx - len(w.constInline)
+	if extraIdx >= len(w.constExtra) {
+		next := make([]constFilterSlot, extraIdx+1)
+		copy(next, w.constExtra)
+		w.constExtra = next
+	}
+	return &w.constExtra[extraIdx]
 }
 
 func (w *jsonPathWork) charge(size int) error {
@@ -175,7 +236,8 @@ func (w *jsonPathWork) charge(size int) error {
 }
 
 func (x *jsonFilter) matches(current any, work *jsonPathWork) (bool, error) {
-	v, err := x.eval(current, work)
+	work.resetConstants(x)
+	v, _, err := x.eval(current, work)
 	if err != nil {
 		return false, err
 	}
@@ -187,20 +249,27 @@ func (x *jsonFilter) matches(current any, work *jsonPathWork) (bool, error) {
 	}
 	return jsonTruth(v), nil
 }
-func jsonNumeric(v val) (float64, bool) {
-	if !v.known || v.jsonNull || v.jsonBool {
+func jsonNumeric(v filterVal) (float64, bool) {
+	if !v.known || v.jsonNull || v.jsonBool || v.composite != nil {
 		return 0, false
 	}
 	if !v.str {
 		return v.n, true
+	}
+	if v.s == "" {
+		return 0, false
+	}
+	first := v.s[0]
+	if !((first >= '0' && first <= '9') || first == '+' || first == '-' || first == '.') {
+		return 0, false
 	}
 	n, err := strconv.ParseFloat(v.s, 64)
 	return n, err == nil && !math.IsInf(n, 0) && !math.IsNaN(n)
 }
 
 // ParseFloat rejects other leading bytes immediately, even for very long text.
-func numericTextBytes(v val) int {
-	if !v.str || v.s == "" {
+func numericTextBytes(v filterVal) int {
+	if v.composite != nil || !v.str || v.s == "" {
 		return 0
 	}
 	first := v.s[0]
@@ -210,64 +279,65 @@ func numericTextBytes(v val) int {
 	return 0
 }
 
-func (w *jsonPathWork) scalar(v any) (val, error) {
+func (w *jsonPathWork) scalar(v any) (filterVal, error) {
 	switch v := v.(type) {
 	case string:
-		return val{s: v, str: true, known: true}, nil
+		return filterVal{val: val{s: v, str: true, known: true}}, nil
 	case bool:
 		result := boolean(v)
 		result.jsonBool = true
-		return result, nil
+		return filterVal{val: result}, nil
 	case nil:
-		return val{known: true, jsonNull: true}, nil
+		return filterVal{val: val{known: true, jsonNull: true}}, nil
 	case map[string]any, []any:
-		if err := w.charge(jsonSize(v, w.bytes)); err != nil {
-			return val{}, err
+		sz := jsonSize(v, w.bytes)
+		if err := w.charge(sz); err != nil {
+			return filterVal{}, err
 		}
-		text, err := marshalJSONText(v)
-		return val{s: text, str: true, known: err == nil}, err
+		return filterVal{val: val{str: true, known: true}, composite: v, compositeSize: sz}, nil
 	case json.Number:
 		if err := w.charge(len(v)); err != nil {
-			return val{}, err
+			return filterVal{}, err
 		}
 		n, err := v.Float64()
 		if err != nil {
-			return val{}, nil
+			return filterVal{}, nil
 		}
-		return num(n), nil
+		return filterVal{val: num(n)}, nil
 	case int:
-		return num(float64(v)), nil
+		return filterVal{val: num(float64(v))}, nil
 	default:
-		return val{}, nil
+		return filterVal{}, nil
 	}
 }
 
-func (x *jsonFilter) eval(current any, work *jsonPathWork) (val, error) {
+func (x *jsonFilter) eval(current any, work *jsonPathWork) (filterVal, int, error) {
 	work.visited++
 	if work.visited > maxJSONPathVisits {
-		return val{}, fmt.Errorf("JSONPath filter traversal limit exceeded")
+		return filterVal{}, -1, fmt.Errorf("JSONPath filter traversal limit exceeded")
 	}
 	if !x.constant {
-		return x.evaluate(current, work)
+		v, err := x.evaluate(current, work)
+		return v, -1, err
 	}
-	if v, ok := work.constants[x]; ok {
-		return v, nil
+	slot := work.constSlot(x.constIdx)
+	if slot.ready {
+		return slot.val, x.constIdx, nil
 	}
 	v, err := x.evaluate(current, work)
-	if err == nil {
-		if work.constants == nil {
-			work.constants = make(map[*jsonFilter]val)
-		}
-		work.constants[x] = v
+	if err != nil {
+		return filterVal{}, -1, err
 	}
-	return v, err
+	slot.val = v
+	slot.ready = true
+	return slot.val, x.constIdx, nil
 }
 
-func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (val, error) {
+func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (filterVal, error) {
 	if x.path != "" {
 		work.visited += len(x.steps)
 		if work.visited > maxJSONPathVisits {
-			return val{}, fmt.Errorf("JSONPath filter traversal limit exceeded")
+			return filterVal{}, fmt.Errorf("JSONPath filter traversal limit exceeded")
 		}
 		v := current
 		if x.path[0] == '$' {
@@ -279,7 +349,7 @@ func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (val, error) {
 				var found bool
 				v, found = m[step.names[0]]
 				if !found {
-					return val{}, nil
+					return filterVal{}, nil
 				}
 			} else {
 				array, _ := v.([]any)
@@ -288,7 +358,7 @@ func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (val, error) {
 					i += len(array)
 				}
 				if i < 0 || i >= len(array) {
-					return val{}, nil
+					return filterVal{}, nil
 				}
 				v = array[i]
 			}
@@ -296,48 +366,75 @@ func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (val, error) {
 		return work.scalar(v)
 	}
 	if x.op == "" {
-		return x.literal, nil
+		return filterVal{val: x.literal}, nil
 	}
-	a, err := x.left.eval(current, work)
+	a, aConst, err := x.left.eval(current, work)
 	if err != nil {
-		return val{}, err
+		return filterVal{}, err
 	}
 	if x.right == nil {
 		if err := work.charge(numericTextBytes(a)); err != nil {
-			return val{}, err
+			return filterVal{}, err
 		}
 		if x.op == "!" {
-			return boolean(!jsonTruth(a)), nil
+			return filterVal{val: boolean(!jsonTruth(a))}, nil
 		}
 		an, aok := jsonNumeric(a)
 		if !aok {
-			return val{}, fmt.Errorf("JSONPath unary minus requires a number")
+			return filterVal{}, fmt.Errorf("JSONPath unary minus requires a number")
 		}
-		return num(-an), nil
+		return filterVal{val: num(-an)}, nil
 	}
-	b, err := x.right.eval(current, work)
+	if x.op == "&&" || x.op == "||" {
+		if err := work.charge(numericTextBytes(a)); err != nil {
+			return filterVal{}, err
+		}
+		truth := jsonTruth(a)
+		if x.op == "&&" && !truth {
+			return filterVal{val: boolean(false)}, nil
+		}
+		if x.op == "||" && truth {
+			return filterVal{val: boolean(true)}, nil
+		}
+		b, _, err := x.right.eval(current, work)
+		if err != nil {
+			return filterVal{}, err
+		}
+		if err := work.charge(numericTextBytes(b)); err != nil {
+			return filterVal{}, err
+		}
+		return filterVal{val: boolean(jsonTruth(b))}, nil
+	}
+	b, bConst, err := x.right.eval(current, work)
 	if err != nil {
-		return val{}, err
+		return filterVal{}, err
 	}
 	if x.op == "=~" {
 		if !a.known || !b.known || a.jsonNull || b.jsonNull || math.IsNaN(a.n) || math.IsNaN(b.n) {
-			return boolean(false), nil
+			return filterVal{val: boolean(false)}, nil
 		}
-		subject, pattern := jsonFilterText(a), jsonFilterText(b)
+		subject, err := a.materialize()
+		if err != nil {
+			return filterVal{}, err
+		}
+		if aConst >= 0 {
+			work.constSlot(aConst).val = a
+		}
+		pattern, err := b.materialize()
+		if err != nil {
+			return filterVal{}, err
+		}
+		if bConst >= 0 {
+			work.constSlot(bConst).val = b
+		}
 		if err := work.charge(len(subject) + len(pattern)); err != nil {
-			return val{}, err
+			return filterVal{}, err
 		}
 		groups, err := native.Regex(pattern, subject)
-		return boolean(groups != nil), err
+		return filterVal{val: boolean(groups != nil)}, err
 	}
 	if err := work.charge(numericTextBytes(a) + numericTextBytes(b)); err != nil {
-		return val{}, err
-	}
-	if x.op == "&&" || x.op == "||" {
-		if x.op == "&&" {
-			return boolean(jsonTruth(a) && jsonTruth(b)), nil
-		}
-		return boolean(jsonTruth(a) || jsonTruth(b)), nil
+		return filterVal{}, err
 	}
 
 	an, aok := jsonNumeric(a)
@@ -345,13 +442,14 @@ func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (val, error) {
 
 	switch x.op {
 	case "==", "!=", "<", "<=", ">", ">=":
-		if a.jsonNull || b.jsonNull {
-			// A missing path compares equal to a JSON null operand in native filters.
+		if a.jsonNull || b.jsonNull || !a.known || !b.known {
+			// A missing path compares equal to a JSON null operand in native filters,
+			// and never compares equal or ordered against defined non-null values.
 			same := (a.jsonNull || !a.known) && (b.jsonNull || !b.known)
-			return boolean(x.op == "==" && same || x.op == "!=" && !same), nil
+			return filterVal{val: boolean(x.op == "==" && same || x.op == "!=" && !same)}, nil
 		}
 		if math.IsNaN(a.n) || math.IsNaN(b.n) {
-			return boolean(x.op == "!="), nil
+			return filterVal{val: boolean(x.op == "!=")}, nil
 		}
 		compare := 0
 		if aok && bok {
@@ -363,44 +461,73 @@ func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (val, error) {
 				compare = 1
 			}
 		} else {
-			left, right := jsonFilterText(a), jsonFilterText(b)
+			if (x.op == "==" || x.op == "!=") && (a.composite != nil || b.composite != nil) {
+				lenA := a.compositeSize
+				if a.composite == nil {
+					lenA = len(jsonFilterText(a.val))
+				}
+				lenB := b.compositeSize
+				if b.composite == nil {
+					lenB = len(jsonFilterText(b.val))
+				}
+				if lenA != lenB {
+					if err := work.charge(min(lenA, lenB)); err != nil {
+						return filterVal{}, err
+					}
+					return filterVal{val: boolean(x.op == "!=")}, nil
+				}
+			}
+			left, err := a.materialize()
+			if err != nil {
+				return filterVal{}, err
+			}
+			if aConst >= 0 {
+				work.constSlot(aConst).val = a
+			}
+			right, err := b.materialize()
+			if err != nil {
+				return filterVal{}, err
+			}
+			if bConst >= 0 {
+				work.constSlot(bConst).val = b
+			}
 			if err := work.charge(min(len(left), len(right))); err != nil {
-				return val{}, err
+				return filterVal{}, err
 			}
 			compare = strings.Compare(left, right)
 		}
 		switch x.op {
 		case "==":
-			return boolean(compare == 0), nil
+			return filterVal{val: boolean(compare == 0)}, nil
 		case "!=":
-			return boolean(compare != 0), nil
+			return filterVal{val: boolean(compare != 0)}, nil
 		case "<":
-			return boolean(compare < 0), nil
+			return filterVal{val: boolean(compare < 0)}, nil
 		case "<=":
-			return boolean(compare <= 0), nil
+			return filterVal{val: boolean(compare <= 0)}, nil
 		case ">":
-			return boolean(compare > 0), nil
+			return filterVal{val: boolean(compare > 0)}, nil
 		case ">=":
-			return boolean(compare >= 0), nil
+			return filterVal{val: boolean(compare >= 0)}, nil
 		}
 	}
 
 	if !aok || !bok {
-		return val{}, fmt.Errorf("JSONPath operator %s requires numeric operands", x.op)
+		return filterVal{}, fmt.Errorf("JSONPath operator %s requires numeric operands", x.op)
 	}
 	switch x.op {
 	case "+":
-		return num(an + bn), nil
+		return filterVal{val: num(an + bn)}, nil
 	case "-":
-		return num(an - bn), nil
+		return filterVal{val: num(an - bn)}, nil
 	case "*":
-		return num(an * bn), nil
+		return filterVal{val: num(an * bn)}, nil
 	case "/":
 		// JSONPath uses IEEE division; unlike Trigger arithmetic, a nonzero
 		// number divided by zero participates in comparison as infinity.
-		return val{n: an / bn, known: true}, nil
+		return filterVal{val: val{n: an / bn, known: true}}, nil
 	}
-	return val{}, fmt.Errorf("invalid JSONPath operator")
+	return filterVal{}, fmt.Errorf("invalid JSONPath operator")
 }
 
 func jsonFilterText(v val) string {
@@ -415,9 +542,12 @@ func jsonFilterText(v val) string {
 	}
 	return strconv.FormatFloat(v.n, 'g', -1, 64)
 }
-func jsonTruth(v val) bool {
+func jsonTruth(v filterVal) bool {
 	if !v.known {
 		return false
+	}
+	if v.composite != nil {
+		return true
 	}
 	if v.jsonBool {
 		return v.n != 0

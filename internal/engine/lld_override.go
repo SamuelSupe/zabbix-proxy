@@ -29,9 +29,19 @@ func overrideStop(s string) (bool, error) {
 	return false, fmt.Errorf("invalid override stop %q", s)
 }
 func overrideSeverity(s string) (int, error) {
-	levels := map[string]int{"NOT_CLASSIFIED": 0, "INFO": 1, "WARNING": 2, "AVERAGE": 3, "HIGH": 4, "DISASTER": 5}
-	if n, ok := levels[s]; ok {
-		return n, nil
+	switch s {
+	case "NOT_CLASSIFIED":
+		return 0, nil
+	case "INFO":
+		return 1, nil
+	case "WARNING":
+		return 2, nil
+	case "AVERAGE":
+		return 3, nil
+	case "HIGH":
+		return 4, nil
+	case "DISASTER":
+		return 5, nil
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 0 || n > 5 {
@@ -151,6 +161,9 @@ func validateOverrides(h *config.Host, overrides []config.DiscoveryOverride) err
 	return nil
 }
 func sortedOverrides(d *config.Discovery) []config.DiscoveryOverride {
+	if len(d.Overrides) == 0 {
+		return nil
+	}
 	ordered := append([]config.DiscoveryOverride(nil), d.Overrides...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		a, _ := strconv.Atoi(ordered[i].Step)
@@ -159,10 +172,17 @@ func sortedOverrides(d *config.Discovery) []config.DiscoveryOverride {
 	})
 	return ordered
 }
-func rowOverrides(h *config.Host, ordered []config.DiscoveryOverride, macros map[string]string, diagnostics *discoveryErrors) ([]config.OverrideOperation, error) {
+func rowOverrides(h *config.Host, ordered []config.DiscoveryOverride, filterPatterns [][]string, macros map[string]string, diagnostics *discoveryErrors) ([]config.OverrideOperation, error) {
+	if len(ordered) == 0 {
+		return nil, nil
+	}
 	var result []config.OverrideOperation
-	for _, o := range ordered {
-		match, err := discoveryFilter(h, o.Filter, macros)
+	for idx, o := range ordered {
+		var patterns []string
+		if idx < len(filterPatterns) {
+			patterns = filterPatterns[idx]
+		}
+		match, err := discoveryFilterPrepared(h, o.Filter, patterns, macros)
 		if err != nil {
 			var unknown *lldFilterUnknown
 			if errors.As(err, &unknown) {
@@ -265,6 +285,9 @@ func inventoryMode(value string) (string, error) {
 	return config.NormalizeInventoryMode(value)
 }
 func overrideHost(p *config.HostPrototype, ops []config.OverrideOperation, name string) error {
+	if len(ops) == 0 {
+		return nil
+	}
 	p.Host.Tags = config.MergeTags(p.Host.Tags)
 	p.Host.Templates = append([]string(nil), p.Host.Templates...)
 	for _, op := range ops {

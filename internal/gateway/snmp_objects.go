@@ -47,8 +47,13 @@ func snmpObjectTargets(snap *config.Snapshot) map[string]snmpObjectTarget {
 	return targets
 }
 
-func (g *Gateway) collectSNMPObject(ctx context.Context, snap *config.Snapshot, target snmpObjectTarget, namespace string, interval time.Duration) time.Time {
-	observation := snmp.CollectDevice(ctx, *target.iface, g.Config.MaxFrame)
+func (g *Gateway) collectSNMPObject(ctx context.Context, collector *snmp.Collector, snap *config.Snapshot, target snmpObjectTarget, namespace string, interval time.Duration) time.Time {
+	var observation *snmp.DeviceObservation
+	if collector != nil {
+		observation = collector.CollectDevice(ctx, *target.iface, g.Config.MaxFrame)
+	} else {
+		observation = snmp.CollectDevice(ctx, *target.iface, g.Config.MaxFrame)
+	}
 	now := time.Now()
 	if observation == nil || ctx.Err() != nil {
 		return now.Add(interval)

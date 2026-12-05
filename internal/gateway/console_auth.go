@@ -48,7 +48,7 @@ func (g *Gateway) consoleOrigin(r *http.Request) bool {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	return err == nil && u.Scheme == scheme && u.Host == r.Host && u.Path == "" && u.RawQuery == "" && u.User == nil
+	return err == nil && u.Scheme == scheme && u.Host == r.Host && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.User == nil
 }
 func (g *Gateway) consoleSession(w http.ResponseWriter, r *http.Request) {
 	if !g.consoleOrigin(r) {

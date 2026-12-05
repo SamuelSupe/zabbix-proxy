@@ -83,56 +83,82 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 			datagram = d
 		}
 		peer := datagram.peer
-		packet, routes := table.decode(datagram, peers)
-		if packet == nil {
-			continue
-		}
-		if packet.PDUType == gosnmp.GetRequest {
-			u, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters)
-			if packet.Version != gosnmp.Version3 || !ok || u.UserName != "" || u.AuthoritativeEngineID != "" || packet.MsgFlags&gosnmp.Reportable == 0 || packet.MsgFlags&gosnmp.AuthPriv != gosnmp.NoAuthNoPriv || len(packet.Variables) != 0 {
-				continue
-			}
-			packet.PDUType = gosnmp.Report
-			packet.MsgFlags = gosnmp.NoAuthNoPriv
-			packet.ContextEngineID = id
-			packet.MsgMaxSize = 65535
-			packet.SecurityParameters = &gosnmp.UsmSecurityParameters{AuthoritativeEngineID: id, AuthoritativeEngineBoots: boots, AuthoritativeEngineTime: uint32(time.Since(started) / time.Second)}
-			packet.Variables = []gosnmp.SnmpPDU{{Name: ".1.3.6.1.6.3.15.1.1.4.0", Type: gosnmp.Counter32, Value: uint32(1)}}
-			if encoded, e := packet.MarshalMsg(); e == nil {
-				conn.WriteToUDP(encoded, peer)
-			}
-			continue
-		}
-		if packet.PDUType != gosnmp.SNMPv2Trap && packet.PDUType != gosnmp.Trap && packet.PDUType != gosnmp.InformRequest {
-			continue
-		}
 		type source struct {
-			host       *config.Host
-			interfaces []*config.SNMPInterface
+			host   *config.Host
+			routes []*trapRoute
 		}
+		var packet *gosnmp.SnmpPacket
 		var matchedSources []source
-		for _, index := range routes {
-			route := table.index.routes[index]
-			credentials, err := trapInterface(*route.iface, g.readTrapCredential)
-			if err != nil || !trapCredentials(credentials, packet) {
+		var active *config.Snapshot
+		for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
+			if table.snapshot == nil {
+				refreshTable()
+			}
+			var routes []int
+			packet, routes = table.decode(datagram, peers)
+			if packet == nil {
+				if attempt == 0 {
+					if view, err := g.Store.ActiveSnapshotView(ctx); err == nil && (table.snapshot == nil || view.Revision != table.snapshot.Revision) {
+						table.refresh(g, view, time.Now())
+						continue
+					}
+				}
+				break
+			}
+			if packet.PDUType == gosnmp.GetRequest {
+				u, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters)
+				if packet.Version == gosnmp.Version3 && ok && u.UserName == "" && u.AuthoritativeEngineID == "" && packet.MsgFlags&gosnmp.Reportable != 0 && packet.MsgFlags&gosnmp.AuthPriv == gosnmp.NoAuthNoPriv && len(packet.Variables) == 0 {
+					packet.PDUType = gosnmp.Report
+					packet.MsgFlags = gosnmp.NoAuthNoPriv
+					packet.ContextEngineID = id
+					packet.MsgMaxSize = 65535
+					packet.SecurityParameters = &gosnmp.UsmSecurityParameters{AuthoritativeEngineID: id, AuthoritativeEngineBoots: boots, AuthoritativeEngineTime: uint32(time.Since(started) / time.Second)}
+					packet.Variables = []gosnmp.SnmpPDU{{Name: ".1.3.6.1.6.3.15.1.1.4.0", Type: gosnmp.Counter32, Value: uint32(1)}}
+					if encoded, e := packet.MarshalMsg(); e == nil {
+						conn.WriteToUDP(encoded, peer)
+					}
+				}
+				break
+			}
+			if packet.PDUType != gosnmp.SNMPv2Trap && packet.PDUType != gosnmp.Trap && packet.PDUType != gosnmp.InformRequest {
+				break
+			}
+			matchedSources = matchedSources[:0]
+			for _, index := range routes {
+				route := &table.index.routes[index]
+				credentials, err := trapInterface(*route.iface, g.readTrapCredential)
+				if err != nil || !trapCredentials(credentials, packet) {
+					continue
+				}
+				if len(matchedSources) == 0 || matchedSources[len(matchedSources)-1].host != route.host {
+					matchedSources = append(matchedSources, source{host: route.host})
+				}
+				last := &matchedSources[len(matchedSources)-1]
+				last.routes = append(last.routes, route)
+			}
+			if len(matchedSources) == 0 {
+				if attempt == 0 {
+					if view, err := g.Store.ActiveSnapshotView(ctx); err == nil && (table.snapshot == nil || view.Revision != table.snapshot.Revision) {
+						table.refresh(g, view, time.Now())
+						continue
+					}
+				}
+				break
+			}
+			snap, unpin, err := g.Store.AcquireSnapshot(ctx)
+			if err != nil {
+				break
+			}
+			if snap.Revision != table.snapshot.Revision {
+				unpin()
+				table.refresh(g, snap, time.Now())
 				continue
 			}
-			if len(matchedSources) == 0 || matchedSources[len(matchedSources)-1].host != route.host {
-				matchedSources = append(matchedSources, source{host: route.host})
-			}
-			last := &matchedSources[len(matchedSources)-1]
-			last.interfaces = append(last.interfaces, route.iface)
+			active = snap
+			release = unpin
+			break
 		}
-		if len(matchedSources) == 0 {
-			continue
-		}
-		active, unpin, err := g.Store.AcquireSnapshot(ctx)
-		if err != nil {
-			continue
-		}
-		release = unpin
-		if active.Revision != table.snapshot.Revision {
-			refreshTable()
+		if active == nil || len(matchedSources) == 0 {
 			continue
 		}
 		if packet.Version == gosnmp.Version3 && packet.PDUType == gosnmp.InformRequest {
@@ -172,7 +198,7 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 			host := *source.host
 			var values []wire.Value
 			updates := map[string]string{}
-			for _, iface := range source.interfaces {
+			for _, route := range source.routes {
 				if sec, ok := packet.SecurityParameters.(*gosnmp.UsmSecurityParameters); ok && packet.PDUType != gosnmp.InformRequest && packet.MsgFlags&gosnmp.AuthPriv >= gosnmp.AuthNoPriv {
 					identity := config.HostIdentity(host)
 					key := trapClockKey(identity, sec)
@@ -225,7 +251,7 @@ func (g *Gateway) receiveSNMPTraps(ctx context.Context, peers *trapPeerCache) er
 					}
 				}
 				valid = true
-				matched := matchingTrapItems(host, iface.ID, message)
+				matched := route.matchItems(message)
 				for _, item := range matched {
 					v := message
 					timestamp := int64(0)
@@ -425,7 +451,22 @@ func (g *Gateway) resolveTrapPeers(ctx context.Context, peers *trapPeerCache) {
 				if !config.Active(host.Enabled) {
 					continue
 				}
+				trapIfaces := make(map[string]bool)
+				for _, item := range host.Items {
+					if item.Mode != "snmptrap" || !config.Active(item.Enabled) {
+						continue
+					}
+					if selected, err := config.SNMPForItem(host, item); err == nil {
+						trapIfaces[selected.ID] = true
+					}
+				}
+				if len(trapIfaces) == 0 {
+					continue
+				}
 				for _, iface := range host.SNMPInterfaces {
+					if !trapIfaces[iface.ID] {
+						continue
+					}
 					for _, source := range trapSources(iface) {
 						if _, err := netip.ParseAddr(source); err != nil {
 							if _, err := netip.ParsePrefix(source); err != nil {
@@ -538,16 +579,27 @@ func trapCredentials(s config.SNMPInterface, p *gosnmp.SnmpPacket) bool {
 	return flags != gosnmp.AuthPriv || u.PrivacyProtocol == expected.PrivacyProtocol && subtle.ConstantTimeCompare([]byte(priv), []byte(u.PrivacyPassphrase)) == 1
 }
 
+var (
+	v1GenericTrapNames = [6]string{"coldStart", "warmStart", "linkDown", "linkUp", "authenticationFailure", "egpNeighborLoss"}
+	knownTrapOIDs      = map[string]string{
+		".1.3.6.1.6.3.1.1.5.1": "coldStart",
+		".1.3.6.1.6.3.1.1.5.2": "warmStart",
+		".1.3.6.1.6.3.1.1.5.3": "linkDown",
+		".1.3.6.1.6.3.1.1.5.4": "linkUp",
+		".1.3.6.1.6.3.1.1.5.5": "authenticationFailure",
+	}
+)
+
 func trapText(p *gosnmp.SnmpPacket, source string) (string, error) {
 	var text strings.Builder
 	fmt.Fprintf(&text, "SNMP trap from %s\n", source)
 	if p.Version == gosnmp.Version1 {
 		fmt.Fprintf(&text, "enterprise=%s generic=%d specific=%d agent=%s uptime=%d\n", p.Enterprise, p.GenericTrap, p.SpecificTrap, p.AgentAddress, p.Timestamp)
-		if p.GenericTrap >= 0 && p.GenericTrap < 6 {
-			text.WriteString([]string{"coldStart", "warmStart", "linkDown", "linkUp", "authenticationFailure", "egpNeighborLoss"}[p.GenericTrap] + "\n")
+		if p.GenericTrap >= 0 && p.GenericTrap < len(v1GenericTrapNames) {
+			text.WriteString(v1GenericTrapNames[p.GenericTrap])
+			text.WriteByte('\n')
 		}
 	}
-	known := map[string]string{".1.3.6.1.6.3.1.1.5.1": "coldStart", ".1.3.6.1.6.3.1.1.5.2": "warmStart", ".1.3.6.1.6.3.1.1.5.3": "linkDown", ".1.3.6.1.6.3.1.1.5.4": "linkUp", ".1.3.6.1.6.3.1.1.5.5": "authenticationFailure"}
 	for _, v := range p.Variables {
 		line, e := snmp.FormatPDU(v, true)
 		if e != nil {
@@ -556,8 +608,9 @@ func trapText(p *gosnmp.SnmpPacket, source string) (string, error) {
 		text.WriteString(line)
 		text.WriteByte('\n')
 		if v.Type == gosnmp.ObjectIdentifier {
-			if label := known["."+strings.TrimPrefix(fmt.Sprint(v.Value), ".")]; label != "" {
-				text.WriteString(label + "\n")
+			if label := knownTrapOIDs["."+strings.TrimPrefix(fmt.Sprint(v.Value), ".")]; label != "" {
+				text.WriteString(label)
+				text.WriteByte('\n')
 			}
 		}
 	}

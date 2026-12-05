@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/native"
 	"zabbix-proxy/internal/store"
 )
@@ -35,18 +36,30 @@ func valueString(v val) string {
 }
 
 func evaluateValueFunction(name string, values []val) val {
+	return evaluateValueFunctionWithRegex(name, values, nil)
+}
+
+func evaluateValueFunctionWithRegex(name string, values []val, groups map[string][]config.RegularExpression) val {
 	if name == "histogram_quantile" {
 		return histogramQuantile(values)
 	}
 	if name == "count" {
-		if len(values) == 0 || !values[0].vector {
+		if len(values) == 0 || !values[0].known || !values[0].vector {
 			return val{}
 		}
 		if len(values) == 1 {
 			return unum(uint64(len(values[0].vec)))
 		}
+		for _, v := range values[1:] {
+			if !v.known || v.vector {
+				return val{}
+			}
+		}
 		samples := make([]store.Sample, len(values[0].vec))
 		for i, v := range values[0].vec {
+			if !v.known || v.vector {
+				return val{}
+			}
 			kind := "float"
 			if v.integer {
 				kind = "uint"
@@ -59,7 +72,7 @@ func evaluateValueFunction(name string, values []val) val {
 		for _, v := range values[1:] {
 			args = append(args, strconv.Quote(valueString(v)))
 		}
-		n, err := countMatching(samples, args, nil)
+		n, err := countMatching(samples, args, groups)
 		if err != nil {
 			return val{}
 		}
@@ -113,8 +126,6 @@ func evaluateValueFunction(name string, values []val) val {
 	switch name {
 	case "length":
 		return num(float64(utf8.RuneCountInString(valueString(values[0]))))
-	case "bytelength":
-		return num(float64(len(valueString(values[0]))))
 	case "concat":
 		var out strings.Builder
 		for _, value := range values {
@@ -196,8 +207,12 @@ func evaluateValueFunction(name string, values []val) val {
 		if precision != math.Trunc(precision) || precision < -15 || precision > 15 {
 			return val{}
 		}
-		factor := math.Pow10(int(precision))
-		result = math.Round(a*factor) / factor
+		if precision >= 0 && math.Abs(a) >= 1<<53 {
+			result = a
+		} else {
+			factor := math.Pow10(int(precision))
+			result = math.Round(a*factor) / factor
+		}
 	case "min", "max":
 		for _, n := range numbers[1:] {
 			if name == "min" {

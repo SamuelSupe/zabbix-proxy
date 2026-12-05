@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -22,7 +23,7 @@ func (s SNMPTraps) Validate() error {
 			return fmt.Errorf("snmp_traps.listen requires address:port")
 		}
 		n, e := strconv.Atoi(port)
-		if e != nil || n < 1 || n > 65535 {
+		if e != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
 			return fmt.Errorf("invalid SNMP trap port")
 		}
 	}
@@ -95,6 +96,9 @@ func HasAgentItems(h Host) bool {
 }
 
 func ExpandSNMP(h *Host, base string) error {
+	if len(h.SNMPInterfaces) > 0 {
+		h.SNMPInterfaces = slices.Clone(h.SNMPInterfaces)
+	}
 	seen := map[string]bool{}
 	mains := 0
 	for i := range h.SNMPInterfaces {
@@ -102,7 +106,7 @@ func ExpandSNMP(h *Host, base string) error {
 		if s.ID == "" && len(h.SNMPInterfaces) == 1 {
 			s.ID = "snmp1"
 		}
-		if s.ID == "" || seen[s.ID] {
+		if s.ID == "" || strings.IndexByte(s.ID, 0) >= 0 || seen[s.ID] {
 			return fmt.Errorf("SNMP interface id must be nonempty and unique")
 		}
 		seen[s.ID] = true
@@ -140,7 +144,7 @@ func ExpandSNMP(h *Host, base string) error {
 			}
 		}
 		n, err := strconv.Atoi(port)
-		if name == "" || strings.ContainsAny(name, "\x00\r\n") || err != nil || n < 1 || n > 65535 {
+		if name == "" || strings.ContainsAny(name, "\x00\r\n") || err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
 			return fmt.Errorf("SNMP interface %s: invalid address or port", s.ID)
 		}
 		s.Address = net.JoinHostPort(name, port)

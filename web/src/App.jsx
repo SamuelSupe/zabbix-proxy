@@ -1,8 +1,8 @@
 import useFeedback from './useFeedback.js';
 import {currentLanguage, diagnostic, msg, selectLanguage} from './i18n.js';
 import LanguagePicker from './LanguagePicker';
-import React,{useEffect,useMemo,useState} from 'react';
-import {api,pretty,titles,rowsFor,putObject,removeObject,scopedPages,filterRows,hasSNMP,ownerPage} from './api';
+import React,{useEffect,useMemo,useRef,useState} from 'react';
+import {api,pretty,titles,rowsFor,putObject,removeObject,scopedPages,filterRows,ownerPage,triggerIdentity,defaultScopedObject} from './api';
 import {Brand,Icon,Button,Modal,Notice,Field} from './ui';
 import TemplateCatalog,{useMarketAvailable} from './TemplateCatalog';
 import Lists from './Lists';
@@ -38,20 +38,29 @@ export default function App(){
  const [collapsed,setCollapsed]=useState(false),[mobileOpen,setMobileOpen]=useState(false);
  const [auth,setAuth]=useState(null),[workspace,setWorkspace]=useState(null),[status,setStatus]=useState(null),[statusError,setStatusError]=useFeedback(),[releases,setReleases]=useState([]);
  const [search,setSearch]=useState(''),[statusFilter,setStatusFilter]=useState('all'),[sourceFilter,setSourceFilter]=useState('all'),[selected,setSelected]=useState('');
- const [editing,setEditing]=useState(null),[editorDirty,setEditorDirty]=useState(false),[preview,setPreview]=useState(null),[busy,setBusy]=useState(false);
- const [formVersion,setFormVersion]=useState(0),[reviewSaved,setReviewSaved]=useState(false),[reviewReturn,setReviewReturn]=useState('');
+ const [editing,setEditing]=useState(null),[editorDirty,setEditorDirty]=useState(false),[preview,setPreview]=useState(null),[busyCount,setBusyCount]=useState(0);
+ const busy=busyCount>0;
+ const previewSeqRef=useRef(0),modalSeqRef=useRef(0);
+ const [formVersion,setFormVersion]=useState(0),[loadVersion,setLoadVersion]=useState(0),[reviewSaved,setReviewSaved]=useState(false),[reviewReturn,setReviewReturn]=useState('');
  const [message,setMessage]=useFeedback(),[error,setError]=useFeedback(),[modal,setModal]=useState(null),[text,setText]=useState(''),[modalError,setModalError]=useFeedback(),[confirmation,setConfirmation]=useState(null);
+ function clearSession(){
+  previewSeqRef.current++;modalSeqRef.current++;
+  setConfirmation(current=>{current?.resolve(false);return null;});
+  setAuth(false);setWorkspace(null);setStatus(null);setStatusError('');setReleases([]);
+  setEditing(null);setEditorDirty(false);setPreview(null);setModal(null);setText('');setModalError('');
+  setReviewSaved(false);setReviewReturn('');setMessage('');setError('');
+ }
  function ask(message,confirmLabel=msg("放弃修改"),cancelLabel=msg("继续编辑")){if(confirmation)return Promise.resolve(false);return new Promise(resolve=>setConfirmation({message,resolve,confirmLabel,cancelLabel}));}
  function answer(choice){confirmation.resolve(choice);setConfirmation(null);}
  const modalDirty=['raw','import'].includes(modal?.kind)&&text!==modal.original;
  const [route,moveRoute]=useConsoleRoute({dirty:editorDirty||modalDirty,confirm:ask,onLeave:(next,previous)=>{
   setFormVersion(version=>version+1);
-  setEditing(null);setEditorDirty(false);setModal(null);setMobileOpen(false);setSelected(window.history.state?.selected||'');setError('');setMessage('');
+  setEditing(null);setEditorDirty(false);modalSeqRef.current++;setModal(null);setMobileOpen(false);setSelected(window.history.state?.selected||'');setError('');setMessage('');
   if(next.page!==previous.page){setSearch('');setStatusFilter('all');setSourceFilter('all');}
  }});
  const {page,host:hostScope,template:templateScope}=route;
  useEffect(()=>{if(reviewSaved&&!editorDirty){setReviewSaved(false);void navigate('publish');}},[reviewSaved,editorDirty]);
- useEffect(()=>{if(page==='publish'&&workspace&&!preview)void previewChanges(true);},[page,workspace?.draft.revision]);
+ useEffect(()=>{if(page==='publish'&&workspace&&!preview)void previewChanges(true);},[page,workspace?.draft.revision,loadVersion]);
  async function navigate(next,options={}){if(await moveRoute(next,options)){if(options.selected)setSelected(options.selected);}}
  function selectRow(key){
   setSelected(key);
@@ -63,29 +72,43 @@ export default function App(){
   setEditing(null);setEditorDirty(false);setError('');
  }
  async function load(){
+  previewSeqRef.current++;
   const [w,s,history]=await Promise.all([api('workspace'),api('status'),api('releases')]);
-  setWorkspace(w);setStatus(s);setStatusError('');setReleases(history);setAuth(true);setPreview(null);
+  setWorkspace(w);setStatus(s);setStatusError('');setReleases(history);setAuth(true);setPreview(null);setLoadVersion(v=>v+1);
   if(w.error)setError(w.error);
   return w;
  }
- useEffect(()=>{load().catch(err=>{if(err.status===401)setAuth(false);else{setAuth(true);setError(err.message);}});},[]);
+ useEffect(()=>{load().catch(err=>{if(err.status===401)clearSession();else{setAuth(true);setError(err.message);}});},[]);
  useEffect(()=>{
   if(!auth)return;
-  const id=setInterval(()=>api('status').then(value=>{setStatus(value);setStatusError('');}).catch(err=>{if(err.status===401)setAuth(false);else setStatusError(()=>msg("运行状态刷新失败，当前显示上次读取结果：{0}", diagnostic(err.message)));}),5000);
-  return()=>clearInterval(id);
+  let cancelled=false,controller=null,timer=null;
+  const poll=async()=>{
+   controller=new AbortController();
+   try{
+    const value=await api('status','GET',undefined,{signal:controller.signal});
+    if(!cancelled){setStatus(value);setStatusError('');}
+   }catch(err){
+    if(cancelled||err?.name==='AbortError')return;
+    if(err.status===401){clearSession();return;}
+    setStatusError(()=>msg("运行状态刷新失败，当前显示上次读取结果：{0}", diagnostic(err.message)));
+   }
+   if(!cancelled)timer=setTimeout(poll,5000);
+  };
+  timer=setTimeout(poll,5000);
+  return()=>{cancelled=true;clearTimeout(timer);controller?.abort();};
  },[auth]);
  async function action(fn,success,keepFeedback=false){
-  setBusy(true);if(!keepFeedback){setError('');setMessage('');}
+  setBusyCount(count=>count+1);if(!keepFeedback){setError('');setMessage('');}
   try{await fn();if(success)setMessage(success);return true;}
-  catch(err){setError(err.message);if(err.status===401)setAuth(false);if(err.preview)setPreview(err.preview);return false;}
-  finally{setBusy(false);}
+  catch(err){if(err.status===401){clearSession();return false;}setError(err.message);if(err.preview)setPreview(err.preview);return false;}
+  finally{setBusyCount(count=>Math.max(0,count-1));}
  }
  async function saveDocument(document){await api('workspace','PUT',{expected:workspace.draft.revision,document});return load();}
  async function saveObject(row,value){
   return action(async()=>{
    const next=await saveDocument(putObject(workspace.draft.document,page,row,value));
    const identity=['hosts','snmp'].includes(page)?'host':page==='templates'?'name':page==='triggers'?'id':'key';
-   const target=rowsFor(next,page,templateScope).find(entry=>entry.value[identity]===value[identity]&&(!scopedPages.includes(page)||(entry.host===row.host&&entry.template===row.template)));
+   const target=rowsFor(next,page,templateScope).find(entry=>(page==='triggers'?triggerIdentity(entry.value)===triggerIdentity(value):entry.value[identity]===value[identity])&&(!scopedPages.includes(page)||(entry.host===row.host&&entry.template===row.template)));
    const cleared=[];
    if(target){
     if(!filterRows([target],{source:sourceFilter}).length){setSourceFilter('all');cleared.push("来源");}
@@ -98,13 +121,19 @@ export default function App(){
   });
  }
  async function saveDestination(value,content){
-  return action(async()=>{await api('dataway','PUT',{expected:workspace.draft.revision,dataway:value,content});await load();setEditorDirty(false);setReviewReturn('dataway');setReviewSaved(true);});
+  return action(async()=>{await api('dataway','PUT',{expected:workspace.draft.revision,dataway:value,content});await load();setFormVersion(v=>v+1);setEditorDirty(false);setReviewReturn('dataway');setReviewSaved(true);});
  }
  async function saveZabbix(value,content){
-  return action(async()=>{await api('zabbix','PUT',{expected:workspace.draft.revision,zabbix:value,content});await load();setEditorDirty(false);setReviewReturn('zabbix');setReviewSaved(true);});
+  return action(async()=>{await api('zabbix','PUT',{expected:workspace.draft.revision,zabbix:value,content});await load();setFormVersion(v=>v+1);setEditorDirty(false);setReviewReturn('zabbix');setReviewSaved(true);});
  }
  async function refreshZabbix(){
-  return action(async()=>{const result=await api('zabbix-refresh','POST',{expected:workspace.draft.revision});const fresh=await api('status');setStatus(fresh);await navigate('publish');setPreview(result);});
+  return action(async()=>{
+   const seq=++previewSeqRef.current;
+   const result=await api('zabbix-refresh','POST',{expected:workspace.draft.revision});
+   const fresh=await api('status');
+   if(seq===previewSeqRef.current){setStatus(fresh);setPreview(result);}
+   await navigate('publish');
+  });
  }
  async function remove(row){
   if(!await ask(msg("移除本地定义后，将恢复模板或导入来源的配置；应用更改后生效。"),msg("移除本地定义"),msg("取消")))return;
@@ -115,13 +144,11 @@ export default function App(){
   if(page==='hosts')value={host:'',transport:'unencrypted',allowed_ips:['127.0.0.1/32'],enabled:true,items:[]};
   else if(page==='snmp')value={host:'',enabled:true,snmp_interfaces:[{id:'snmp1',main:true,address:'',version:'2c'}],items:[]};
   else if(page==='templates')value={name:'',items:[],triggers:[]};
-  else if(page==='triggers')value={id:'',name:'',expression:'',severity:2,enabled:true};
-  else value={key:'',name:'',mode:'active',value_type:page==='discovery'?'text':'float',delay:'60s',enabled:true,...(page==='discovery'?{discovery:{lifetime:'1d',item_prototypes:[],trigger_prototypes:[]}}:{})};
-  if(scopedPages.includes(page)&&hasSNMP(workspace.effective?.hosts?.find(h=>h.host===host))&&['items','discovery'].includes(page))value={...value,mode:'snmp',snmp_oid:'',value_type:page==='discovery'?'text':'uint'};
+  else value=defaultScopedObject(page,workspace,{host:templateScope?'':host,template:templateScope});
   if(templateScope&&!(workspace.effective?.templates||[]).some(t=>t.name===templateScope)){setError("当前模板已不存在，请重新选择配置范围。");return;}
   if(scopedPages.includes(page)&&!templateScope){
    if(!host&&!(workspace.effective?.templates||[]).length){setError("请先创建主机或模板，再添加采集规则。");return;}
-   if(!hostScope||!workspace.effective?.hosts?.some(h=>h.host===host)){setModal({kind:'chooseHost',value});return;}
+   if(!hostScope||!workspace.effective?.hosts?.some(h=>h.host===host)){setModal({kind:'chooseHost'});return;}
   }
   edit({value,template:templateScope||undefined,host:scopedPages.includes(page)&&!templateScope?host:undefined,local:{},isNew:true});
  }
@@ -130,7 +157,13 @@ export default function App(){
   const query=row.template|| (['hosts','snmp'].includes(page)?row.value.host:page==='templates'?row.value.name:(row.value.key||row.value.id||row.value.name||'').split('[')[0]);
   setModal({kind:'sources',report:workspace.report,host:row.host||'',query});
  }
- async function previewChanges(keepFeedback=false){await action(async()=>setPreview(await api('preview','POST',{expected:workspace.draft.revision})),null,keepFeedback);}
+ async function previewChanges(keepFeedback=false){
+  const seq=++previewSeqRef.current;
+  await action(async()=>{
+   const next=await api('preview','POST',{expected:workspace.draft.revision});
+   if(seq===previewSeqRef.current)setPreview(next);
+  },null,keepFeedback);
+ }
  async function publish(confirmDataway=false){
   await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway});await load();setReviewReturn('');if(result.error)setError(result.error);},"更改已应用。");
  }
@@ -143,19 +176,20 @@ export default function App(){
   await action(async()=>{await api('restore','POST',{expected:workspace.draft.revision,release:id});await load();},"恢复配置已准备好，确认应用后生效。");
  }
  function openText(kind){
+  modalSeqRef.current++;
   const content=kind==='raw'?pretty(workspace.draft.document):'';
   setText(content);setModalError('');setModal({kind,original:content});
  }
  async function closeModal(){
   if(modalDirty&&!await ask(msg("关闭窗口并放弃尚未保存的内容？")))return;
-  setModal(null);
+  modalSeqRef.current++;setModal(null);
  }
  async function submitModal(){
-  setModalError('');setBusy(true);
+  setModalError('');setBusyCount(count=>count+1);
   try{
-   if(modal.kind==='raw'){await saveDocument(JSON.parse(text));setModal(null);setMessage("配置已保存，应用更改后生效。");}
-   else if(['import','market'].includes(modal.kind)){await api('import','POST',{expected:workspace.draft.revision,content:text});await load();setModal(null);setMessage("配置已导入，应用更改后生效。本地显式字段保持优先。");}
-  }catch(err){setModalError(err.message);}finally{setBusy(false);}
+   if(modal.kind==='raw'){await saveDocument(JSON.parse(text));modalSeqRef.current++;setModal(null);setMessage("配置已保存，应用更改后生效。");}
+   else if(['import','market'].includes(modal.kind)){await api('import','POST',{expected:workspace.draft.revision,content:text});await load();modalSeqRef.current++;setModal(null);setMessage("配置已导入，应用更改后生效。本地显式字段保持优先。");}
+  }catch(err){if(err.status===401){clearSession();return;}setModalError(err.message);}finally{setBusyCount(count=>Math.max(0,count-1));}
  }
  const marketAvailable=useMarketAvailable(!!auth&&page==='templates');
  const allRows=useMemo(()=>workspace&&!['publish','dataway','zabbix','correlations'].includes(page)?rowsFor(workspace,page,templateScope):[],[workspace,page,templateScope]);
@@ -174,8 +208,8 @@ export default function App(){
  return <div className={'app-shell '+(collapsed?'is-collapsed ':'')+(mobileOpen?'is-mobile-open':'')}>
   <button className="nav-backdrop" aria-label={msg("关闭菜单")} onClick={()=>setMobileOpen(false)}/>
   <Sidebar page={page} onNavigate={navigate} collapsed={collapsed} onCollapse={()=>setCollapsed(v=>!v)} onLogout={async()=>{
-   if(editorDirty&&!await ask(msg("表单尚未保存，放弃修改并退出？"),msg("放弃并退出")))return;
-   await action(async()=>{await api('session','DELETE',{});setAuth(false);setWorkspace(null);setEditing(null);setEditorDirty(false);});
+   if(unsaved&&!await ask(msg("表单尚未保存，放弃修改并退出？"),msg("放弃并退出")))return;
+   await action(async()=>{await api('session','DELETE',{});clearSession();});
   }}/>
   <div className="main-shell">
    <header className="topbar"><nav className={'breadcrumb '+(contextHost?'has-host':'')} aria-label={msg("当前位置")}>
@@ -194,14 +228,14 @@ export default function App(){
     {(pending&&!unsaved)&&<div className="draft-bar workspace-state" aria-label={msg("配置状态")}><span><i className="dot warning"/>{unsaved?msg("修改尚未保存"):stateLabel}</span>{workspace.draft.conflict&&<span>{msg("源文件已变化，请在“配置更改”中处理冲突。")}</span>}</div>}
     {configuration.using_last_valid&&configuration.last_error&&page!=='publish'&&<Notice error>{msg("来源配置更新失败，正在使用上次生效配置。")}<button className="text-button" onClick={()=>navigate('publish')}>{msg("查看配置诊断")}</button></Notice>}
     {message&&<Notice>{message}</Notice>}{error&&<Notice error>{error}</Notice>}{statusError&&<Notice error>{statusError}</Notice>}
-    {page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},"已保存，应用更改后生效。")} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty}/>:page==='publish'?<div className="workspace-panel"><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} onRaw={()=>openText('raw')}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
+    {page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},"已保存，应用更改后生效。")} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='publish'?<div className="workspace-panel"><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} onRaw={()=>openText('raw')}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} onUnauthorized={clearSession} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
    </main>
   </div>
   {modal&&<Modal title={modal.kind==='active'?msg("生效配置与字段来源"):modal.kind==='sources'?msg("待应用配置的字段来源"):modal.kind==='raw'?msg("编辑本地源配置"):modal.kind==='chooseHost'?msg("选择配置对象"):modal.kind==='market'?msg("模板市场"):msg("导入 Zabbix 配置")} onClose={closeModal} wide={modal.kind!=='chooseHost'}>
-   {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:msg("主机 · {0}", h.host)})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:msg("模板 · {0}", t.name)}))].map(owner=><button key={owner.label} onClick={async()=>{await navigate(page,{host:owner.host||'',template:owner.template||''});edit({value:modal.value,host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
+   {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:msg("主机 · {0}", h.host)})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:msg("模板 · {0}", t.name)}))].map(owner=><button key={owner.label} onClick={async()=>{await navigate(page,{host:owner.host||'',template:owner.template||''});edit({value:defaultScopedObject(page,workspace,owner),host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
     {modal.kind!=='market'&&<Notice>{modal.kind==='raw'?msg("编辑主配置 JSON，保留未声明字段的继承关系。应用时会写回 YAML；原文件的注释和格式不会保留。"):msg("粘贴 Zabbix 导出的 YAML、JSON 或 XML，导入到独立来源并保留原始内容。本地显式字段优先。")}</Notice>}
     {modal.kind==='market'&&<TemplateCatalog onLoad={setText} onError={setModalError}/>}
-    {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files[0];if(file)setText(await file.text());}}/></Field>}
+    {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;if(file.size>(2<<20)){setModalError("导入文件不能超过 2 MiB。");return;}const seq=modalSeqRef.current;try{const content=await file.text();if(seq===modalSeqRef.current){setModalError('');setText(content);}}catch{if(seq===modalSeqRef.current)setModalError("读取本地文件失败。");}}}/></Field>}
     <textarea readOnly={modal.kind==='market'} className="code raw-editor" aria-label={modal.kind==='raw'?msg("源配置 JSON"):msg("导出配置内容")} value={text} onChange={e=>setText(e.target.value)} spellCheck="false"/>
     {modalError&&<Notice error>{modalError}</Notice>}<div className="modal-actions"><Button onClick={closeModal} disabled={busy}>{msg("取消")}</Button><Button primary onClick={submitModal} disabled={busy||(!text.trim()&&modal.kind==='market')}>{busy?msg("正在保存…"):modal.kind==='raw'?msg("保存"):msg("导入")}</Button></div>
    </>}

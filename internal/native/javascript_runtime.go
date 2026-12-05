@@ -63,40 +63,8 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
-	if r.cmd == nil {
-		exe, err := os.Executable()
-		if err != nil {
-			return "", false, err
-		}
-		cmd := exec.Command(exe, "native-eval")
-		setWorkerParentDeathSignal(cmd)
-		in, err := cmd.StdinPipe()
-		if err != nil {
-			return "", false, err
-		}
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			in.Close()
-			return "", false, err
-		}
-		cmd.Stderr = os.Stderr
-		if err = cmd.Start(); err != nil {
-			in.Close()
-			out.Close()
-			return "", false, err
-		}
-		r.cmd, r.in, r.out = cmd, in, out
-	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := r.cmd
-	finished := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { cmd.Process.Kill(); close(finished) })
-	defer func() {
-		if !stop() {
-			<-finished
-		}
-	}()
 	offline, _ := ctx.Value(offlineScriptKey{}).(bool)
 	req := JSRequest{Code: code, Value: value, CacheKey: key, Generation: generation, Offline: offline}
 	r.pruneMu.Lock()
@@ -121,21 +89,55 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 	req.TimeoutMS = time.Until(deadline).Milliseconds()
 	req.DeadlineUnixMS = deadline.UnixMilli()
 	request, err := json.Marshal(req)
-	if err == nil && len(request) > 32<<20 {
+	if err != nil {
+		return "", false, err
+	}
+	if len(request) > 32<<20 {
 		return "", false, fmt.Errorf("JavaScript input exceeds 32 MiB")
 	}
-	if err == nil {
-		err = wire.Write(r.in, request, false)
+	if r.cmd == nil {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", false, err
+		}
+		cmd := exec.Command(exe, "native-eval")
+		setWorkerParentDeathSignal(cmd)
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			return "", false, err
+		}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			in.Close()
+			return "", false, err
+		}
+		cmd.Stderr = os.Stderr
+		if err = cmd.Start(); err != nil {
+			in.Close()
+			out.Close()
+			return "", false, err
+		}
+		r.cmd, r.in, r.out = cmd, in, out
 	}
+	cmd := r.cmd
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { cmd.Process.Kill(); close(finished) })
+	err = wire.Write(r.in, request, false)
 	var body []byte
 	if err == nil {
 		body, err = wire.Read(r.out, 32<<20)
 	}
+	// Stop the timeout killer before unmarshaling or flushing logs so an
+	// expired context cannot kill r.cmd after Run returns without reaping it.
+	killed := !stop()
+	if killed {
+		<-finished
+	}
 	var result JSResult
-	if err == nil {
+	if !killed && err == nil {
 		err = json.Unmarshal(body, &result)
 	}
-	if err != nil || ctx.Err() != nil {
+	if killed || err != nil || ctx.Err() != nil {
 		r.closeLocked()
 		return "", false, fmt.Errorf("JavaScript worker failed or exceeded deadline")
 	}

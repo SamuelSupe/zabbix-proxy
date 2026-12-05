@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"zabbix-proxy/internal/config"
@@ -41,6 +42,7 @@ type executionPlan struct {
 	correlationNeedsOld bool
 	lookup              planReferences
 	targets             map[int64]itemSelection
+	stateKeys           map[int64]string
 	dependents          map[int64][]config.Item
 	metrics             map[int64]metricOutput
 	noHistory           map[int64]bool
@@ -235,6 +237,7 @@ func (index planReferences) expressionRefs(x *expr, host string, s *config.Snaps
 func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 	p := &executionPlan{
 		targets:    map[int64]itemSelection{},
+		stateKeys:  map[int64]string{},
 		dependents: map[int64][]config.Item{},
 		metrics:    map[int64]metricOutput{},
 		formulas:   map[int64]*expr{},
@@ -312,6 +315,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 		location, _ := config.LoadLocation(h.Timezone)
 		for ii, it := range h.Items {
 			p.targets[it.ID] = itemSelection{hi, ii}
+			p.stateKeys[it.ID] = "item:" + strconv.FormatInt(it.ID, 10)
 			if it.ValueType == "float" || it.ValueType == "uint" {
 				p.metrics[it.ID] = compileMetricOutput(&h, it)
 			}
@@ -320,7 +324,11 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			}
 			p.noHistory[it.ID] = it.History == "0"
 			interval, _ := config.ParseInterval(it.Delay)
-			items[it.ID] = store.CalculatedCheck{Host: h.Name, Item: it, Interval: interval, Timezone: h.Timezone, Location: location}
+			fp := ""
+			if it.Mode == "calculated" || it.Mode == "internal" {
+				fp = store.CalculatedFingerprint(it.Formula, it.Delay, h.Timezone)
+			}
+			items[it.ID] = store.CalculatedCheck{Host: h.Name, Item: it, Interval: interval, Timezone: h.Timezone, Location: location, Fingerprint: fp}
 		}
 		for _, it := range h.Items {
 			if e := validateItem(h, it); e != nil {

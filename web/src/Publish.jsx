@@ -12,13 +12,13 @@ const reasonLabels={
 function sourceName(source){return source?.name?.includes('.console-preview-')?msg("待应用配置"):source?.name||msg("内置默认值");}
 export function SourceReport({report,initialHost='',initialQuery=''}){
  const [host,setHost]=useState(initialHost),[query,setQuery]=useState(initialQuery);
- const objects=report.objects||[],hosts=[...new Set(objects.map(o=>o.host).filter(Boolean))];
+ const objects=report?.objects||[],hosts=[...new Set(objects.map(o=>o.host).filter(Boolean))];
  const filtered=objects.filter(o=>(!host||o.host===host)&&[o.host,o.name,o.kind,...(o.field_sources||[]).map(f=>f.field)].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
- const active=report.view==='active';
+ const active=report?.view==='active';
  return <div className="source-report">
-  <Notice>{active?msg("生效版本 v{0}，来源信息来自持久化快照。", report.active_revision):msg("待应用配置的字段来源；实际生效结果请查看“生效配置”。")}</Notice>
-  <div className="source-toolbar"><label>{msg("主机")}<select aria-label={msg("来源主机")} value={host} onChange={e=>setHost(e.target.value)}><option value="">{msg("全部对象")}</option>{hosts.map(h=><option value={h} key={h}>{h}</option>)}</select></label><div className="search"><Icon name="search" size={14}/><input aria-label={msg("搜索字段来源")} value={query} onChange={e=>setQuery(e.target.value)} placeholder={msg("搜索对象、主机或字段")}/></div><span>{msg("显示 {0} / {1}", filtered.length, objects.length)}</span></div>
-  {filtered.map(o=><details key={o.ref} open={filtered.length===1}><summary>{o.kind} · {o.host&&o.host+' / '}{o.name}</summary><div className="table-scroll"><table><thead><tr><th>{msg("字段")}</th><th>{msg("当前来源")}</th><th>{msg("被覆盖的来源")}</th></tr></thead><tbody>{(o.field_sources||[]).map(f=><tr key={f.field}><td>{f.field}</td><td>{f.winner.source?.kind} · {sourceName(f.winner.source)}<small>{f.winner.path}{f.winner.line?' : '+f.winner.line:''}</small></td><td>{f.overridden?.length?f.overridden.map((v,i)=><small key={i}>{v.source?.kind} · {sourceName(v.source)}</small>):'—'}</td></tr>)}</tbody></table></div></details>)}
+  <Notice>{active?msg("生效版本 v{0}，来源信息来自持久化快照。", report?.active_revision):msg("待应用配置的字段来源；实际生效结果请查看“生效配置”。")}</Notice>
+  <div className="source-toolbar"><label>{msg("主机")}<select aria-label={msg("来源主机")} value={host} onChange={e=>setHost(e.target.value)}><option value="">{msg("全部对象")}</option>{host&&!hosts.includes(host)&&<option value={host}>{host}</option>}{hosts.map(h=><option value={h} key={h}>{h}</option>)}</select></label><div className="search"><Icon name="search" size={14}/><input aria-label={msg("搜索字段来源")} value={query} onChange={e=>setQuery(e.target.value)} placeholder={msg("搜索对象、主机或字段")}/></div><span>{msg("显示 {0} / {1}", filtered.length, objects.length)}</span></div>
+  {filtered.map(o=><details key={o.ref} open={filtered.length===1}><summary>{o.kind} · {o.host&&o.host+' / '}{o.name}</summary><div className="table-scroll"><table><thead><tr><th>{msg("字段")}</th><th>{msg("当前来源")}</th><th>{msg("被覆盖的来源")}</th></tr></thead><tbody>{(o.field_sources||[]).map(f=><tr key={f.field}><td>{f.field}</td><td>{f.winner?.source?.kind} · {sourceName(f.winner?.source)}<small>{f.winner?.path}{f.winner?.line?' : '+f.winner.line:''}</small></td><td>{f.overridden?.length?f.overridden.map((v,i)=><small key={i}>{v.source?.kind} · {sourceName(v.source)}</small>):'—'}</td></tr>)}</tbody></table></div></details>)}
   {!filtered.length&&<div className="empty">{msg("当前视图没有匹配的已解析对象。")}<p>{msg("调整筛选，或检查候选配置中的诊断信息。")}</p></div>}
  </div>;
 }
@@ -34,7 +34,7 @@ function changeValue(field,value){
  '3': "事件标签匹配",
  '4': "旧事件标签值",
  '5': "新事件标签值"
-},ops={'0':msg("等于"),'1':msg("不等于"),'2':msg("包含"),'3':msg("不包含")};return msg("{0}：{1}", {'0':msg("不同类型且、相同类型或"),'1':msg("全部满足"),'2':msg("任一满足"),'3':value.formula}[value.evaltype]||value.evaltype, value.conditions.map(c=>(c.formulaid||'')+' '+msg(types[c.type])+' '+(c.type==='3'?c.oldtag+' ↔ '+c.newtag:c.group||c.tag)+(c.value!==undefined?' '+ops[c.operator]+' '+c.value:'')).join(msg("；")));}
+},ops={'0':msg("等于"),'1':msg("不等于"),'2':msg("包含"),'3':msg("不包含")};return msg("{0}：{1}", {'0':msg("不同类型且、相同类型或"),'1':msg("全部满足"),'2':msg("任一满足"),'3':value.formula}[value.evaltype]||value.evaltype, value.conditions.map(c=>(c.formulaid||'')+' '+msg(types[c.type])+' '+(c.type==='3'?c.oldtag+' ↔ '+c.newtag:c.type==='2'?(ops[c.operator||'0']||'')+' '+(c.group||''):(['4','5'].includes(c.type)?(c.tag||'')+' '+(ops[c.operator||'0']||'')+' '+(c.value??''):c.tag||''))).join(msg("；")));}
  if(field==='tls_connect')return {unencrypted:msg("明文"),psk:'TLS-PSK',cert:msg("证书")}[value]||String(value);
  if(field==='tls_accept'&&Array.isArray(value))return value.map(v=>({unencrypted:msg("明文"),psk:'TLS-PSK',cert:msg("证书")}[v]||v)).join(msg("、"));
  if(field==='agent_interfaces'&&Array.isArray(value))return value.map(a=>a.id+' · '+a.address+(a.main?msg("（主）"):'')+(a.ip&&a.dns?' · IP '+a.ip+' / DNS '+a.dns:'')).join(msg("；"))||msg("未配置");
@@ -49,8 +49,8 @@ export default function Publish({workspace,preview,onPublish,busy,releases,onRes
  const [targetConfirmed,setTargetConfirmed]=useState(false);
  const stale=preview&&activeRevision>preview.active_revision;
  useEffect(()=>{setTargetConfirmed(false);},[preview?.plan_hash,activeRevision]);
- const ready=preview?.can_hot_reload&&preview?.report.status==='ready'&&!stale&&!workspace.draft.conflict;
- const diagnostics=preview?.report.diagnostics||[],changes=preview?.changes||[],templates=preview?.template_changes||[],discovery=preview?.discovery_changes||[];
+ const ready=preview?.can_hot_reload&&preview?.report?.status==='ready'&&!stale&&!workspace.draft.conflict;
+ const diagnostics=preview?.report?.diagnostics||[],changes=preview?.changes||[],templates=preview?.template_changes||[],discovery=preview?.discovery_changes||[];
  const pending=workspace.draft.saved||status?.configuration?.pending;
  const canPublish=ready&&!preview?.no_changes;
  return <>
@@ -66,12 +66,12 @@ export default function Publish({workspace,preview,onPublish,busy,releases,onRes
   {!!discovery.length&&<section className="review-section"><h3>{msg("发现资源影响")}</h3><div className="table-scroll"><table><thead><tr><th>{msg("主机 / 规则")}</th><th>{msg("处理方式")}</th><th>{msg("检查项 / 触发器")}</th></tr></thead><tbody>{discovery.map((d,i)=><tr key={i}><td>{d.host} / {d.rule}</td><td>{msg(reasonLabels[d.reason])||d.reason}</td><td>{d.items} / {d.triggers}{!!(d.removed_items||d.removed_triggers)&&<small>{msg("本次移除 ")}{d.removed_items||0}{msg(" 项 / ")}{d.removed_triggers||0}{msg(" 个")}</small>}</td></tr>)}</tbody></table></div></section>}
   {preview?.dataway_change?.retarget&&<Notice>{msg("应用后，尚未确认的积压、后续输出及失败队列重放使用新 DataWay；在途请求可能仍在原目标完成。跨工作空间时，已有问题与后续恢复可能分开。")}</Notice>}
   {canPublish&&<footer className="publish-action"><div className="publish-confirmations">{preview.dataway_change?.retarget&&<label className="checkbox"><input type="checkbox" checked={targetConfirmed} onChange={e=>setTargetConfirmed(e.target.checked)}/>{msg("我确认未确认的积压和后续数据将使用新 DataWay 目标")}</label>}</div><Button primary onClick={()=>onPublish(targetConfirmed)} disabled={busy||(preview.dataway_change?.retarget&&!targetConfirmed)}>{busy?msg("正在应用…"):msg("确认应用")}</Button></footer>}
-  {!!releases.length&&<details className="release-history"><summary>{msg("变更历史（{0}）", releases.length)}</summary><p className="muted-text">{msg("恢复旧配置时会先显示差异，确认应用后生效。")}</p><div className="table-scroll"><table><thead><tr><th>{msg("时间（本地）")}</th><th>{msg("生效版本")}</th><th>{msg("结果")}</th><th>{msg("操作")}</th></tr></thead><tbody>{releases.map(r=><tr key={r.id}><td>{new Date(r.at).toLocaleString(currentLanguage())}</td><td>{r.revision?'v'+r.revision:'—'}</td><td>{r.published?msg("已应用"):msg("未完成")}</td><td><button className="text-button" onClick={()=>onRestore(r.id)}>{msg("恢复到此次变更前")}</button></td></tr>)}</tbody></table></div></details>}
+  {!!releases.length&&<details className="release-history"><summary>{msg("变更历史（{0}）", releases.length)}</summary><p className="muted-text">{msg("恢复旧配置时会先显示差异，确认应用后生效。")}</p><div className="table-scroll"><table><thead><tr><th>{msg("时间（本地）")}</th><th>{msg("生效版本")}</th><th>{msg("结果")}</th><th>{msg("操作")}</th></tr></thead><tbody>{releases.map(r=><tr key={r.id}><td>{new Date(r.at).toLocaleString(currentLanguage())}</td><td>{r.revision?'v'+r.revision:'—'}</td><td>{r.published?msg("已应用"):msg("未完成")}</td><td><button type="button" className="text-button" disabled={busy} onClick={()=>onRestore(r.id)}>{msg("恢复到此次变更前")}</button></td></tr>)}</tbody></table></div></details>}
   <details className="advanced-config"><summary>{msg("高级配置与诊断")}</summary><div className="actions"><Button onClick={onRaw}>{msg("编辑完整源配置")}</Button><Button onClick={onActive}>{msg("查看生效配置来源")}</Button></div><Runtime status={status}/><p className="muted-text">{msg("规则校验通过表示当前配置可执行，不代表完整 Zabbix 语义等价。")}</p></details>
  </>;
 }
 function Runtime({status}){
- if(!status)return null;
+ if(!status?.configuration||!status?.queues)return null;
  const c=status.configuration,q=status.queues;
  return <section className="runtime-diagnostics"><h3>{msg("应用与投递状态")}</h3><dl><dt>{msg("应用方式")}</dt><dd>{c.mode==='manual'?msg("人工确认应用"):msg("自动应用有效配置")}</dd><dt>{msg("投递目标")}</dt><dd>{c.dataway?.url||msg("未配置")}</dd><dt>{msg("待处理数据")}</dt><dd>{msg("采集 {0} · 待发送 {1} · 失败 {2}", q.inbox, q.outbox, q.failed)}</dd></dl>{c.last_error&&<Notice error>{diagnostic(c.last_error)}</Notice>}</section>;
 }

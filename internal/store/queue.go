@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,8 +28,7 @@ func (s *Store) Accept(ctx context.Context, snap *config.Snapshot, host, session
 // authenticate the host before calling it.
 func (s *Store) AcceptAgent(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, error) {
 	request := &agentAdmission{ctx: ctx, snap: snap, host: host, session: session, values: values}
-	s.enqueueAgentAdmission(request)
-	return request.accepted, request.failed, request.err
+	return s.enqueueAgentAdmission(request)
 }
 
 // AcceptCollected commits observations, interface state and an optional Inform
@@ -50,8 +50,9 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 	if len(session) > maxSessionBytes {
 		return 0, len(values), nil
 	}
-	receiptKey := "snmp:receipt:" + identityKey(host, receipt)
+	var receiptKey string
 	if receipt != "" {
+		receiptKey = "snmp:receipt:" + identityKey(host, receipt)
 		until, _ := strconv.ParseInt(s.data.State[receiptKey], 10, 64)
 		if until > time.Now().Unix() {
 			return len(values), 0, nil
@@ -66,14 +67,14 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 		h = &admissionHost{}
 	}
 	items, keys := h.items, h.keys
-	t := transaction{Cursors: map[int64]LogCursor{}, State: map[string]*string{}}
+	var t transaction
 	if observation != nil {
 		if observation.snmp {
 			a, ok := h.snmp[observation.item]
 			if !ok {
 				return 0, 0, ErrEmpty
 			}
-			if err := s.observeSNMP(&t, h.agent, a, h.snmpEpoch[a.ID], admitted.snmpAvailability, *observation); err != nil {
+			if err := s.observeSNMPKey(&t, h.agent, a, h.snmpEpoch[a.ID], h.snmpKeys[a.ID], admitted.snmpAvailability, *observation); err != nil {
 				return 0, 0, err
 			}
 		} else {
@@ -81,18 +82,23 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 			if !ok {
 				return 0, 0, ErrEmpty
 			}
-			if err := s.observePassive(&t, h.agent, a, h.agentEpoch[a.ID], admitted.availability, *observation); err != nil {
+			if err := s.observePassiveKey(&t, h.agent, a, h.agentEpoch[a.ID], h.agentKeys[a.ID], admitted.availability, *observation); err != nil {
 				return 0, 0, err
 			}
 		}
 	}
-	for key, value := range updates {
-		if value == "" {
-			t.State[key] = nil
-			continue
+	if len(updates) > 0 {
+		if t.State == nil {
+			t.State = make(map[string]*string, len(updates))
 		}
-		v := value
-		t.State[key] = &v
+		for key, value := range updates {
+			if value == "" {
+				t.State[key] = nil
+				continue
+			}
+			v := value
+			t.State[key] = &v
+		}
 	}
 	accepted, failed := 0, 0
 	pending := len(s.data.Inbox) + len(s.data.Outbox)
@@ -162,6 +168,9 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 			if v.Mtime != nil {
 				c.Mtime = *v.Mtime
 			}
+			if t.Cursors == nil {
+				t.Cursors = make(map[int64]LogCursor)
+			}
 			t.Cursors[v.ItemID] = c
 		}
 		accepted++
@@ -176,6 +185,9 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 	}
 	if receipt != "" {
 		until := strconv.FormatInt(time.Now().Unix()+300, 10)
+		if t.State == nil {
+			t.State = make(map[string]*string, 1)
+		}
 		t.State[receiptKey] = &until
 	}
 	if len(t.Inputs) == 0 && len(t.State) == 0 {
@@ -225,7 +237,14 @@ func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
 			id  int64
 			ref valueRef
 		}
-		selected := make([]candidate, 0, min(limit, len(s.inboxOrder)-s.inboxHead))
+		var stackSel [maxComputationInputs]candidate
+		want := min(limit, len(s.inboxOrder)-s.inboxHead)
+		var selected []candidate
+		if want <= len(stackSel) {
+			selected = stackSel[:0]
+		} else {
+			selected = make([]candidate, 0, want)
+		}
 		inputs, record := s.inputCache, s.inputRecord
 		last := record
 		bytes := 0
@@ -247,6 +266,24 @@ func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
 			}
 		}
 
+		allCached := inputs != nil
+		for _, c := range selected {
+			if c.ref.Record != record {
+				allCached = false
+				break
+			}
+		}
+		if allCached {
+			result := make([]Input, 0, len(selected))
+			for _, c := range selected {
+				if c.ref.Index < 0 || c.ref.Index >= len(inputs) || inputs[c.ref.Index].ID != c.id {
+					return nil, s.readFailure(fmt.Errorf("invalid inbox reference"))
+				}
+				result = append(result, copyInput(inputs[c.ref.Index]))
+			}
+			return result, nil
+		}
+
 		epoch := s.pinReader()
 		s.mu.Unlock()
 		result := make([]Input, 0, len(selected))
@@ -256,12 +293,12 @@ func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
 				break
 			}
 			if record != c.ref.Record || inputs == nil {
-				var t transaction
-				t, readErr = s.readPinned(c.ref.Record)
+				var partial struct{ Inputs []Input }
+				readErr = s.readPinnedInto(c.ref.Record, &partial)
 				if readErr != nil {
 					break
 				}
-				inputs, record = t.Inputs, c.ref.Record
+				inputs, record = partial.Inputs, c.ref.Record
 			}
 			if c.ref.Index < 0 || c.ref.Index >= len(inputs) || inputs[c.ref.Index].ID != c.id {
 				readErr = fmt.Errorf("invalid inbox reference")
@@ -319,12 +356,15 @@ func (s *Store) Commit(ctx context.Context, in *Input, r Result) error {
 	if e := s.ready(ctx); e != nil {
 		return e
 	}
-	t := transaction{State: map[string]*string{}}
+	var t transaction
 	if err := s.stageComputation(&t, in, r); err != nil {
 		return err
 	}
 	s.assignOutputIDs(t.Outputs)
 	for _, discovery := range r.Discoveries {
+		if t.State == nil {
+			t.State = map[string]*string{}
+		}
 		if err := s.discover(&t, discovery); err != nil {
 			return err
 		}
@@ -353,13 +393,19 @@ func (s *Store) stageComputation(t *transaction, in *Input, r Result) error {
 				continue
 			}
 		}
+		if t.State == nil {
+			t.State = make(map[string]*string, len(r.State))
+		}
 		if v == "" {
 			t.State[k] = nil
 		} else {
 			t.State[k] = &v
 		}
 	}
-	if s.data.State["timer:queued"] == strconv.FormatInt(in.ID, 10) {
+	if queued := s.data.State["timer:queued"]; queued != "" && queued == strconv.FormatInt(in.ID, 10) {
+		if t.State == nil {
+			t.State = map[string]*string{}
+		}
 		t.State["timer:queued"] = nil
 	}
 	for _, v := range r.Outputs {
@@ -430,16 +476,37 @@ func (s *Store) history(ctx context.Context, item, since, until, ns int64, limit
 		return nil, err
 	}
 	indexed := s.data.History[item]
-	start := sort.Search(len(indexed), func(i int) bool { return indexed[i].Clock >= since })
 	end := sort.Search(len(indexed), func(i int) bool { return indexed[i].Clock > until || indexed[i].Clock == until && indexed[i].NS > ns })
-	if end <= start {
+	if end == 0 {
 		s.mu.Unlock()
 		return nil, nil
 	}
-	if limit > 0 && end-start > limit {
-		start = end - limit
+	var start int
+	if limit == 1 {
+		if indexed[end-1].Clock < since {
+			s.mu.Unlock()
+			return nil, nil
+		}
+		start = end - 1
+	} else {
+		lo := 0
+		if limit > 0 && end > limit {
+			lo = end - limit
+		}
+		start = lo + sort.Search(end-lo, func(i int) bool { return indexed[lo+i].Clock >= since })
+		if end <= start {
+			s.mu.Unlock()
+			return nil, nil
+		}
 	}
-	refs := slices.Clone(indexed[start:end])
+	var stackRef [1]historyRef
+	var refs []historyRef
+	if end-start == 1 {
+		stackRef[0] = indexed[start]
+		refs = stackRef[:1]
+	} else {
+		refs = slices.Clone(indexed[start:end])
+	}
 	epoch := s.pinReader()
 	s.mu.Unlock()
 	defer func() {
@@ -451,24 +518,53 @@ func (s *Store) history(ctx context.Context, item, since, until, ns int64, limit
 		}
 	}()
 	var record recordRef
-	var cached transaction
+	var cached struct{ History []Sample }
 	result := make([]Sample, 0, min(len(refs), 256))
 	for i := len(refs) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		row := refs[i]
+		var sample Sample
+		fastDecoded := false
 		if record != row.Ref.Record {
-			cached, err = s.readPinned(row.Ref.Record)
-			if err != nil {
-				return nil, err
+			sameNext := i > 0 && refs[i-1].Ref.Record == row.Ref.Record
+			if !sameNext {
+				raw, rb, rn, readErr := s.readPinnedFrame(row.Ref.Record)
+				if readErr != nil {
+					return nil, readErr
+				}
+				if elem, ok := extractJSONArrayElement(raw, "History", row.Ref.Index); ok {
+					if decodeSampleFast(elem, &sample) {
+						fastDecoded = true
+					} else if uErr := json.Unmarshal(elem, &sample); uErr == nil {
+						fastDecoded = true
+					}
+				}
+				if !fastDecoded {
+					cached.History = nil
+					if uErr := json.Unmarshal(raw, &cached); uErr != nil {
+						rb.release(s.cipher != nil, rn)
+						return nil, uErr
+					}
+					record = row.Ref.Record
+				}
+				rb.release(s.cipher != nil, rn)
+			} else {
+				cached.History = nil
+				err = s.readPinnedInto(row.Ref.Record, &cached)
+				if err != nil {
+					return nil, err
+				}
+				record = row.Ref.Record
 			}
-			record = row.Ref.Record
 		}
-		if row.Ref.Index < 0 || row.Ref.Index >= len(cached.History) {
-			return nil, fmt.Errorf("invalid history reference")
+		if !fastDecoded {
+			if row.Ref.Index < 0 || row.Ref.Index >= len(cached.History) {
+				return nil, fmt.Errorf("invalid history reference")
+			}
+			sample = cached.History[row.Ref.Index]
 		}
-		sample := cached.History[row.Ref.Index]
 		if sample.ItemID != item || sample.Clock != row.Clock || sample.NS != row.NS {
 			return nil, fmt.Errorf("history WAL sample does not match its index")
 		}
@@ -552,9 +648,17 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 		id int64
 		delivery
 	}
+	if len(reserved) > 1 && !slices.IsSorted(reserved) {
+		reserved = slices.Clone(reserved)
+		slices.Sort(reserved)
+	}
 	ids := s.outputIDs(category)
-	selected := make([]selection, 0, min(limit, 1000, len(ids)))
-	blocked := map[string]bool{}
+	var stackSel [16]selection
+	selected := stackSel[:0]
+	if want := min(limit, 1000, len(ids)); want > len(stackSel) {
+		selected = make([]selection, 0, want)
+	}
+	var blocked map[string]bool
 	now := time.Now().Unix()
 	estimated := 0
 	for _, id := range ids {
@@ -567,6 +671,9 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 		}
 		if _, busy := slices.BinarySearch(reserved, id); busy {
 			if v.Stream != "" {
+				if blocked == nil {
+					blocked = map[string]bool{}
+				}
 				blocked[v.Stream] = true
 			}
 			continue
@@ -581,6 +688,9 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 				batch.NextAttempt = next
 			}
 			if v.Stream != "" {
+				if blocked == nil {
+					blocked = map[string]bool{}
+				}
 				blocked[v.Stream] = true
 			}
 			continue
@@ -607,17 +717,69 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 	}()
 	batch.Payload = make([]byte, 0, min(max(0, estimated), maxBatchBytes))
 	var cachedRef recordRef
-	var cached transaction
-	for _, v := range selected {
+	type outputPayload struct {
+		ID      int64
+		Payload []byte
+	}
+	var cached struct{ Outputs []outputPayload }
+	for i, v := range selected {
 		if err := ctx.Err(); err != nil {
 			return batch, err
 		}
+		fastDone, stopBatch := false, false
 		if v.Ref.Record != cachedRef {
-			cached, err = s.readPinned(v.Ref.Record)
-			if err != nil {
-				return batch, err
+			sameNext := i+1 < len(selected) && selected[i+1].Ref.Record == v.Ref.Record
+			if !sameNext {
+				raw, rb, rn, readErr := s.readPinnedFrame(v.Ref.Record)
+				if readErr != nil {
+					return batch, readErr
+				}
+				if elem, ok := extractJSONArrayElement(raw, "Outputs", v.Ref.Index); ok {
+					if id, b64, nullPayload, pok := parseOutputElementFast(elem); pok {
+						if id != v.id {
+							rb.release(s.cipher != nil, rn)
+							return batch, fmt.Errorf("invalid outbox reference")
+						}
+						if nullPayload {
+							batch.IDs = append(batch.IDs, v.id)
+							batch.Attempts = max(batch.Attempts, v.Attempts)
+							fastDone = true
+						} else if decodedLen, lok := base64ExactLen(b64); lok {
+							if len(batch.IDs) != 0 && decodedLen > maxBatchBytes-len(batch.Payload) {
+								stopBatch = true
+								fastDone = true
+							} else if next, aok := appendBase64Decoded(batch.Payload, b64); aok {
+								batch.Payload = next
+								batch.IDs = append(batch.IDs, v.id)
+								batch.Attempts = max(batch.Attempts, v.Attempts)
+								fastDone = true
+							}
+						}
+					}
+				}
+				if !fastDone {
+					cached.Outputs = nil
+					if uErr := json.Unmarshal(raw, &cached); uErr != nil {
+						rb.release(s.cipher != nil, rn)
+						return batch, uErr
+					}
+					cachedRef = v.Ref.Record
+				}
+				rb.release(s.cipher != nil, rn)
+				if stopBatch {
+					break
+				}
+				if fastDone {
+					continue
+				}
+			} else {
+				cached.Outputs = nil
+				err = s.readPinnedInto(v.Ref.Record, &cached)
+				if err != nil {
+					return batch, err
+				}
+				cachedRef = v.Ref.Record
 			}
-			cachedRef = v.Ref.Record
 		}
 		if v.Ref.Index < 0 || v.Ref.Index >= len(cached.Outputs) || cached.Outputs[v.Ref.Index].ID != v.id {
 			return batch, fmt.Errorf("invalid outbox reference")
@@ -708,6 +870,9 @@ func (s *Store) Replay(ctx context.Context) error {
 	if e := s.ready(ctx); e != nil {
 		return e
 	}
+	if s.failedCount == 0 {
+		return nil
+	}
 	var updates []deliveryUpdate
 	for id, v := range s.data.Outbox {
 		if v.Failed {
@@ -762,8 +927,8 @@ func (s *Store) Touch(ctx context.Context, host, what string) error {
 		return fmt.Errorf("invalid host status field")
 	}
 	request := &agentAdmission{ctx: ctx, host: host, statusField: what}
-	s.enqueueAgentAdmission(request)
-	return request.err
+	_, _, err := s.enqueueAgentAdmission(request)
+	return err
 }
 
 func (s *Store) Heartbeat(ctx context.Context, host string, frequency int) error {
@@ -771,26 +936,40 @@ func (s *Store) Heartbeat(ctx context.Context, host string, frequency int) error
 		return fmt.Errorf("invalid heartbeat frequency")
 	}
 	request := &agentAdmission{ctx: ctx, host: host, statusField: "last_heartbeat", frequency: int64(frequency)}
-	s.enqueueAgentAdmission(request)
-	return request.err
+	_, _, err := s.enqueueAgentAdmission(request)
+	return err
 }
+var outputCategoryStatusKeys = [len(outputCategories)]struct {
+	category, outbox, failed, walSeq string
+}{
+	{"metric", "outbox_metric", "failed_metric", "wal_metric_sequence"},
+	{"logging", "outbox_logging", "failed_logging", "wal_logging_sequence"},
+	{"keyevent", "outbox_keyevent", "failed_keyevent", "wal_keyevent_sequence"},
+	{"object", "outbox_object", "failed_object", "wal_object_sequence"},
+}
+
 func (s *Store) Status(ctx context.Context) (map[string]int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.readyRead(ctx); e != nil {
 		return nil, e
 	}
-	status := map[string]int64{
-		"inbox": int64(len(s.data.Inbox)), "outbox": int64(len(s.data.Outbox)) - s.failedCount,
-		"failed": s.failedCount, "history": s.historyCount, "revision": s.data.Revision,
-		"wal_sequence": int64(s.data.Sequence), "wal_checkpoint_sequence": int64(s.checkpointSequence),
-	}
-	for _, category := range outputCategories {
-		status["outbox_"+category], status["failed_"+category] = 0, 0
-		status["wal_"+category+"_sequence"] = int64(s.channels[category].committed)
-	}
-	for category, q := range s.outboxOrder {
-		status["outbox_"+category], status["failed_"+category] = q.pending, q.failed
+	status := make(map[string]int64, 7+3*len(outputCategoryStatusKeys))
+	status["inbox"] = int64(len(s.data.Inbox))
+	status["outbox"] = int64(len(s.data.Outbox)) - s.failedCount
+	status["failed"] = s.failedCount
+	status["history"] = s.historyCount
+	status["revision"] = s.data.Revision
+	status["wal_sequence"] = int64(s.data.Sequence)
+	status["wal_checkpoint_sequence"] = int64(s.checkpointSequence)
+	for _, k := range outputCategoryStatusKeys {
+		var pending, failed int64
+		if q := s.outboxOrder[k.category]; q != nil {
+			pending, failed = q.pending, q.failed
+		}
+		status[k.outbox] = pending
+		status[k.failed] = failed
+		status[k.walSeq] = int64(s.channels[k.category].committed)
 	}
 	return status, nil
 }
@@ -830,23 +1009,33 @@ func (s *Store) ResetRuntimeCaches(ctx context.Context) error {
 	if e := s.ready(ctx); e != nil {
 		return e
 	}
-	t := transaction{State: map[string]*string{}, Hosts: map[string]map[string]int64{}}
+	b := pruneBatch{s: s, ctx: ctx}
 	started := strconv.FormatInt(time.Now().Unix(), 10)
-	t.State["runtime:started"] = &started
+	if err := b.reserve(len("runtime:started") + len(started)); err != nil {
+		return err
+	}
+	b.tx.State["runtime:started"] = &started
 	for host, stats := range s.data.Hosts {
 		if stats["heartbeat_freq"] != 0 {
-			t.Hosts[host] = map[string]int64{"heartbeat_freq": 0}
+			if err := b.reserve(len(host)); err != nil {
+				return err
+			}
+			b.tx.Hosts[host] = map[string]int64{"heartbeat_freq": 0}
 		}
 	}
-	for key := range s.data.State {
+	var preprocessKeys []string
+	for key := range s.nonTrendState {
 		if strings.HasPrefix(key, "preprocess:") {
-			t.State[key] = nil
+			preprocessKeys = append(preprocessKeys, key)
 		}
 	}
-	if len(t.State) == 0 && len(t.Hosts) == 0 {
-		return nil
+	for _, key := range preprocessKeys {
+		if err := b.reserve(len(key)); err != nil {
+			return err
+		}
+		b.tx.State[key] = nil
 	}
-	return s.append(ctx, t)
+	return b.flush()
 }
 func (s *Store) Prune(ctx context.Context, snap *config.Snapshot) error {
 	s.mu.Lock()

@@ -39,10 +39,23 @@ func Parameters(text string) (string, []string, error) {
 	var part strings.Builder
 	quoted = false
 	stripQuotes := false
+	closedQuote := false
 	depth := 0
 	s := text[start+1 : len(text)-1]
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
+		if closedQuote {
+			if ch == ',' && depth == 0 {
+				out = append(out, part.String())
+				part.Reset()
+				stripQuotes, closedQuote = false, false
+				continue
+			}
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+				continue
+			}
+			return "", nil, fmt.Errorf("unexpected character after closing quote")
+		}
 		if ch == '\\' && quoted && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
 			if !stripQuotes {
 				part.WriteByte(ch)
@@ -54,6 +67,11 @@ func Parameters(text string) (string, []string, error) {
 		if ch == '"' {
 			if !quoted {
 				stripQuotes = strings.TrimSpace(part.String()) == "" && depth == 0
+				if stripQuotes {
+					part.Reset()
+				}
+			} else if stripQuotes {
+				closedQuote = true
 			}
 			quoted = !quoted
 			if !stripQuotes {
@@ -74,6 +92,7 @@ func Parameters(text string) (string, []string, error) {
 			if ch == ',' && depth == 0 {
 				out = append(out, strings.TrimSpace(part.String()))
 				part.Reset()
+				stripQuotes, closedQuote = false, false
 				continue
 			}
 		}
@@ -82,7 +101,11 @@ func Parameters(text string) (string, []string, error) {
 	if quoted || depth != 0 {
 		return "", nil, fmt.Errorf("unbalanced parameter quoting")
 	}
-	out = append(out, strings.TrimSpace(part.String()))
+	if closedQuote {
+		out = append(out, part.String())
+	} else {
+		out = append(out, strings.TrimSpace(part.String()))
+	}
 	return text[:start], out, nil
 }
 

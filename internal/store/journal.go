@@ -276,17 +276,23 @@ func (s *Store) validateLiveRecords() error {
 			// History indexes are already recovered from the checkpoint. Keep
 			// startup checksum and authentication checks without decoding values
 			// that no inbox or delivery record needs to recover.
-			if _, e := s.readTransactionPayload(segment, ref); e != nil {
+			if e := s.withTransactionPayload(segment, ref, func([]byte) error { return nil }); e != nil {
 				return fmt.Errorf("invalid live history WAL payload: %w", e)
 			}
 			return nil
 		}
-		t, e := s.readTransaction(segment, ref)
+		var partial struct {
+			Inputs  []Input
+			Outputs []queuedOutput
+		}
+		e := s.withTransactionPayload(segment, ref, func(payload []byte) error {
+			return json.Unmarshal(payload, &partial)
+		})
 		if e != nil {
 			return fmt.Errorf("invalid live WAL payload: %w", e)
 		}
 		inputs := 0
-		for i, in := range t.Inputs {
+		for i, in := range partial.Inputs {
 			if stored, ok := s.data.Inbox[in.ID]; ok && stored == (valueRef{ref, i}) {
 				if _, ok := s.data.Snapshots[in.Revision]; !ok {
 					return fmt.Errorf("inbox configuration revision %d is missing", in.Revision)
@@ -299,7 +305,7 @@ func (s *Store) validateLiveRecords() error {
 			return fmt.Errorf("missing live inbox payload")
 		}
 		found := 0
-		for i, prepared := range t.Outputs {
+		for i, prepared := range partial.Outputs {
 			out, ok := s.data.Outbox[prepared.ID]
 			if !ok || out.Ref.Record != ref {
 				continue
@@ -315,20 +321,57 @@ func (s *Store) validateLiveRecords() error {
 		return nil
 	})
 }
+
+func isConsumeOnlyTransaction(t *transaction) bool {
+	return len(t.Consume) == 1 &&
+		t.Replica == nil && t.Snapshot == nil && len(t.DropSnapshots) == 0 &&
+		len(t.Identity) == 0 && len(t.Inputs) == 0 && len(t.Dedup) == 0 &&
+		t.Receipt == nil && len(t.Receipts) == 0 && len(t.DropReceipts) == 0 &&
+		len(t.History) == 0 && !t.HistoryCopy && len(t.Outputs) == 0 &&
+		len(t.Relocations) == 0 && len(t.Cursors) == 0 && len(t.DropCursors) == 0 &&
+		len(t.State) == 0 && len(t.Seen) == 0 && len(t.Hosts) == 0 &&
+		len(t.Updates) == 0 && len(t.Prune) == 0 && len(t.Retention) == 0 &&
+		!t.Maintenance
+}
+
 func (w *journalWriter) appendRecord(t transaction) (recordRef, error) {
-	p, e := marshalTransaction(t)
-	if e != nil {
-		return recordRef{}, e
+	var stackPlain [40]byte
+	var p []byte
+	var e error
+	if isConsumeOnlyTransaction(&t) {
+		p = append(stackPlain[:0], `{"Consume":`...)
+		p = strconv.AppendInt(p, t.Consume[0], 10)
+		p = append(p, '}')
+	} else {
+		p, e = marshalTransaction(t)
+		if e != nil {
+			return recordRef{}, e
+		}
 	}
-	if len(p) > maxRecord {
+	limit := maxRecord
+	if w.maxRecordBytes > 0 {
+		limit = w.maxRecordBytes
+	}
+	if len(p) > limit {
 		return recordRef{}, ErrRecordTooLarge
 	}
 	seq := w.sequence + 1
-	p, e = w.cipher.seal(p, "wal:"+w.channel, seq)
+	need := frameHeader + w.cipher.sealedSize(len(p))
+	var b []byte
+	if need <= 2<<20 {
+		if cap(w.buf) < need {
+			w.buf = make([]byte, need)
+		}
+		b = w.buf[:frameHeader]
+	} else {
+		b = make([]byte, frameHeader, need)
+	}
+	b, e = w.cipher.sealAppend(b, p, "wal:"+w.channel, seq)
 	if e != nil {
 		return recordRef{}, e
 	}
-	b := frame(seq, p)
+	h := framePrefix(seq, b[frameHeader:])
+	copy(b[:frameHeader], h[:])
 	if w.journal != nil && w.offset > 0 && w.offset+int64(len(b)) > segmentLimit {
 		if e = w.journal.Close(); e != nil {
 			return recordRef{}, e
@@ -432,37 +475,148 @@ func (s *Store) read(ref recordRef) (t transaction, err error) {
 // A shared lifetime pin prevents compaction or checkpoint publication from
 // unlinking captured references while the queue lock is released for disk I/O.
 func (s *Store) readPinned(ref recordRef) (t transaction, err error) {
-	path, err := s.recordPath(ref)
-	if err != nil {
-		return t, err
-	}
-	h, err := s.acquireReader(path)
-	if err != nil {
-		return t, err
-	}
-	payload, err := s.readTransactionPayload(h.file, ref)
-	s.readerMu.Lock()
-	h.refs--
-	closeFile := h.evicted && h.refs == 0
-	s.readerMu.Unlock()
-	if closeFile {
-		h.file.Close()
-	}
-	if err == nil {
-		err = json.Unmarshal(payload, &t)
-	}
+	err = s.readPinnedInto(ref, &t)
 	return t, err
 }
 
+func (s *Store) readPinnedInto(ref recordRef, target any) error {
+	return s.readPinnedPayload(ref, func(payload []byte) error {
+		return json.Unmarshal(payload, target)
+	})
+}
+
+func (s *Store) readPinnedPayload(ref recordRef, consume func(payload []byte) error) error {
+	plain, rb, n, err := s.readPinnedFrame(ref)
+	if err != nil {
+		return err
+	}
+	defer rb.release(s.cipher != nil, n)
+	return consume(plain)
+}
+
+func (s *Store) readPinnedFrame(ref recordRef) ([]byte, recordBuf, int, error) {
+	h, err := s.acquireReader(ref)
+	if err != nil {
+		return nil, recordBuf{}, 0, err
+	}
+	release := func() {
+		s.readerMu.Lock()
+		h.refs--
+		closeFile := h.evicted && h.refs == 0
+		s.readerMu.Unlock()
+		if closeFile {
+			h.file.Close()
+		}
+	}
+	if ref.Offset < 0 || ref.Size < frameHeader || uint64(ref.Size)-frameHeader > maxRecord+128 {
+		release()
+		return nil, recordBuf{}, 0, fmt.Errorf("WAL reference mismatch")
+	}
+	rb := acquireRecordBuffer(int(ref.Size))
+	n, readErr := h.file.ReadAt(rb.data, ref.Offset)
+	name := h.file.Name()
+	plain, err := s.decodeRecordFrame(name, ref, rb.data, n, readErr)
+	release()
+	if err != nil {
+		rb.release(s.cipher != nil, n)
+		return nil, recordBuf{}, 0, err
+	}
+	return plain, rb, n, nil
+}
+
+type recordBuf struct {
+	data []byte
+	p4   *[4 << 10]byte
+	p32  *[32 << 10]byte
+	p256 *[256 << 10]byte
+}
+
+func (rb recordBuf) release(scrub bool, n int) {
+	if scrub && n > 0 && n <= len(rb.data) {
+		clear(rb.data[:n])
+	}
+	switch {
+	case rb.p4 != nil:
+		recordBufPool4K.Put(rb.p4)
+	case rb.p32 != nil:
+		recordBufPool32K.Put(rb.p32)
+	case rb.p256 != nil:
+		recordBufPool256K.Put(rb.p256)
+	}
+}
+
+var (
+	recordBufPool4K   = sync.Pool{New: func() any { return new([4 << 10]byte) }}
+	recordBufPool32K  = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+	recordBufPool256K = sync.Pool{New: func() any { return new([256 << 10]byte) }}
+)
+
+func acquireRecordBuffer(size int) recordBuf {
+	switch {
+	case size <= 4<<10:
+		p := recordBufPool4K.Get().(*[4 << 10]byte)
+		return recordBuf{data: p[:size], p4: p}
+	case size <= 32<<10:
+		p := recordBufPool32K.Get().(*[32 << 10]byte)
+		return recordBuf{data: p[:size], p32: p}
+	case size <= 256<<10:
+		p := recordBufPool256K.Get().(*[256 << 10]byte)
+		return recordBuf{data: p[:size], p256: p}
+	default:
+		return recordBuf{data: make([]byte, size)}
+	}
+}
+
+func (s *Store) decodeRecordFrame(name string, ref recordRef, buf []byte, n int, readErr error) ([]byte, error) {
+	if readErr != nil {
+		if n < frameHeader {
+			if readErr == io.EOF && n > 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, readErr
+		}
+	}
+	header := buf[:frameHeader]
+	if string(header[:4]) != "ZPW1" || crc32.Checksum(header[:24], crcTable) != binary.LittleEndian.Uint32(header[24:]) {
+		return nil, fmt.Errorf("WAL header checksum mismatch at %s:%d", name, ref.Offset)
+	}
+	size := binary.LittleEndian.Uint64(header[4:])
+	if size > maxRecord+128 || size > uint64(int(^uint(0)>>1)-frameHeader) {
+		return nil, fmt.Errorf("WAL record exceeds limit at %s:%d", name, ref.Offset)
+	}
+	if readErr != nil {
+		if readErr == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, readErr
+	}
+	seq := binary.LittleEndian.Uint64(header[12:])
+	if seq != ref.Sequence || size != uint64(ref.Size)-frameHeader {
+		return nil, fmt.Errorf("WAL reference mismatch")
+	}
+	payload := buf[frameHeader:]
+	if crc32.Checksum(payload, crcTable) != binary.LittleEndian.Uint32(header[20:]) {
+		return nil, fmt.Errorf("WAL payload checksum mismatch at %s:%d", name, ref.Offset)
+	}
+	return s.cipher.unseal(payload, "wal:"+ref.Channel, seq)
+}
+
+type readerKey struct {
+	channel string
+	segment uint64
+}
+
 type readerHandle struct {
+	key     readerKey
 	file    *os.File
 	refs    int
 	evicted bool
 }
 
-func (s *Store) acquireReader(path string) (*readerHandle, error) {
+func (s *Store) acquireReader(ref recordRef) (*readerHandle, error) {
+	key := readerKey{channel: ref.Channel, segment: ref.Segment}
 	s.readerMu.Lock()
-	if e := s.readerFiles[path]; e != nil {
+	if e := s.readerFiles[key]; e != nil {
 		s.readerOrder.MoveToFront(e)
 		h := e.Value.(*readerHandle)
 		h.refs++
@@ -470,12 +624,16 @@ func (s *Store) acquireReader(path string) (*readerHandle, error) {
 		return h, nil
 	}
 	s.readerMu.Unlock()
+	path, err := s.recordPath(ref)
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	s.readerMu.Lock()
-	if e := s.readerFiles[path]; e != nil {
+	if e := s.readerFiles[key]; e != nil {
 		s.readerOrder.MoveToFront(e)
 		h := e.Value.(*readerHandle)
 		h.refs++
@@ -484,14 +642,14 @@ func (s *Store) acquireReader(path string) (*readerHandle, error) {
 		return h, nil
 	}
 	if s.readerFiles == nil {
-		s.readerFiles = make(map[string]*list.Element)
+		s.readerFiles = make(map[readerKey]*list.Element)
 	}
 	var obsolete *os.File
 	if s.readerOrder.Len() == 16 {
-		obsolete = s.evictReader(s.readerOrder.Back().Value.(*readerHandle).file.Name())
+		obsolete = s.evictReader(s.readerOrder.Back().Value.(*readerHandle).key)
 	}
-	h := &readerHandle{file: f, refs: 1}
-	s.readerFiles[path] = s.readerOrder.PushFront(h)
+	h := &readerHandle{key: key, file: f, refs: 1}
+	s.readerFiles[key] = s.readerOrder.PushFront(h)
 	s.readerMu.Unlock()
 	if obsolete != nil {
 		obsolete.Close()
@@ -500,12 +658,12 @@ func (s *Store) acquireReader(path string) (*readerHandle, error) {
 }
 
 // Called under readerMu.
-func (s *Store) evictReader(path string) *os.File {
-	if entry := s.readerFiles[path]; entry != nil {
+func (s *Store) evictReader(key readerKey) *os.File {
+	if entry := s.readerFiles[key]; entry != nil {
 		h := entry.Value.(*readerHandle)
 		h.evicted = true
 		s.readerOrder.Remove(entry)
-		delete(s.readerFiles, path)
+		delete(s.readerFiles, key)
 		if h.refs == 0 {
 			return h.file
 		}
@@ -514,12 +672,28 @@ func (s *Store) evictReader(path string) *os.File {
 }
 
 func (s *Store) readTransaction(f *os.File, ref recordRef) (t transaction, err error) {
-	p, e := s.readTransactionPayload(f, ref)
-	if e != nil {
-		return t, e
-	}
-	err = json.Unmarshal(p, &t)
+	err = s.readTransactionInto(f, ref, &t)
 	return t, err
+}
+
+func (s *Store) readTransactionInto(f *os.File, ref recordRef, target any) error {
+	return s.withTransactionPayload(f, ref, func(p []byte) error {
+		return json.Unmarshal(p, target)
+	})
+}
+
+func (s *Store) withTransactionPayload(f *os.File, ref recordRef, consume func([]byte) error) error {
+	if ref.Offset < 0 || ref.Size < frameHeader || uint64(ref.Size)-frameHeader > maxRecord+128 {
+		return fmt.Errorf("WAL reference mismatch")
+	}
+	rb := acquireRecordBuffer(int(ref.Size))
+	n, readErr := f.ReadAt(rb.data, ref.Offset)
+	defer rb.release(s.cipher != nil, n)
+	plain, err := s.decodeRecordFrame(f.Name(), ref, rb.data, n, readErr)
+	if err != nil {
+		return err
+	}
+	return consume(plain)
 }
 
 func (s *Store) readTransactionPayload(f *os.File, ref recordRef) ([]byte, error) {
@@ -630,7 +804,7 @@ func (s *Store) reclaim(w *journalWriter, live map[uint64]bool, through, epoch u
 		}
 		path := filepath.Join(w.dir, segmentName(id))
 		s.readerMu.Lock()
-		f := s.evictReader(path)
+		f := s.evictReader(readerKey{channel: w.channel, segment: id})
 		s.readerMu.Unlock()
 		if f != nil {
 			f.Close()

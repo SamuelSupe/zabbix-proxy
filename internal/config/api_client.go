@@ -101,6 +101,9 @@ func (c *apiClient) call(ctx context.Context, method string, params, out any) er
 	}
 	response, err := c.http.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("Zabbix API transport failed")
 	}
 	defer response.Body.Close()
@@ -109,6 +112,9 @@ func (c *apiClient) call(ctx context.Context, method string, params, out any) er
 	}
 	payload, err = io.ReadAll(io.LimitReader(response.Body, (64<<20)+1))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("Zabbix API response read failed")
 	}
 	if len(payload) > 64<<20 {

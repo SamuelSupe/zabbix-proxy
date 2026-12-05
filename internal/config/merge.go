@@ -88,6 +88,8 @@ func overlay[T any](base, over T) T {
 			} else {
 				dst.Field(i).Set(value)
 			}
+		case "Macros":
+			dst.Field(i).Set(reflect.ValueOf(mergeMacroMaps(dst.Field(i).Interface().(map[string]string), value.Interface().(map[string]string))))
 		default:
 			if value.Kind() == reflect.Map && value.Len() > 0 {
 				merged := reflect.MakeMap(value.Type())
@@ -344,12 +346,7 @@ func Merge(base, local *Config) *Config {
 			out.RegularExpressions = map[string][]RegularExpression{}
 		}
 	}
-	for k, v := range base.Macros {
-		out.Macros[k] = v
-	}
-	for k, v := range local.Macros {
-		out.Macros[k] = v
-	}
+	out.Macros = mergeMacroMaps(base.Macros, local.Macros)
 	if local.Meta != nil {
 		if _, explicit := local.Meta.Fields["macros"]; explicit && len(local.Macros) == 0 {
 			out.Macros = map[string]string{}
@@ -376,7 +373,7 @@ func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 			out = append(out, origin)
 		}
 	}
-	add("host", h.Name, h.Meta, secrets.fields("host", h.Name, "address", h.Address)...)
+	add("host", h.Name, h.Meta, secrets.fields("host", h.Name, "previous_host", h.PreviousName, "address", h.Address)...)
 	main, _ := AgentForItem(h, Item{})
 	for _, a := range h.AgentInterfaces {
 		address := a.Address
@@ -396,7 +393,7 @@ func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 	}
 	var item func(Item, string)
 	item = func(it Item, key string) {
-		add("item", key, it.Meta, secrets.fields("delay", it.Delay, "timeout", it.Timeout, "history", it.History, "snmp_interface", it.SNMPInterface, "snmp_oid", it.SNMPOID, "icmp_interface", it.ICMPInterface)...)
+		add("item", key, it.Meta, secrets.fields("delay", it.Delay, "timeout", it.Timeout, "history", it.History, "agent_interface", it.AgentInterface, "snmp_interface", it.SNMPInterface, "snmp_oid", it.SNMPOID, "icmp_interface", it.ICMPInterface)...)
 		if d := it.Discovery; d != nil {
 			add("discovery", key, d.Meta)
 			for _, p := range d.Prototypes {
@@ -412,7 +409,11 @@ func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 				item(p, key+"/prototype/"+p.Key)
 			}
 			for _, t := range d.Triggers {
-				add("trigger_prototype", key+"/"+t.Name, t.Meta)
+				tkey := t.ID
+				if tkey == "" {
+					tkey = digest([]byte(HostIdentity(h) + "\x00" + t.Name))[:32]
+				}
+				add("trigger_prototype", key+"/"+tkey, t.Meta, secrets.fields("name", t.Name, "expression", t.Expression, "recovery_expression", t.Recovery, "event_name", t.EventName)...)
 			}
 			for _, p := range d.Hosts {
 				add("host_prototype", key+"/"+p.Host.Name, p.Host.Meta)
@@ -425,9 +426,39 @@ func hostOrigins(h Host, secrets secretFamilies) []ObjectOrigin {
 	for _, t := range h.Triggers {
 		key := t.ID
 		if key == "" {
-			key = t.Name
+			key = digest([]byte(HostIdentity(h) + "\x00" + t.Name))[:32]
 		}
 		add("trigger", key, t.Meta, secrets.fields("name", t.Name, "expression", t.Expression, "recovery_expression", t.Recovery, "event_name", t.EventName)...)
 	}
 	return out
+}
+
+func mergeMacroMaps(base, over map[string]string) map[string]string {
+	merged := make(map[string]string, len(base)+len(over))
+	for k, v := range base {
+		merged[k] = v
+	}
+	if len(over) == 0 {
+		return merged
+	}
+	canonBase := make(map[string][]string, len(base))
+	for k := range base {
+		if c, err := canonicalMacroKey(k); err == nil {
+			canonBase[c] = append(canonBase[c], k)
+		}
+	}
+	for k, v := range over {
+		if c, err := canonicalMacroKey(k); err == nil {
+			if prevs, ok := canonBase[c]; ok {
+				for _, prev := range prevs {
+					if prev != k {
+						delete(merged, prev)
+					}
+				}
+				delete(canonBase, c)
+			}
+		}
+		merged[k] = v
+	}
+	return merged
 }

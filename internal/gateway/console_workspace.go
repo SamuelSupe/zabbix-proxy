@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"gopkg.in/yaml.v3"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"zabbix-proxy/internal/assessment"
@@ -119,25 +121,159 @@ func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessme
 			return nil, nil, fmt.Errorf("%s 必须通过服务端配置文件管理", field)
 		}
 	}
+	consoleField := func(doc map[string]any, key string) any {
+		m, _ := doc["console"].(map[string]any)
+		return m[key]
+	}
+	if assessment.Hash(consoleField(d.Document, "token_file")) != assessment.Hash(consoleField(trusted, "token_file")) {
+		return nil, nil, fmt.Errorf("console.token_file 必须通过服务端配置文件管理")
+	}
+	trustedSecretMarkers := map[string]bool{}
+	collectSecretMacroMarkers(trusted, trustedSecretMarkers)
+	draftSecretMarkers := map[string]bool{}
+	collectSecretMacroMarkers(d.Document, draftSecretMarkers)
+	for marker := range draftSecretMarkers {
+		if !trustedSecretMarkers[marker] {
+			return nil, nil, fmt.Errorf("Vault 或密文宏引用必须通过服务端配置文件管理")
+		}
+	}
 	b, err := yaml.Marshal(d.Document)
 	if err != nil {
 		return nil, nil, err
 	}
-	var destinations struct {
-		Dataway config.Dataway `yaml:"dataway"`
-		Zabbix  *config.API    `yaml:"zabbix_api"`
+	type consoleFilePolicy struct {
+		Imports   []string          `yaml:"imports"`
+		Dataway   config.Dataway    `yaml:"dataway"`
+		Zabbix    *config.API       `yaml:"zabbix_api"`
+		Hosts     []config.Host     `yaml:"hosts"`
+		Templates []config.Template `yaml:"templates"`
 	}
-	if err := yaml.Unmarshal(b, &destinations); err != nil {
+	var trustedPolicy, draftPolicy consoleFilePolicy
+	if err := yaml.Unmarshal(source, &trustedPolicy); err != nil {
 		return nil, nil, err
 	}
-	if destinations.Dataway.TokenFile != "" {
+	if err := yaml.Unmarshal(b, &draftPolicy); err != nil {
+		return nil, nil, err
+	}
+	baseDir := filepath.Dir(g.Config.Path)
+	resolvePath := func(p string) string {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(baseDir, p)
+		}
+		return filepath.Clean(p)
+	}
+	trustedImports := map[string]bool{}
+	for _, imp := range trustedPolicy.Imports {
+		if strings.TrimSpace(imp) != "" {
+			trustedImports[resolvePath(imp)] = true
+		}
+	}
+	importsDir := filepath.Clean(filepath.Join(baseDir, ".console-imports"))
+	for _, imp := range draftPolicy.Imports {
+		if strings.TrimSpace(imp) == "" {
+			continue
+		}
+		resolved := resolvePath(imp)
+		if !trustedImports[resolved] && !(filepath.Dir(resolved) == importsDir && strings.HasSuffix(filepath.Base(resolved), ".yaml")) {
+			return nil, nil, fmt.Errorf("导入文件 %q 必须来自服务端已有配置或控制台导入目录", imp)
+		}
+	}
+	type credFileSet struct {
+		psk, snmp       map[string]bool
+		rawPSK, rawSNMP map[string]bool
+	}
+	newCredFileSet := func() credFileSet {
+		return credFileSet{
+			psk:     map[string]bool{},
+			snmp:    map[string]bool{},
+			rawPSK:  map[string]bool{},
+			rawSNMP: map[string]bool{},
+		}
+	}
+	hasMacro := func(p string) bool { return strings.Contains(p, "{$") || strings.Contains(p, "{#") }
+	var collectCredFiles func(hosts []config.Host, dst credFileSet)
+	var collectItemCredFiles func(items []config.Item, dst credFileSet)
+	collectItemCredFiles = func(items []config.Item, dst credFileSet) {
+		for _, it := range items {
+			if it.Discovery != nil {
+				collectItemCredFiles(it.Discovery.Prototypes, dst)
+				for _, hp := range it.Discovery.Hosts {
+					collectCredFiles([]config.Host{hp.Host}, dst)
+					for _, tpl := range hp.Templates {
+						collectItemCredFiles(tpl.Items, dst)
+					}
+				}
+			}
+		}
+	}
+	collectCredFiles = func(hosts []config.Host, dst credFileSet) {
+		for _, h := range hosts {
+			if p := strings.TrimSpace(h.PSKFile); p != "" {
+				if hasMacro(p) {
+					dst.rawPSK[p] = true
+				} else {
+					dst.psk[resolvePath(p)] = true
+				}
+			}
+			for _, iface := range h.SNMPInterfaces {
+				for _, raw := range []string{iface.CommunityFile, iface.AuthPassphraseFile, iface.PrivPassphraseFile} {
+					if p := strings.TrimSpace(raw); p != "" {
+						if hasMacro(p) {
+							dst.rawSNMP[p] = true
+						} else {
+							dst.snmp[resolvePath(p)] = true
+						}
+					}
+				}
+			}
+			collectItemCredFiles(h.Items, dst)
+		}
+	}
+	current, err := g.baseline(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	trustedCreds := newCredFileSet()
+	collectCredFiles(trustedPolicy.Hosts, trustedCreds)
+	for _, tpl := range trustedPolicy.Templates {
+		collectItemCredFiles(tpl.Items, trustedCreds)
+	}
+	if current != nil {
+		collectCredFiles(current.Hosts, trustedCreds)
+	}
+	draftCreds := newCredFileSet()
+	collectCredFiles(draftPolicy.Hosts, draftCreds)
+	for _, tpl := range draftPolicy.Templates {
+		collectItemCredFiles(tpl.Items, draftCreds)
+	}
+	for raw := range draftCreds.rawPSK {
+		if !trustedCreds.rawPSK[raw] {
+			return nil, nil, fmt.Errorf("PSK 凭据文件路径必须来自服务端已有配置")
+		}
+	}
+	for resolved := range draftCreds.psk {
+		if !trustedCreds.psk[resolved] {
+			return nil, nil, fmt.Errorf("PSK 凭据文件路径必须来自服务端已有配置")
+		}
+	}
+	for raw := range draftCreds.rawSNMP {
+		if !trustedCreds.rawSNMP[raw] {
+			return nil, nil, fmt.Errorf("SNMP 凭据文件路径必须来自服务端已有配置或控制台托管凭据")
+		}
+	}
+	for resolved := range draftCreds.snmp {
+		if !trustedCreds.snmp[resolved] && !isManagedConsoleSNMPSecret(baseDir, resolved) {
+			return nil, nil, fmt.Errorf("SNMP 凭据文件路径必须来自服务端已有配置或控制台托管凭据")
+		}
+	}
+	if draftPolicy.Dataway.TokenFile != "" {
 		active := g.sender.Configuration()
-		if _, err := g.consoleTokenPath("dataway", strings.TrimRight(destinations.Dataway.URL, "/"), destinations.Dataway.TokenFile, active.URL, active.TokenFile); err != nil {
+		if _, err := g.consoleTokenPath("dataway", draftPolicy.Dataway.URL, draftPolicy.Dataway.TokenFile, active.URL, active.TokenFile); err != nil {
 			return nil, nil, err
 		}
 	}
-	if destinations.Zabbix != nil {
-		settings, _, err := g.consoleZabbix(*destinations.Zabbix, "", true)
+	if draftPolicy.Zabbix != nil {
+		settings, _, err := g.consoleZabbix(*draftPolicy.Zabbix, "", true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -163,12 +299,24 @@ func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessme
 		cleanup()
 		return nil, nil, err
 	}
-	current, err := g.baseline(ctx)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
+	candidate := g.prepare(ctx, f.Name(), current)
+	if candidate.Snapshot != nil {
+		expanded := newCredFileSet()
+		collectCredFiles(candidate.Snapshot.Hosts, expanded)
+		for resolved := range expanded.psk {
+			if !trustedCreds.psk[resolved] {
+				cleanup()
+				return nil, nil, fmt.Errorf("展开后的 PSK 凭据文件路径未在服务端已有配置中授权")
+			}
+		}
+		for resolved := range expanded.snmp {
+			if !trustedCreds.snmp[resolved] && !isManagedConsoleSNMPSecret(baseDir, resolved) {
+				cleanup()
+				return nil, nil, fmt.Errorf("展开后的 SNMP 凭据文件路径未在服务端已有配置中授权")
+			}
+		}
 	}
-	return g.prepare(ctx, f.Name(), current), cleanup, nil
+	return candidate, cleanup, nil
 }
 func (g *Gateway) consolePreview(ctx context.Context, d consoleDraft) (assessment.Preview, *assessment.Candidate, error) {
 	candidate, cleanup, err := g.prepareConsole(ctx, d)
@@ -209,8 +357,6 @@ func (g *Gateway) consolePreview(ctx context.Context, d consoleDraft) (assessmen
 	return p, candidate, p.ValidationError()
 }
 func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected string, confirmDataway bool) (assessment.Preview, error) {
-	g.reloadMu.Lock()
-	defer g.reloadMu.Unlock()
 	before, err := config.ReadSourceFile(g.Config.Path)
 	if err != nil {
 		return assessment.Preview{}, err
@@ -239,6 +385,16 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 			return p, err
 		}
 	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	if d.Saved {
+		g.consoleMu.Lock()
+		latest, draftErr := g.consoleDraft()
+		g.consoleMu.Unlock()
+		if draftErr != nil || !latest.Saved || latest.Revision != d.Revision {
+			return p, fmt.Errorf("草稿已变化，请重新载入后再操作")
+		}
+	}
 	info, err := os.Lstat(g.Config.Path)
 	if err != nil {
 		return p, err
@@ -250,36 +406,45 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 	if err != nil {
 		return p, err
 	}
+	currentSource, err := config.ReadSourceFile(g.Config.Path)
+	if err != nil || assessment.Hash(string(currentSource)) != d.BaseDigest {
+		return p, fmt.Errorf("源配置在校验期间发生变化，请重新载入后再发布")
+	}
 	release := consoleRelease{consoleReleaseSummary: consoleReleaseSummary{ID: fmt.Sprintf("%d", time.Now().UnixNano()), At: time.Now().UTC().Format(time.RFC3339)}, Before: before}
 	historyPath := filepath.Join(g.consoleDir(), "releases", release.ID+".json")
 	record, _ := json.Marshal(release)
 	if err = consoleAtomic(historyPath, record, 0600); err != nil {
 		return p, err
 	}
-	if err := g.pruneConsoleReleases(); err != nil {
-		return p, err
-	}
-	currentSource, err := config.ReadSourceFile(g.Config.Path)
-	if err != nil || assessment.Hash(string(currentSource)) != d.BaseDigest {
-		return p, fmt.Errorf("源配置在校验期间发生变化，请重新载入后再发布")
-	}
 	if err = consoleAtomic(g.Config.Path, payload, info.Mode().Perm()); err != nil {
+		restored := true
 		currentSource, readErr := config.ReadSourceFile(g.Config.Path)
 		if readErr == nil && string(currentSource) == string(payload) {
 			if restoreErr := consoleAtomic(g.Config.Path, before, info.Mode().Perm()); restoreErr != nil {
 				return p, fmt.Errorf("源文件写入失败且恢复失败: %w", restoreErr)
 			}
+		} else if readErr != nil || string(currentSource) != string(before) {
+			restored = false
+		}
+		if restored {
+			_ = os.Remove(historyPath)
 		}
 		return p, err
 	}
 	p, err = g.reloadLocked(ctx, g.Config.Path, expected)
 	if err != nil {
 		// Do not overwrite an external edit that arrived while the candidate was checked.
+		restored := true
 		current, readErr := config.ReadSourceFile(g.Config.Path)
 		if readErr == nil && string(current) == string(payload) {
 			if restoreErr := consoleAtomic(g.Config.Path, before, info.Mode().Perm()); restoreErr != nil {
 				return p, fmt.Errorf("发布失败且源文件恢复失败: %w", restoreErr)
 			}
+		} else if readErr != nil || string(current) != string(before) {
+			restored = false
+		}
+		if restored {
+			_ = os.Remove(historyPath)
 		}
 		return p, err
 	}
@@ -288,10 +453,19 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 	record, _ = json.Marshal(release)
 	if err = consoleAtomic(historyPath, record, 0600); err != nil {
 		p.Error = "配置已生效，但发布记录完成标记写入失败"
+	} else {
+		_ = g.pruneConsoleReleases()
 	}
 	// Cleanup failure must not turn a committed publication into an apparent failure.
-	if err = os.Remove(filepath.Join(g.consoleDir(), "draft.json")); err != nil && !os.IsNotExist(err) {
-		p.Error = "配置已生效，但草稿文件清理失败，请重新载入"
+	if d.Saved {
+		g.consoleMu.Lock()
+		latest, draftErr := g.consoleDraft()
+		if draftErr == nil && latest.Saved && latest.Revision == d.Revision {
+			if err = os.Remove(filepath.Join(g.consoleDir(), "draft.json")); err != nil && !os.IsNotExist(err) {
+				p.Error = "配置已生效，但草稿文件清理失败，请重新载入"
+			}
+		}
+		g.consoleMu.Unlock()
 	}
 	return p, nil
 }
@@ -326,8 +500,35 @@ func (g *Gateway) pruneConsoleReleases() error {
 	if err != nil {
 		return err
 	}
-	for _, name := range names[min(len(names), retainedConsoleReleases):] {
-		if err := os.Remove(filepath.Join(g.consoleDir(), "releases", name)); err != nil {
+	if len(names) <= retainedConsoleReleases {
+		return nil
+	}
+	dir := filepath.Join(g.consoleDir(), "releases")
+	keep := make(map[string]bool, retainedConsoleReleases)
+	var unpublished []string
+	published := 0
+	for _, name := range names {
+		s, readErr := readReleaseSummary(filepath.Join(dir, name))
+		if readErr == nil && s.Published {
+			if published < retainedConsoleReleases {
+				keep[name] = true
+				published++
+			}
+		} else {
+			unpublished = append(unpublished, name)
+		}
+	}
+	for _, name := range unpublished {
+		if len(keep) >= retainedConsoleReleases {
+			break
+		}
+		keep[name] = true
+	}
+	for _, name := range names {
+		if keep[name] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
@@ -351,7 +552,7 @@ func (g *Gateway) consoleReleases() ([]consoleReleaseSummary, error) {
 }
 
 // New records put all four metadata fields before the restore payload. Read
-// only the prefix. Legacy records can put the publication flag after "before".
+// only the prefix into a stack buffer. Legacy records can put fields after "before".
 func readReleaseSummary(path string) (consoleReleaseSummary, error) {
 	var summary consoleReleaseSummary
 	f, err := os.Open(path)
@@ -359,35 +560,209 @@ func readReleaseSummary(path string) (consoleReleaseSummary, error) {
 		return summary, err
 	}
 	defer f.Close()
-	d := json.NewDecoder(f)
-	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
-		return summary, fmt.Errorf("invalid console release header")
+	var buf [512]byte
+	n, readErr := f.Read(buf[:])
+	if readErr != nil && readErr != io.EOF {
+		return summary, readErr
 	}
-	fields := map[string]any{"id": &summary.ID, "at": &summary.At, "revision": &summary.Revision, "published": &summary.Published}
-	for d.More() {
-		field, err := d.Token()
-		if err != nil {
-			return summary, err
-		}
-		name, _ := field.(string)
-		dest, ok := fields[name]
-		if !ok {
-			if _, err := f.Seek(0, 0); err != nil {
-				return summary, err
-			}
-			err = json.NewDecoder(f).Decode(&summary)
-			return summary, err
-		}
-		if err := d.Decode(dest); err != nil {
-			return summary, err
-		}
-		delete(fields, name)
-		if len(fields) == 0 {
-			return summary, nil
-		}
+	if fast, ok := scanReleaseSummaryPrefix(buf[:n]); ok {
+		return fast, nil
 	}
-	_, err = d.Token()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return summary, err
+	}
+	err = json.NewDecoder(f).Decode(&summary)
 	return summary, err
+}
+
+func scanReleaseSummaryPrefix(b []byte) (consoleReleaseSummary, bool) {
+	var summary consoleReleaseSummary
+	skipWS := func(i int) int {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+			i++
+		}
+		return i
+	}
+	scanSimple := func(i int) ([]byte, int, bool) {
+		if i >= len(b) || b[i] != '"' {
+			return nil, 0, false
+		}
+		start := i + 1
+		for j := start; j < len(b); j++ {
+			c := b[j]
+			if c == '"' {
+				return b[start:j], j + 1, true
+			}
+			if c == '\\' || c < 0x20 {
+				return nil, 0, false
+			}
+		}
+		return nil, 0, false
+	}
+	i := skipWS(0)
+	if i >= len(b) || b[i] != '{' {
+		return summary, false
+	}
+	i = skipWS(i + 1)
+	if i >= len(b) {
+		return summary, false
+	}
+	if b[i] == '}' {
+		return summary, skipWS(i+1) == len(b)
+	}
+	seen := uint8(0)
+	for {
+		k, next, ok := scanSimple(i)
+		if !ok {
+			return summary, false
+		}
+		i = skipWS(next)
+		if i >= len(b) || b[i] != ':' {
+			return summary, false
+		}
+		i = skipWS(i + 1)
+		switch string(k) {
+		case "id":
+			v, next, ok := scanSimple(i)
+			if !ok {
+				return summary, false
+			}
+			summary.ID = string(v)
+			seen |= 1
+			i = next
+		case "at":
+			v, next, ok := scanSimple(i)
+			if !ok {
+				return summary, false
+			}
+			summary.At = string(v)
+			seen |= 2
+			i = next
+		case "revision":
+			start := i
+			if i < len(b) && b[i] == '-' {
+				i++
+			}
+			digits := i
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+			if i == digits || i >= len(b) {
+				return summary, false
+			}
+			rev, err := strconv.ParseInt(string(b[start:i]), 10, 64)
+			if err != nil {
+				return summary, false
+			}
+			summary.Revision = rev
+			seen |= 4
+		case "published":
+			if i+4 <= len(b) && string(b[i:i+4]) == "true" {
+				summary.Published = true
+				i += 4
+			} else if i+5 <= len(b) && string(b[i:i+5]) == "false" {
+				summary.Published = false
+				i += 5
+			} else {
+				return summary, false
+			}
+			seen |= 8
+		default:
+			return summary, false
+		}
+		i = skipWS(i)
+		if i >= len(b) {
+			return summary, false
+		}
+		if seen == 0x0f && (b[i] == ',' || b[i] == '}') {
+			return summary, true
+		}
+		if b[i] == '}' {
+			return summary, skipWS(i+1) == len(b)
+		}
+		if b[i] != ',' {
+			return summary, false
+		}
+		i = skipWS(i + 1)
+	}
+}
+
+const consoleSecretMarkerPrefix = "\x00zabbix-secret:"
+
+func collectSecretMacroMarkers(v any, out map[string]bool) {
+	switch x := v.(type) {
+	case string:
+		if strings.Contains(x, consoleSecretMarkerPrefix) || strings.IndexByte(x, 0) >= 0 {
+			out[x] = true
+		}
+	case map[string]any:
+		for k, val := range x {
+			if strings.Contains(k, consoleSecretMarkerPrefix) || strings.IndexByte(k, 0) >= 0 {
+				out[k] = true
+			}
+			collectSecretMacroMarkers(val, out)
+		}
+	case []any:
+		for _, elem := range x {
+			collectSecretMacroMarkers(elem, out)
+		}
+	}
+}
+
+func configHasSecretMacroMarker(c *config.Config) bool {
+	if c == nil {
+		return false
+	}
+	hasInMap := func(m map[string]string) bool {
+		for _, v := range m {
+			if strings.HasPrefix(v, consoleSecretMarkerPrefix) {
+				return true
+			}
+		}
+		return false
+	}
+	if hasInMap(c.Macros) {
+		return true
+	}
+	var checkItems func(items []config.Item) bool
+	var checkHosts func(hosts []config.Host) bool
+	checkItems = func(items []config.Item) bool {
+		for _, it := range items {
+			if it.Discovery != nil {
+				if checkItems(it.Discovery.Prototypes) {
+					return true
+				}
+				for _, hp := range it.Discovery.Hosts {
+					if checkHosts([]config.Host{hp.Host}) {
+						return true
+					}
+					for _, tpl := range hp.Templates {
+						if hasInMap(tpl.Macros) || checkItems(tpl.Items) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	checkHosts = func(hosts []config.Host) bool {
+		for _, h := range hosts {
+			if hasInMap(h.Macros) || checkItems(h.Items) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkHosts(c.Hosts) {
+		return true
+	}
+	for _, tpl := range c.Templates {
+		if hasInMap(tpl.Macros) || checkItems(tpl.Items) {
+			return true
+		}
+	}
+	return false
 }
 func consoleEffective(candidate *assessment.Candidate) any {
 	if candidate == nil || candidate.Merged == nil {

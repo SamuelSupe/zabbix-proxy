@@ -12,11 +12,11 @@ export default function useConsoleRoute({dirty,confirm,onLeave}){
   pending.current=true;
   try{
    if(latest.current.dirty&&!await latest.current.confirm(msg("表单尚未保存，放弃修改并离开？"))){
-    if(fromHistory)window.history.replaceState(null,'',routeHash(before));
+    if(fromHistory)window.history.replaceState(window.history.state,'',routeHash(before));
     return false;
    }
    current.current=next;
-   if(!fromHistory)window.history.pushState(null,'',routeHash(next));
+   if(!fromHistory&&!sameValue(next,before))window.history.pushState(null,'',routeHash(next));
    latest.current.onLeave(next,before);
    setRoute(next);
    if(next.page!==before.page)window.scrollTo(0,0);
@@ -25,7 +25,7 @@ export default function useConsoleRoute({dirty,confirm,onLeave}){
  }
  const changeRef=useRef(change);changeRef.current=change;
  useEffect(()=>{
-  window.history.replaceState(null,'',routeHash(current.current));
+  window.history.replaceState(window.history.state,'',routeHash(current.current));
   function restored(){
    const next=parseRoute(window.location.hash);
    if(!sameValue(next,current.current))void changeRef.current(next,true);

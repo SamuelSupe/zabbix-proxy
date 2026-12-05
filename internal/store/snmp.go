@@ -23,7 +23,7 @@ func (s *Store) SNMPEngine(ctx context.Context, configured string) (string, uint
 	}
 	id := s.data.State["snmp:engine:id"]
 	if configured != "" {
-		id = strings.TrimPrefix(configured, "0x")
+		id = strings.TrimPrefix(strings.TrimPrefix(configured, "0x"), "0X")
 	}
 	if id == "" {
 		var random [12]byte
@@ -36,8 +36,9 @@ func (s *Store) SNMPEngine(ctx context.Context, configured string) (string, uint
 	if err != nil || len(decoded) < 5 || len(decoded) > 32 {
 		return "", 0, fmt.Errorf("SNMP engine_id must be 5..32 hexadecimal bytes")
 	}
+	id = hex.EncodeToString(decoded)
 	boots := uint64(0)
-	if id == s.data.State["snmp:engine:id"] {
+	if strings.EqualFold(id, s.data.State["snmp:engine:id"]) {
 		boots, _ = strconv.ParseUint(s.data.State["snmp:engine:boots"], 10, 32)
 	}
 	boots++

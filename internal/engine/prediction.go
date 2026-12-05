@@ -163,12 +163,18 @@ func fitPrediction(ts, ys []float64, o predictionOptions) (predictionModel, bool
 				return m, false
 			}
 			m.coeff = []float64{ymean, covariance / variance}
+			if !finiteFloat(m.coeff[0]) || !finiteFloat(m.coeff[1]) {
+				return m, false
+			}
 			return m, true
 		}
 		a, b, d := sumSquares/det, -sum/det, n/det
 		m.center = 0
 		m.scale = 1
 		m.coeff = []float64{math.FMA(b, cross, a*total), math.FMA(d, cross, b*total)}
+		if !finiteFloat(m.coeff[0]) || !finiteFloat(m.coeff[1]) {
+			return m, false
+		}
 		return m, true
 	}
 	m.scale = 0
@@ -220,6 +226,9 @@ func fitPrediction(ts, ys []float64, o predictionOptions) (predictionModel, bool
 			v -= upper[j][k] * m.coeff[k]
 		}
 		m.coeff[j] = v / upper[j][j]
+		if !finiteFloat(m.coeff[j]) {
+			return m, false
+		}
 	}
 	return m, true
 }
@@ -375,7 +384,7 @@ func (m predictionModel) timeleft(now, threshold float64) float64 {
 		for _, v := range c[:last] {
 			bound = math.Max(bound, 1+math.Abs(v/c[last]))
 		}
-		if math.IsInf(bound, 0) {
+		if !finiteFloat(bound) {
 			return math.NaN()
 		}
 		left := (now - m.center) / m.scale
@@ -390,6 +399,15 @@ func (m predictionModel) timeleft(now, threshold float64) float64 {
 	target := threshold
 	if m.fit == "exponential" || m.fit == "power" {
 		target = math.Log(target)
+	}
+	if m.coeff[1] == 0 {
+		if math.IsNaN(target) {
+			return math.NaN()
+		}
+		if target == m.coeff[0] {
+			return 0
+		}
+		return math.MaxFloat64
 	}
 	t := (target-m.coeff[0])/m.coeff[1]*m.scale + m.center
 	if m.fit == "logarithmic" || m.fit == "power" {

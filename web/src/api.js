@@ -1,8 +1,30 @@
 import {msg} from './i18n.js';
-export async function api(path,method='GET',body){
- const response=await fetch('/console/api/'+path,{method,credentials:'same-origin',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
- const value=await response.json();
- if(!response.ok){const error=new Error(value.error||"请求失败");error.status=response.status;error.preview=value.preview;throw error;}
+export async function api(path,method='GET',body,{signal}={}){
+ const response=await fetch('/console/api/'+path,{method,credentials:'same-origin',signal,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+ const text=await response.text();
+ let value=null;
+ if(text){try{value=JSON.parse(text);}catch{}}
+ if(!response.ok){
+  const error=new Error(value?.error||text.trim()||"请求失败");
+  error.status=response.status;
+  if(value?.preview)error.preview=value.preview;
+  throw error;
+ }
+ if(value===null&&text.trim())throw new Error("响应格式无效");
+ return value;
+}
+export function parseCommaList(text=''){
+ return String(text).split(',').map(v=>v.trim()).filter(Boolean);
+}
+export function triggerIdentity(trigger){
+ return trigger?.id||trigger?.name||'';
+}
+export function defaultScopedObject(page,workspace,owner={}){
+ if(page==='triggers')return {id:'',name:'',expression:'',severity:2,enabled:true};
+ let value={key:'',name:'',mode:'active',value_type:page==='discovery'?'text':'float',delay:'60s',enabled:true,...(page==='discovery'?{discovery:{lifetime:'1d',item_prototypes:[],trigger_prototypes:[]}}:{})};
+ if(owner?.host&&!owner?.template&&hasSNMP(workspace?.effective?.hosts?.find(h=>h.host===owner.host))&&['items','discovery'].includes(page)){
+  value={...value,mode:'snmp',snmp_oid:'',value_type:page==='discovery'?'text':'uint'};
+ }
  return value;
 }
 export const clone=value=>structuredClone(value);

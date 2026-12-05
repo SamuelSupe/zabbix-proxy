@@ -34,8 +34,8 @@ func parseHistoryWindowIn(fn string, args []string, clock, ns int64, zone string
 	}
 	period, shift, shifted := strings.Cut(argument, ":")
 	if shifted {
-		if fn == "nodata" {
-			return w, fmt.Errorf("nodata does not support a time shift")
+		if fn == "nodata" || fn == "fuzzytime" {
+			return w, fmt.Errorf("%s does not support a time shift", fn)
 		}
 		loc := time.UTC
 		if zone != "" {
@@ -53,13 +53,13 @@ func parseHistoryWindowIn(fn string, args []string, clock, ns int64, zone string
 	}
 	if strings.HasPrefix(period, "#") {
 		n, err := strconv.Atoi(period[1:])
-		if err != nil || n < 1 || n > 100000 || fn == "nodata" {
+		if err != nil || n < 1 || n > 100000 || fn == "nodata" || fn == "first" || fn == "firstclock" {
 			return w, fmt.Errorf("invalid history count %s", period)
 		}
 		w.Count, w.Limit = n, n
 	} else if period != "" {
 		d, err := config.Duration(period)
-		if err != nil || d <= 0 || d%time.Second != 0 || fn == "last" || fn == "lastclock" {
+		if err != nil || d <= 0 || d%time.Second != 0 || (singleHistoryValue(fn) && fn != "find") {
 			return w, fmt.Errorf("invalid history window %s", period)
 		}
 		if fn == "nodata" && d < 30*time.Second {
@@ -67,8 +67,8 @@ func parseHistoryWindowIn(fn string, args []string, clock, ns int64, zone string
 		}
 		w.Since = w.End - int64(d/time.Second)
 		w.Period = true
-	} else if fn == "nodata" {
-		return w, fmt.Errorf("nodata requires a period")
+	} else if fn == "nodata" || fn == "first" || fn == "firstclock" || (!singleHistoryValue(fn) && fn != "change" && fn != "diff") {
+		return w, fmt.Errorf("%s requires a period", fn)
 	} else if singleHistoryValue(fn) {
 		w.Count, w.Limit = 1, 1
 	} else if fn == "change" || fn == "diff" {

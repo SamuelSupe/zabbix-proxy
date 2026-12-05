@@ -13,19 +13,44 @@ func (e *lldFilterUnknown) Error() string {
 	return "Cannot accurately apply filter: no value received for macro " + strings.Join(e.macros, ", ")
 }
 
+func prepareDiscoveryFilter(h *config.Host, f *config.DiscoveryFilter) ([]string, error) {
+	if f == nil || len(f.Conditions) == 0 {
+		return nil, nil
+	}
+	patterns := make([]string, len(f.Conditions))
+	for i, c := range f.Conditions {
+		pattern, e := config.ExpandFilterMacros(c.Value, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+		if e != nil {
+			return nil, e
+		}
+		patterns[i] = pattern
+	}
+	return patterns, nil
+}
+
 func discoveryFilter(h *config.Host, f *config.DiscoveryFilter, row map[string]string) (bool, error) {
+	return discoveryFilterPrepared(h, f, nil, row)
+}
+
+func discoveryFilterPrepared(h *config.Host, f *config.DiscoveryFilter, patterns []string, row map[string]string) (bool, error) {
 	if f == nil || len(f.Conditions) == 0 {
 		return true, nil
 	}
-	groups := map[string]config.FilterTruth{}
-	answers := map[string]config.FilterTruth{}
+	groups := make(map[string]config.FilterTruth, len(f.Conditions))
+	answers := make(map[string]config.FilterTruth, len(f.Conditions))
 	all, any := config.FilterTrue, config.FilterFalse
 	var missing []string
 	for i, c := range f.Conditions {
 		value, present := row[c.Macro]
-		pattern, e := config.ExpandFilterMacros(c.Value, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
-		if e != nil {
-			return false, e
+		var pattern string
+		if i < len(patterns) {
+			pattern = patterns[i]
+		} else {
+			var e error
+			pattern, e = config.ExpandFilterMacros(c.Value, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+			if e != nil {
+				return false, e
+			}
 		}
 		matched := config.FilterFalse
 		switch c.Operator {

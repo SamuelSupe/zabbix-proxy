@@ -8,6 +8,11 @@ import (
 	"zabbix-proxy/internal/wire"
 )
 
+type hostObjectScheduleEntry struct {
+	next, revision int64
+	invalid        bool
+}
+
 func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clock int64) error {
 	if snap.HostObjects == nil || !config.Active(snap.HostObjects.Enabled) {
 		return nil
@@ -38,20 +43,25 @@ func (s *Store) QueueHostObjects(ctx context.Context, snap *config.Snapshot, clo
 		if !config.Active(h.Enabled) || len(h.SNMPInterfaces) > 0 && !config.HasAgentItems(*h) {
 			continue
 		}
-		queued := "hostobject:queued:" + h.Name
-		if s.data.State[queued] != "" {
+		if _, queued := s.hostObjectQueued[h.Name]; queued {
 			continue
 		}
-		key := "hostobject:schedule:" + h.Name
 		var prev struct{ Next, Revision int64 }
-		if raw := s.data.State[key]; raw != "" {
-			if err := json.Unmarshal([]byte(raw), &prev); err != nil {
-				return err
+		if cached, ok := s.hostObjectSchedules[h.Name]; ok {
+			if cached.invalid {
+				raw := s.data.State["hostobject:schedule:"+h.Name]
+				if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+					return err
+				}
 			}
+			prev.Next = cached.next
+			prev.Revision = cached.revision
 		}
 		if prev.Revision == snap.Revision && clock < prev.Next {
 			continue
 		}
+		queued := "hostobject:queued:" + h.Name
+		key := "hostobject:schedule:" + h.Name
 		if len(s.data.Inbox)+len(s.data.Outbox)+len(t.Inputs) >= s.MaxPending {
 			cursor = i
 			if len(t.Inputs) == 0 && len(t.State) == 0 {

@@ -24,6 +24,7 @@ func main() {
 	var count, accepted atomic.Int64
 	var mu sync.Mutex
 	var writer io.Writer = os.Stdout
+	var syncFile *os.File
 	if *output != "" {
 		f, e := os.OpenFile(*output, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if e != nil {
@@ -31,6 +32,7 @@ func main() {
 		}
 		defer f.Close()
 		writer = f
+		syncFile = f
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
@@ -63,8 +65,12 @@ func main() {
 			reader = z
 		}
 		b, e := io.ReadAll(io.LimitReader(reader, (64<<20)+1))
-		if e != nil || len(b) > 64<<20 {
+		if len(b) > 64<<20 {
 			w.WriteHeader(413)
+			return
+		}
+		if e != nil {
+			http.Error(w, "invalid request body", 400)
 			return
 		}
 		dec := point.GetDecoder(point.WithDecEncoding(point.Protobuf))
@@ -83,8 +89,8 @@ func main() {
 				return
 			}
 		}
-		if f, ok := writer.(*os.File); ok {
-			if e = f.Sync(); e != nil {
+		if syncFile != nil {
+			if e = syncFile.Sync(); e != nil {
 				http.Error(w, "receipt sync failed", 503)
 				return
 			}

@@ -56,6 +56,10 @@ func (s *Store) Problems(ctx context.Context) ([]Problem, error) {
 		s.mu.Unlock()
 		return nil, err
 	}
+	if len(s.triggerKeys) == 0 {
+		s.mu.Unlock()
+		return []Problem{}, nil
+	}
 	// Snapshot and state strings are immutable once published.
 	type row struct {
 		problem Problem
@@ -160,9 +164,16 @@ func (s *Store) TriggerStates(ctx context.Context, snap *config.Snapshot) (map[s
 		return nil, err
 	}
 	result := map[string]string{}
+	if len(s.triggerKeys) == 0 {
+		return result, nil
+	}
 	for _, h := range snap.Hosts {
+		if len(h.Triggers) == 0 {
+			continue
+		}
+		prefix := "trigger:" + config.HostIdentity(h) + ":"
 		for _, t := range h.Triggers {
-			key := "trigger:" + config.HostIdentity(h) + ":" + t.ID
+			key := prefix + t.ID
 			if raw := s.data.State[key]; raw != "" {
 				result[key] = raw
 			}

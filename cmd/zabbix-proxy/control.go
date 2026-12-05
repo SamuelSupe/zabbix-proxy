@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,6 +106,10 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			http.Error(w, "invalid close request", 400)
 			return
 		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			http.Error(w, "trailing close request", 400)
+			return
+		}
 		id, err := s.QueueProblemClose(r.Context(), request.Host, store.ProblemClose{TriggerID: request.TriggerID, Fault: request.Fault})
 		if err != nil {
 			http.Error(w, err.Error(), 422)
@@ -125,6 +130,10 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			decoder.DisallowUnknownFields()
 			if err := decoder.Decode(&request); err != nil {
 				http.Error(w, "invalid management request", 400)
+				return
+			}
+			if err := decoder.Decode(new(any)); err != io.EOF {
+				http.Error(w, "trailing management request", 400)
 				return
 			}
 			var result any
@@ -200,12 +209,22 @@ func callControl(ctx context.Context, dir, command string, body any, out any) (b
 		return true, err
 	}
 	defer response.Body.Close()
-	if out != nil {
-		if err := json.NewDecoder(io.LimitReader(response.Body, 64<<20)).Decode(out); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 64<<20))
+	if err != nil {
+		return true, err
+	}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			if response.StatusCode/100 != 2 {
+				return true, fmt.Errorf("local management rejected %s (%s): %s", command, response.Status, strings.TrimSpace(string(raw)))
+			}
 			return true, fmt.Errorf("invalid local management response")
 		}
 	}
 	if response.StatusCode/100 != 2 {
+		if msg := strings.TrimSpace(string(raw)); out == nil && msg != "" {
+			return true, fmt.Errorf("local management rejected %s (%s): %s", command, response.Status, msg)
+		}
 		return true, fmt.Errorf("local management rejected %s (%s); inspect the returned report", command, response.Status)
 	}
 	return true, nil

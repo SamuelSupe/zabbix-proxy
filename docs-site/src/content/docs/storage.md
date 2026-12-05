@@ -19,6 +19,8 @@ On restart, the gateway loads its checkpoint and replays later transactions. Onl
 
 Stop writes and copy the whole `state_dir`, including the checkpoint, main WAL segments, and four output directories. Back up the main configuration, imports, credentials, and matching binary. Restore a matching set. The current source uses v28 checkpoints, which older binaries cannot read. Offline `status` can upgrade an old checkpoint, so preserve the original before inspecting a historical backup. Drain or recover early SQLite and official Zabbix Proxy databases using their original software.
 
+Version 1.0.1 can pack multiple items’ history into a single checkpoint frame. Version 1.0.0 cannot read those packed frames. Take a cold backup before upgrading and restore it with the old binary if you roll back.
+
 ## State encryption
 
 External secret macros from environment, files, or Vault require `ZABBIX_PROXY_STATE_KEY_FILE`. The file contains a 32-byte hex-encoded key with mode 0600 or 0400. Keep it outside the state directory, readable by the service user. Both replicas of a domain require the same key. Losing it makes encrypted state unrecoverable.

@@ -139,14 +139,20 @@ func acquireTLSContext(c TLSConfig, server bool) (*C.zcontext, error) {
 
 //export zlookup_psk
 func zlookup_psk(handle C.uintptr_t, identity *C.char, out *C.uchar, capacity C.uint) C.uint {
-	key := cgo.Handle(handle).Value().(map[string]string)[C.GoString(identity)]
+	key := strings.TrimSpace(cgo.Handle(handle).Value().(map[string]string)[C.GoString(identity)])
+	if len(key)%2 != 0 {
+		return 0
+	}
 	n := hex.DecodedLen(len(key))
 	if n < 16 || n > 256 || n > int(capacity) {
 		return 0
 	}
-	if _, err := hex.Decode(unsafe.Slice((*byte)(unsafe.Pointer(out)), n), []byte(key)); err != nil {
+	var scratch [256]byte
+	if _, err := hex.Decode(scratch[:n], []byte(key)); err != nil {
 		return 0
 	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), n), scratch[:n])
+	clear(scratch[:n])
 	return C.uint(n)
 }
 
@@ -395,10 +401,11 @@ func IsTLS(c *net.TCPConn) (bool, error) {
 		return false, e
 	}
 	var b [1]byte
+	var n int
 	var err error
 	e = raw.Read(func(fd uintptr) bool {
 		for {
-			_, _, err = syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK)
+			n, _, err = syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK)
 			if err != syscall.EINTR {
 				break
 			}
@@ -410,6 +417,9 @@ func IsTLS(c *net.TCPConn) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	if n == 0 {
+		return false, io.EOF
 	}
 	return b[0] == 22, nil
 }
@@ -542,10 +552,19 @@ func xpathDocument(value, path string, precheck bool) (string, bool, error) {
 	if len(value) > 32<<20 {
 		return "", false, fmt.Errorf("XML exceeds 32 MiB")
 	}
-	v := C.CString(value)
-	defer C.free(unsafe.Pointer(v))
+	if strings.IndexByte(path, 0) >= 0 {
+		return "", false, fmt.Errorf("XPath: invalid NUL byte in expression")
+	}
+	var v *C.char
+	var zeroByte [1]C.char
+	if len(value) > 0 {
+		v = (*C.char)(unsafe.Pointer(unsafe.StringData(value)))
+	} else {
+		v = &zeroByte[0]
+	}
 	if precheck {
 		if err := C.zxml_check(v, C.int(len(value))); err != nil {
+			runtime.KeepAlive(value)
 			return "", false, fmt.Errorf("XPath: %s", C.GoString(err))
 		}
 	}
@@ -554,6 +573,7 @@ func xpathDocument(value, path string, precheck bool) (string, bool, error) {
 	var err *C.char
 	var empty C.int
 	r := C.zxpath(v, C.int(len(value)), p, &empty, &err)
+	runtime.KeepAlive(value)
 	if r == nil {
 		defer C.free(unsafe.Pointer(err))
 		return "", false, fmt.Errorf("XPath: %s", C.GoString(err))
@@ -662,13 +682,20 @@ func EvalWorker() error {
 				}
 				compiled[req.CacheKey] = signature
 			}
-			code, value, key := C.CString(req.Code), C.CString(req.Value), C.CString(req.CacheKey)
+			var code, value *C.char
+			if len(req.Code) > 0 {
+				code = (*C.char)(unsafe.Pointer(unsafe.StringData(req.Code)))
+			}
+			if len(req.Value) > 0 {
+				value = (*C.char)(unsafe.Pointer(unsafe.StringData(req.Value)))
+			}
+			key := C.CString(req.CacheKey)
 			var problem *C.char
 			var discard C.int
-			result := C.zjs_eval(engine, key, code, value, &discard, &execution, &problem)
+			var resultLen C.size_t
+			result := C.zjs_eval(engine, key, code, C.size_t(len(req.Code)), value, C.size_t(len(req.Value)), &resultLen, &discard, &execution, &problem)
+			runtime.KeepAlive(&req)
 			clearWorkerRequests()
-			C.free(unsafe.Pointer(code))
-			C.free(unsafe.Pointer(value))
 			C.free(unsafe.Pointer(key))
 			out.Discard = discard != 0
 			out.Logs = workerLogs
@@ -680,7 +707,7 @@ func EvalWorker() error {
 				out.Error = "JavaScript execution failed or out of memory"
 			}
 			if result != nil {
-				out.Value, err = javascriptText(C.GoString(result))
+				out.Value, err = javascriptText(C.GoStringN(result, C.int(resultLen)))
 				C.free(unsafe.Pointer(result))
 				if err != nil {
 					out.Error = err.Error()

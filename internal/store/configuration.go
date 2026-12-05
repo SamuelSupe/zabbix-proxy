@@ -84,10 +84,15 @@ func (s *Store) PinRevision(ctx context.Context, rev int64) (func(), error) {
 
 func (s *Store) pinRevision(rev int64) func() {
 	s.snapshotPins[rev]++
+	released := false
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.snapshotPins[rev] == 1 {
+		if released {
+			return
+		}
+		released = true
+		if s.snapshotPins[rev] <= 1 {
 			delete(s.snapshotPins, rev)
 			s.evictAdmission(rev)
 		} else {

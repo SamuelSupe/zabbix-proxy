@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -48,34 +49,32 @@ func trapArchive(ctx context.Context, path string, cursor trapCursor) (*os.File,
 	if cursor.Inode == 0 {
 		return nil, "", nil
 	}
-	dir := filepath.Dir(filepath.Clean(path))
+	cleanPath := filepath.Clean(path)
+	dir, base := filepath.Dir(cleanPath), filepath.Base(cleanPath)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, "", err
 	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
+	check := func(entry os.DirEntry, strict bool) (*os.File, string, error) {
 		if !entry.Type().IsRegular() {
-			continue
+			return nil, "", nil
 		}
 		info, err := entry.Info()
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
+			if os.IsNotExist(err) || (!strict && (os.IsPermission(err) || errors.Is(err, syscall.ELOOP))) {
+				return nil, "", nil
 			}
 			return nil, "", err
 		}
 		id, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || id.Ino != cursor.Inode || uint64(id.Dev) != cursor.Device {
-			continue
+			return nil, "", nil
 		}
 		name := filepath.Join(dir, entry.Name())
 		f, err := config.OpenRegularFile(name)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
+			if os.IsNotExist(err) || (!strict && (os.IsPermission(err) || errors.Is(err, syscall.ELOOP))) {
+				return nil, "", nil
 			}
 			return nil, "", err
 		}
@@ -88,6 +87,21 @@ func trapArchive(ctx context.Context, path string, cursor trapCursor) (*os.File,
 			return f, name, nil
 		}
 		f.Close()
+		return nil, "", nil
+	}
+	for _, matchPrefix := range []bool{true, false} {
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, "", err
+			}
+			if strings.HasPrefix(entry.Name(), base) != matchPrefix {
+				continue
+			}
+			f, name, err := check(entry, matchPrefix)
+			if err != nil || f != nil {
+				return f, name, err
+			}
+		}
 	}
 	return nil, "", nil
 }

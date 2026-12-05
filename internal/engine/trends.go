@@ -31,8 +31,32 @@ type hourlyTrend struct {
 }
 
 func trendKey(id, hour int64, kind string) string {
-	return fmt.Sprintf("trend:%d:%s:%d", id, kind, hour)
+	var buf [64]byte
+	out := append(buf[:0], "trend:"...)
+	out = strconv.AppendInt(out, id, 10)
+	out = append(out, ':')
+	out = append(out, kind...)
+	out = append(out, ':')
+	out = strconv.AppendInt(out, hour, 10)
+	return string(out)
 }
+
+func formatHourlyTrend(t hourlyTrend) string {
+	var buf [192]byte
+	out := append(buf[:0], `{"Count":`...)
+	out = strconv.AppendUint(out, t.Count, 10)
+	out = append(out, `,"Type":"`...)
+	out = append(out, t.Type...)
+	out = append(out, `","Sum":"`...)
+	out = append(out, t.Sum...)
+	out = append(out, `","Min":"`...)
+	out = append(out, t.Min...)
+	out = append(out, `","Max":"`...)
+	out = append(out, t.Max...)
+	out = append(out, `"}`...)
+	return string(out)
+}
+
 func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample store.Sample, r *store.Result, pending map[string]string) error {
 	if item.Trends == "0" || sample.Type != "float" && sample.Type != "uint" {
 		return nil
@@ -55,14 +79,31 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 			return fmt.Errorf("trend value type changed without a new item ID")
 		}
 	}
-	if t.Count == 0 {
-		t.Type = sample.Type
-		t.Sum = "0"
-		t.Min = sample.Value
-		t.Max = sample.Value
-	}
 	if t.Count == math.MaxUint64 {
 		return fmt.Errorf("trend count overflow")
+	}
+	if t.Count == 0 {
+		t.Type = sample.Type
+		if sample.Type == "uint" {
+			if _, err := strconv.ParseUint(sample.Value, 10, 64); err != nil {
+				return err
+			}
+			t.Sum = sample.Value
+		} else {
+			n, err := strconv.ParseFloat(sample.Value, 64)
+			if err != nil {
+				return err
+			}
+			t.Sum = new(big.Float).SetPrec(128).SetFloat64(n).Text('g', 40)
+		}
+		t.Min = sample.Value
+		t.Max = sample.Value
+		t.Count = 1
+		if r.State == nil {
+			r.State = map[string]string{}
+		}
+		r.State[key] = formatHourlyTrend(t)
+		return nil
 	}
 	if sample.Type == "uint" {
 		n, err := strconv.ParseUint(sample.Value, 10, 64)
@@ -116,11 +157,10 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 		}
 	}
 	t.Count++
-	encoded, err := json.Marshal(t)
-	if err != nil {
-		return err
+	if r.State == nil {
+		r.State = map[string]string{}
 	}
-	r.State[key] = string(encoded)
+	r.State[key] = formatHourlyTrend(t)
 	return nil
 }
 func trendWindow(argument string, clock int64, zone string) (int64, int64, error) {

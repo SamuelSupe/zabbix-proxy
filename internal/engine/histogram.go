@@ -14,6 +14,11 @@ func histogramQuantile(values []val) val {
 	if len(values) < 5 || len(values)%2 != 1 {
 		return val{}
 	}
+	for _, v := range values {
+		if !v.known || v.vector {
+			return val{}
+		}
+	}
 	q, ok := numeric(values[0])
 	if !ok || q < 0 || q > 1 {
 		return val{}
@@ -47,6 +52,9 @@ func histogramQuantile(values []val) val {
 		}
 	}
 	total := buckets[len(buckets)-1].count
+	if !finiteFloat(total) {
+		return val{}
+	}
 	if total == 0 {
 		return num(-1)
 	}
@@ -66,7 +74,8 @@ func histogramQuantile(values []val) val {
 		if count == 0 {
 			return num(start)
 		}
-		return num(start + (b.bound-start)*rank/count)
+		f := rank / count
+		return num(start*(1-f) + b.bound*f)
 	}
 	return num(buckets[len(buckets)-2].bound)
 }

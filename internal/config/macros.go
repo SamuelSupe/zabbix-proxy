@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"zabbix-proxy/internal/native"
@@ -136,6 +135,10 @@ func resolveUserMacroContext(token string, macros map[string]string, deferLLD bo
 	return "", false, fmt.Errorf("unresolved macro %s", token)
 }
 
+func CanonicalMacroKey(key string) (string, error) {
+	return canonicalMacroKey(key)
+}
+
 func canonicalMacroKey(key string) (string, error) {
 	name, context, hasContext, err := macroParts(key)
 	if err != nil || !hasContext {
@@ -225,22 +228,50 @@ func expandExpressionMacros(expr string, expand func(string) (string, error)) (s
 			if err != nil {
 				return "", err
 			}
-			decoded, err := strconv.Unquote(literal)
-			if err != nil {
-				return "", fmt.Errorf("invalid escape in quoted macro context")
-			}
+			decoded := unquoteExpressionString(literal[1 : len(literal)-1])
 			value, err := expand(decoded)
 			if err != nil {
 				return "", err
 			}
 			out.WriteString(prefix)
-			out.WriteString(strconv.Quote(value))
+			out.WriteString(quoteExpressionString(value))
 			start = i + len(literal)
 		}
 		i += len(literal)
 	}
 	tail, err := expand(expr[start:])
 	return out.String() + tail, err
+}
+
+// unquoteExpressionString decodes a Zabbix quoted expression string body,
+// where only \" and \\ are escape sequences and other \x sequences (such as
+// regex \d or \.) remain literal backslashes.
+func unquoteExpressionString(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+			out.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+func quoteExpressionString(s string) string {
+	var out strings.Builder
+	out.Grow(len(s) + 2)
+	out.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		if s[i] == '"' || s[i] == '\\' {
+			out.WriteByte('\\')
+		}
+		out.WriteByte(s[i])
+	}
+	out.WriteByte('"')
+	return out.String()
 }
 
 func macroEnd(s string, start int) int {

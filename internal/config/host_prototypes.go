@@ -19,6 +19,7 @@ type HostPrototype struct {
 	Discover         *bool  `yaml:"discover" json:"discover,omitempty"`
 	TLS              TLS    `yaml:"-" json:"tls"`
 	Timezone         string `yaml:"-" json:"timezone"`
+	Base             string `yaml:"-" json:"base,omitempty"`
 	// Runtime catalogs are read-only and may be shared by several prototypes.
 	Templates []Template        `yaml:"-" json:"template_catalog,omitempty"`
 	Macros    map[string]string `yaml:"-" json:"global_macros,omitempty"`
@@ -88,11 +89,11 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 				return err
 			}
 			child.Macros = copyMacros(child.Macros)
-			if err = c.resolveSecrets(&child, inspect); err != nil {
+			if err = c.resolveSecretsScoped(&child, inspect, false, true); err != nil {
 				return err
 			}
 			globals := Host{Name: child.Name, Macros: copyMacros(c.Macros)}
-			if err = c.resolveSecrets(&globals, inspect); err != nil {
+			if err = c.resolveSecretsScoped(&globals, inspect, true, false); err != nil {
 				return err
 			}
 			if inspect {
@@ -106,6 +107,7 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 			prototype.TLS = c.TLS
 			prototype.Host.RegularExpressions = owner.RegularExpressions
 			prototype.Timezone = owner.Timezone
+			prototype.Base = c.Base
 		}
 		for i := range d.Prototypes {
 			if err := prepare(&d.Prototypes[i], nesting+1); err != nil {
@@ -212,7 +214,7 @@ func (c *configPass) validatePrototype(child Host, overrides []DiscoveryOverride
 	}
 	for k := range catalog {
 		macros := Host{Name: child.Name, Macros: copyMacros(catalog[k].Macros)}
-		if err := c.resolveSecrets(&macros, inspect); err != nil {
+		if err := c.resolveSecretsScoped(&macros, inspect, false, false); err != nil {
 			return nil, err
 		}
 		catalog[k].Macros = macros.Macros
@@ -359,13 +361,26 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 	}
 	// Expand host/port separately because an IPv6 address supplied by LLD needs
 	// brackets that were absent while the prototype contained a macro token.
+	// Fall back to whole-string expansion for context macros containing ':' or
+	// single-macro host:port values.
 	address := func(original string) (string, error) {
 		if original == "" {
 			return "", nil
 		}
 		name, port, err := net.SplitHostPort(original)
 		if err != nil {
-			return "", err
+			expanded, expandErr := ExpandLLD(original, macros, false, host.SemanticsVersion)
+			if expandErr != nil {
+				return "", expandErr
+			}
+			if strings.Contains(expanded, "{$") {
+				return expanded, nil
+			}
+			name, port, err = net.SplitHostPort(expanded)
+			if err != nil {
+				return "", err
+			}
+			return net.JoinHostPort(name, port), nil
 		}
 		name, err = ExpandLLD(name, macros, false, host.SemanticsVersion)
 		if err != nil {
@@ -395,7 +410,7 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 	}
 	enabled := host.Enabled
 	host.Enabled = nil
-	c := &Config{Timezone: prototype.Timezone, TLS: prototype.TLS, Templates: templates, Macros: prototype.Macros, Hosts: []Host{host}, RegularExpressions: prototype.Host.RegularExpressions}
+	c := &Config{Base: prototype.Base, Timezone: prototype.Timezone, TLS: prototype.TLS, Templates: templates, Macros: prototype.Macros, Hosts: []Host{host}, RegularExpressions: prototype.Host.RegularExpressions}
 	pass := newConfigPass(context.Background(), c)
 	defer pass.close()
 	snap, err := pass.compile(false)
@@ -517,6 +532,14 @@ func expandPrototypeStrings(v reflect.Value, expand func(string) (string, error)
 		if v.Len() == 0 {
 			return nil
 		}
+		if v.Type() == reflect.TypeOf(Tags{}) {
+			tags, err := v.Interface().(Tags).Expand(expand)
+			if err != nil {
+				return err
+			}
+			v.Set(reflect.ValueOf(tags))
+			return nil
+		}
 		out := reflect.MakeMapWithSize(v.Type(), v.Len())
 		iter := v.MapRange()
 		for iter.Next() {
@@ -535,13 +558,6 @@ func expandPrototypeStrings(v reflect.Value, expand func(string) (string, error)
 				return err
 			}
 			out.SetMapIndex(k, val)
-		}
-		if v.Type() == reflect.TypeOf(Tags{}) {
-			tags := out.Interface().(Tags)
-			if _, ok := tags[""]; ok {
-				return fmt.Errorf("tag name must not be empty")
-			}
-			out = reflect.ValueOf(MergeTags(tags))
 		}
 		v.Set(out)
 	}

@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"io"
 	"sort"
 	"strconv"
@@ -15,12 +17,33 @@ import (
 
 type activeCheckCache struct {
 	once          sync.Once
-	payload       []byte
+	frame         []byte
 	logIDs        []int64
 	cursorOffsets []int
 }
 
-const zeroLogCursor = `0,"mtime":0`
+const (
+	zeroLogCursor  = `0,"mtime":0`
+	frameHeaderLen = 13
+)
+
+var activeCheckWriterPool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(io.Discard, 32<<10) },
+}
+
+func writeAllBytes(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
 
 func (g *Gateway) sendActiveChecks(ctx context.Context, conn io.Writer, entry *agentHost, revision int64, req wire.Request) {
 	legacy := req.Version == "" || (req.Variant == 1 && versionMajor(req.Version) < 7)
@@ -29,8 +52,9 @@ func (g *Gateway) sendActiveChecks(ctx context.Context, conn io.Writer, entry *a
 		reply = &entry.responses[1]
 	}
 	reply.once.Do(func() { reply.build(entry.host, revision, legacy) })
-	payload := reply.payload
-	if payload == nil {
+	frame := reply.frame
+	if frame == nil {
+		agentFailure(conn, "active checks unavailable")
 		return
 	}
 	if len(reply.logIDs) > 0 {
@@ -39,20 +63,50 @@ func (g *Gateway) sendActiveChecks(ctx context.Context, conn io.Writer, entry *a
 			return
 		}
 		if len(cursors) > 0 {
-			payload = make([]byte, 0, len(reply.payload)+len(cursors)*40)
-			start := 0
+			payloadLen := len(frame) - frameHeaderLen
+			var tmp [48]byte
+			for _, id := range reply.logIDs {
+				cursor := cursors[id]
+				buf := strconv.AppendUint(tmp[:0], cursor.Size, 10)
+				buf = append(buf, `,"mtime":`...)
+				buf = strconv.AppendInt(buf, cursor.Mtime, 10)
+				payloadLen += len(buf) - len(zeroLogCursor)
+			}
+			var hdr [frameHeaderLen]byte
+			copy(hdr[:], "ZBXD")
+			hdr[4] = 1
+			binary.LittleEndian.PutUint32(hdr[5:9], uint32(payloadLen))
+			bw := activeCheckWriterPool.Get().(*bufio.Writer)
+			bw.Reset(conn)
+			defer func() {
+				bw.Reset(io.Discard)
+				activeCheckWriterPool.Put(bw)
+			}()
+			if _, err := bw.Write(hdr[:]); err != nil {
+				return
+			}
+			start := frameHeaderLen
 			for i, offset := range reply.cursorOffsets {
-				payload = append(payload, reply.payload[start:offset]...)
+				if _, err := bw.Write(frame[start:offset]); err != nil {
+					return
+				}
 				cursor := cursors[reply.logIDs[i]]
-				payload = strconv.AppendUint(payload, cursor.Size, 10)
-				payload = append(payload, `,"mtime":`...)
-				payload = strconv.AppendInt(payload, cursor.Mtime, 10)
+				buf := strconv.AppendUint(tmp[:0], cursor.Size, 10)
+				buf = append(buf, `,"mtime":`...)
+				buf = strconv.AppendInt(buf, cursor.Mtime, 10)
+				if _, err := bw.Write(buf); err != nil {
+					return
+				}
 				start = offset + len(zeroLogCursor)
 			}
-			payload = append(payload, reply.payload[start:]...)
+			if _, err := bw.Write(frame[start:]); err != nil {
+				return
+			}
+			_ = bw.Flush()
+			return
 		}
 	}
-	wire.Write(conn, payload, false)
+	_ = writeAllBytes(conn, frame)
 }
 
 func (c *activeCheckCache) build(host *config.Host, revision int64, legacy bool) {
@@ -62,52 +116,61 @@ func (c *activeCheckCache) build(host *config.Host, revision int64, legacy bool)
 			size += 104 + len(item.Key) + len(item.OriginalKey) + len(item.Delay) + len(item.Timeout)
 		}
 	}
-	payload := make([]byte, 0, size)
-	payload = append(payload, `{"response":"success","config_revision":`...)
-	payload = strconv.AppendInt(payload, revision, 10)
-	payload = append(payload, `,"data":[`...)
+	frame := make([]byte, frameHeaderLen, frameHeaderLen+size)
+	copy(frame[:], "ZBXD")
+	frame[4] = 1
+	frame = append(frame, `{"response":"success","config_revision":`...)
+	frame = strconv.AppendInt(frame, revision, 10)
+	frame = append(frame, `,"data":[`...)
 	first := true
 	for _, item := range host.Items {
 		if !config.Active(item.Enabled) || item.Mode != "active" {
 			continue
 		}
 		if !first {
-			payload = append(payload, ',')
+			frame = append(frame, ',')
 		}
 		first = false
-		payload = append(payload, `{"key":`...)
-		payload = appendJSONString(payload, item.Key)
-		payload = append(payload, `,"key_orig":`...)
-		payload = appendJSONString(payload, item.OriginalKey)
-		payload = append(payload, `,"itemid":`...)
-		payload = strconv.AppendInt(payload, item.ID, 10)
-		payload = append(payload, `,"delay":`...)
+		frame = append(frame, `{"key":`...)
+		frame = appendJSONString(frame, item.Key)
+		frame = append(frame, `,"key_orig":`...)
+		frame = appendJSONString(frame, item.OriginalKey)
+		frame = append(frame, `,"itemid":`...)
+		frame = strconv.AppendInt(frame, item.ID, 10)
+		frame = append(frame, `,"delay":`...)
 		if legacy {
 			interval, err := config.ParseInterval(item.Delay)
 			if err != nil {
+				c.logIDs = nil
+				c.cursorOffsets = nil
 				return
 			}
-			payload = strconv.AppendInt(payload, int64(interval.Base), 10)
+			frame = strconv.AppendInt(frame, int64(interval.Base), 10)
 		} else {
-			payload = appendJSONString(payload, item.Delay)
+			frame = appendJSONString(frame, item.Delay)
 		}
-		payload = append(payload, `,"timeout":`...)
-		payload = appendJSONString(payload, item.Timeout)
-		payload = append(payload, `,"lastlogsize":`...)
+		frame = append(frame, `,"timeout":`...)
+		frame = appendJSONString(frame, item.Timeout)
+		frame = append(frame, `,"lastlogsize":`...)
 		key, _, _ := strings.Cut(item.Key, "[")
 		switch key {
 		case "log", "logrt", "log.count", "logrt.count", "eventlog", "eventlog.count":
 			c.logIDs = append(c.logIDs, item.ID)
-			c.cursorOffsets = append(c.cursorOffsets, len(payload))
+			c.cursorOffsets = append(c.cursorOffsets, len(frame))
 		}
-		payload = append(payload, zeroLogCursor...)
-		payload = append(payload, '}')
+		frame = append(frame, zeroLogCursor...)
+		frame = append(frame, '}')
 	}
-	payload = append(payload, ']')
-	c.payload = append(appendActiveRegexps(payload, host.RegularExpressions), '}')
+	frame = append(frame, ']')
+	frame = append(appendActiveRegexps(frame, host.RegularExpressions), '}')
+	binary.LittleEndian.PutUint32(frame[5:9], uint32(len(frame)-frameHeaderLen))
+	c.frame = frame
 }
 
 func appendActiveRegexps(payload []byte, regexps map[string][]config.RegularExpression) []byte {
+	if len(regexps) == 0 {
+		return payload
+	}
 	names := make([]string, 0, len(regexps))
 	for name := range regexps {
 		names = append(names, name)

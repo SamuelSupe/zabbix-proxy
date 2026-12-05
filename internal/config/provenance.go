@@ -62,25 +62,50 @@ func capture(n *yaml.Node, strict bool, target any) (*Metadata, error) {
 			allowed[tag] = true
 		}
 	}
+	var collectMerged func(node *yaml.Node, depth int) error
+	collectMerged = func(node *yaml.Node, depth int) error {
+		if depth > maxSourceDepth {
+			return fmt.Errorf("line %d: YAML merge depth exceeds limit", node.Line)
+		}
+		for node != nil && node.Kind == yaml.AliasNode {
+			node = node.Alias
+		}
+		if node == nil {
+			return nil
+		}
+		if node.Kind == yaml.SequenceNode {
+			for _, elem := range node.Content {
+				if err := collectMerged(elem, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if node.Kind != yaml.MappingNode {
+			return nil
+		}
+		for j := 0; j+1 < len(node.Content); j += 2 {
+			field, fval := node.Content[j], node.Content[j+1]
+			if field.Value == "<<" {
+				if err := collectMerged(fval, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			if strict && !allowed[field.Value] {
+				return fmt.Errorf("line %d: unknown field %s", field.Line, field.Value)
+			}
+			if _, exists := m.Fields[field.Value]; !exists {
+				m.Fields[field.Value] = []Location{{Line: field.Line}}
+			}
+		}
+		return nil
+	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key, v := n.Content[i], n.Content[i+1]
 		if key.Value == "<<" {
-			var nodes []*yaml.Node
-			if v.Kind == yaml.SequenceNode {
-				nodes = v.Content
-			} else {
-				nodes = []*yaml.Node{v}
-			}
-			for _, node := range nodes {
-				if node.Kind == yaml.AliasNode {
-					node = node.Alias
-				}
-				for j := 0; j+1 < len(node.Content); j += 2 {
-					field := node.Content[j]
-					if _, exists := m.Fields[field.Value]; !exists {
-						m.Fields[field.Value] = []Location{{Line: field.Line}}
-					}
-				}
+			if err := collectMerged(v, 1); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -184,6 +209,21 @@ func bind(m *Metadata, source Source, path string) {
 		m.Fields[field] = refs
 	}
 }
+func bindHost(h *Host, source Source, path string) {
+	bind(h.Meta, source, path)
+	for j := range h.AgentInterfaces {
+		bind(h.AgentInterfaces[j].Meta, source, fmt.Sprintf("%s.agent_interfaces[%d]", path, j))
+	}
+	for j := range h.SNMPInterfaces {
+		bind(h.SNMPInterfaces[j].Meta, source, fmt.Sprintf("%s.snmp_interfaces[%d]", path, j))
+	}
+	for j := range h.Items {
+		bindItem(&h.Items[j], source, fmt.Sprintf("%s.items[%d]", path, j))
+	}
+	for j := range h.Triggers {
+		bind(h.Triggers[j].Meta, source, fmt.Sprintf("%s.triggers[%d]", path, j))
+	}
+}
 func bindItem(it *Item, source Source, path string) {
 	bind(it.Meta, source, path)
 	if d := it.Discovery; d != nil {
@@ -194,27 +234,16 @@ func bindItem(it *Item, source Source, path string) {
 		for i := range d.Triggers {
 			bind(d.Triggers[i].Meta, source, fmt.Sprintf("%s.discovery.trigger_prototypes[%d]", path, i))
 		}
+		for i := range d.Hosts {
+			bindHost(&d.Hosts[i].Host, source, fmt.Sprintf("%s.discovery.host_prototypes[%d].configuration", path, i))
+		}
 	}
 }
 func (c *Config) bindSource(source Source) {
 	c.Sources = append(c.Sources, source)
 	bind(c.Meta, source, "config")
 	for i := range c.Hosts {
-		h := &c.Hosts[i]
-		path := fmt.Sprintf("hosts[%d]", i)
-		bind(h.Meta, source, path)
-		for j := range h.AgentInterfaces {
-			bind(h.AgentInterfaces[j].Meta, source, fmt.Sprintf("%s.agent_interfaces[%d]", path, j))
-		}
-		for j := range h.SNMPInterfaces {
-			bind(h.SNMPInterfaces[j].Meta, source, fmt.Sprintf("%s.snmp_interfaces[%d]", path, j))
-		}
-		for j := range h.Items {
-			bindItem(&h.Items[j], source, fmt.Sprintf("%s.items[%d]", path, j))
-		}
-		for j := range h.Triggers {
-			bind(h.Triggers[j].Meta, source, fmt.Sprintf("%s.triggers[%d]", path, j))
-		}
+		bindHost(&c.Hosts[i], source, fmt.Sprintf("hosts[%d]", i))
 	}
 	for i := range c.Templates {
 		t := &c.Templates[i]
@@ -226,6 +255,9 @@ func (c *Config) bindSource(source Source) {
 		for j := range t.Triggers {
 			bind(t.Triggers[j].Meta, source, fmt.Sprintf("%s.triggers[%d]", path, j))
 		}
+	}
+	for i := range c.Correlations {
+		bind(c.Correlations[i].Meta, source, fmt.Sprintf("correlations[%d]", i))
 	}
 }
 func mergeMeta(a, b *Metadata) *Metadata {
@@ -387,6 +419,15 @@ func checkKnownFields(n *yaml.Node, t reflect.Type, depth int, visits *int) erro
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key, value := n.Content[i].Value, n.Content[i+1]
 		if key == "<<" {
+			if value.Kind == yaml.SequenceNode {
+				for _, elem := range value.Content {
+					if err := checkKnownFields(elem, t, depth+1, visits); err != nil {
+						return err
+					}
+				}
+			} else if err := checkKnownFields(value, t, depth+1, visits); err != nil {
+				return err
+			}
 			continue
 		}
 		field, ok := fields[key]

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ type Gateway struct {
 	replicaSourceMismatch atomic.Bool
 	source                atomic.Pointer[config.Config]
 	watched               atomic.Pointer[config.Config]
+	syncedFingerprint     atomic.Pointer[string]
 	reloadMu              sync.Mutex
 	statusMu              sync.RWMutex
 	configStatus          ConfigurationStatus
@@ -52,6 +54,7 @@ type Gateway struct {
 	tlsMu                 sync.Mutex
 	tlsSnapshot           *config.Snapshot
 	tlsRefresh            time.Time
+	tlsCredGen            uint64
 	agentTLS              native.TLSConfig
 	agentDigests          map[string]string
 }
@@ -91,6 +94,26 @@ func newGateway(ctx context.Context, c *config.Config, s *store.Store, replicate
 			slog.Warn(g.configStatus.LastError)
 			return g, nil
 		}
+		if old != nil && c.ReloadMode == "manual" {
+			if err := g.restoreSnapshotClean(old); err != nil {
+				return nil, err
+			}
+			g.configStatus.Path, g.configStatus.Mode = c.Path, c.ReloadMode
+			if c.Path != "" {
+				preview, err := g.Stage(ctx, c.Path)
+				if err != nil {
+					slog.Warn("manual configuration staging failed after primary resume; retaining replicated snapshot", "error", err)
+				} else if !preview.SourcesChanged && len(preview.Changes) == 0 && len(preview.RestartRequired) == 0 {
+					g.statusMu.Lock()
+					g.configStatus.CandidateHash = preview.Report.CandidateHash
+					g.configStatus.Pending = false
+					g.configStatus.PendingPlanHash = ""
+					g.configStatus.PendingRevision = 0
+					g.statusMu.Unlock()
+				}
+			}
+			return g, nil
+		}
 	}
 	if e := g.reload(ctx); e != nil {
 		old, err := s.Snapshot(ctx, 0)
@@ -106,6 +129,14 @@ func newGateway(ctx context.Context, c *config.Config, s *store.Store, replicate
 }
 
 func (g *Gateway) restoreSnapshot(snap *config.Snapshot) error {
+	if err := g.restoreSnapshotClean(snap); err != nil {
+		return err
+	}
+	g.syncError.Store(true)
+	return nil
+}
+
+func (g *Gateway) restoreSnapshotClean(snap *config.Snapshot) error {
 	if err := engine.Validate(snap); err != nil {
 		return err
 	}
@@ -113,8 +144,22 @@ func (g *Gateway) restoreSnapshot(snap *config.Snapshot) error {
 	if snap.Dataway != nil {
 		g.sender.Configure(*snap.Dataway)
 	}
-	g.syncError.Store(true)
 	return nil
+}
+
+func (g *Gateway) advanceCurrent(snap *config.Snapshot) {
+	if snap == nil {
+		return
+	}
+	for {
+		cur := g.current.Load()
+		if cur != nil && cur.Revision >= snap.Revision {
+			return
+		}
+		if g.current.CompareAndSwap(cur, snap) {
+			return
+		}
+	}
 }
 
 func replicaSourcesMatch(c *config.Config, snap *config.Snapshot) bool {
@@ -406,15 +451,36 @@ func (g *Gateway) tlsDirectory(snap *config.Snapshot) (native.TLSConfig, map[str
 		defer g.tlsMu.Unlock()
 		return g.agentTLS, g.agentDigests, g.keyVersion
 	}
+	sameSnap := g.tlsSnapshot == snap
+	credGen := g.tlsCredGen
 	g.tlsMu.Unlock()
-	tc, digests := agentTLSConfig(g.Config.TLS, g.hostsFor(snap).pskRoutes, &g.files)
+	routes := g.hostsFor(snap).pskRoutes
+	if sameSnap {
+		seen := make(map[string]struct{}, len(routes))
+		for _, r := range routes {
+			if r.PSKFile != "" {
+				if _, ok := seen[r.PSKFile]; !ok {
+					seen[r.PSKFile] = struct{}{}
+					_, _ = g.files.read(r.PSKFile, maxPSKFileBytes)
+				}
+			}
+		}
+		if g.files.gen.Load() == credGen {
+			g.tlsMu.Lock()
+			defer g.tlsMu.Unlock()
+			g.tlsRefresh = time.Now().Add(time.Second)
+			return g.agentTLS, g.agentDigests, g.keyVersion
+		}
+	}
+	genBefore := g.files.gen.Load()
+	tc, digests := agentTLSConfig(g.Config.TLS, routes, &g.files)
 	g.tlsMu.Lock()
 	defer g.tlsMu.Unlock()
 	if !maps.Equal(g.agentDigests, digests) {
 		g.keyVersion++
 	}
 	g.agentTLS, g.agentDigests = tc, digests
-	g.tlsSnapshot, g.tlsRefresh = snap, time.Now().Add(time.Second)
+	g.tlsSnapshot, g.tlsRefresh, g.tlsCredGen = snap, time.Now().Add(time.Second), genBefore
 	return tc, digests, g.keyVersion
 }
 func (g *Gateway) handle(ctx context.Context, tcp *net.TCPConn) {
@@ -429,7 +495,14 @@ func (g *Gateway) handleAdmitted(parent context.Context, tcp *net.TCPConn, frame
 	stop := context.AfterFunc(ctx, func() { tcp.Close() })
 	defer stop()
 	tcp.SetDeadline(time.Now().Add(time.Second))
-	addr, _, _ := net.SplitHostPort(tcp.RemoteAddr().String())
+	var peerAddr netip.Addr
+	if ta, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
+		peerAddr = ta.AddrPort().Addr().Unmap()
+	} else if addr, _, err := net.SplitHostPort(tcp.RemoteAddr().String()); err == nil {
+		if parsed, err := netip.ParseAddr(addr); err == nil {
+			peerAddr = parsed.Unmap()
+		}
+	}
 	encrypted, e := native.IsTLS(tcp)
 	if e != nil {
 		return
@@ -476,8 +549,8 @@ func (g *Gateway) handleAdmitted(parent context.Context, tcp *net.TCPConn, frame
 		return
 	}
 	defer release()
-	g.current.Store(snap)
-	g.respondAgent(ctx, conn, snap, req, secure, addr, proof)
+	g.advanceCurrent(snap)
+	g.respondAgentAddr(ctx, conn, snap, req, secure, peerAddr, proof)
 }
 
 func readAgentFrame(conn io.Reader, maxFrame int, usage *atomic.Int64) ([]byte, func(), error) {
@@ -547,18 +620,42 @@ func agentRequestHost(req wire.Request) string {
 	return req.Host
 }
 
+func makeZBXDFrame(payload string) []byte {
+	frame := make([]byte, 13+len(payload))
+	copy(frame[:4], "ZBXD")
+	frame[4] = 1
+	binary.LittleEndian.PutUint32(frame[5:9], uint32(len(payload)))
+	copy(frame[13:], payload)
+	return frame
+}
+
+var (
+	zbxdSuccessFrame            = makeZBXDFrame(`{"response":"success"}`)
+	zbxdUnauthorizedFrame       = makeZBXDFrame(`{"info":"host is not authorized","response":"failed"}`)
+	zbxdStorageUnavailableFrame = makeZBXDFrame(`{"info":"durable storage unavailable","response":"failed"}`)
+	zbxdUnsupportedFrame        = makeZBXDFrame(`{"info":"unsupported request","response":"failed"}`)
+)
+
 func (g *Gateway) respondAgent(ctx context.Context, conn io.Writer, snap *config.Snapshot, req wire.Request, secure *native.Conn, addr, pskProof string) {
+	var peer netip.Addr
+	if parsed, err := netip.ParseAddr(addr); err == nil {
+		peer = parsed.Unmap()
+	}
+	g.respondAgentAddr(ctx, conn, snap, req, secure, peer, pskProof)
+}
+
+func (g *Gateway) respondAgentAddr(ctx context.Context, conn io.Writer, snap *config.Snapshot, req wire.Request, secure *native.Conn, peer netip.Addr, pskProof string) {
 	host := agentRequestHost(req)
 	entry := g.hostsFor(snap).byName[host]
-	if entry == nil || !config.Active(entry.host.Enabled) || !entry.authorized(secure, addr) {
-		wire.JSON(conn, map[string]any{"response": "failed", "info": "host is not authorized"})
+	if entry == nil || !config.Active(entry.host.Enabled) || !entry.authorizedAddr(secure, peer) {
+		_ = writeAllBytes(conn, zbxdUnauthorizedFrame)
 		return
 	}
 	h := entry.host
 	if secure != nil && secure.Identity != "" {
-		key, err := g.files.read(h.PSKFile, maxPSKFileBytes)
-		if err != nil || pskDigest(key) != pskProof {
-			wire.JSON(conn, map[string]any{"response": "failed", "info": "host is not authorized"})
+		digest, err := g.files.readDigest(h.PSKFile, maxPSKFileBytes)
+		if err != nil || digest != pskProof {
+			_ = writeAllBytes(conn, zbxdUnauthorizedFrame)
 			return
 		}
 	}
@@ -568,24 +665,32 @@ func (g *Gateway) respondAgent(ctx context.Context, conn io.Writer, snap *config
 			return
 		}
 		if req.Revision == snap.Revision && req.Revision != 0 {
-			wire.JSON(conn, map[string]any{"response": "success"})
+			_ = writeAllBytes(conn, zbxdSuccessFrame)
 			return
 		}
 		g.sendActiveChecks(ctx, conn, entry, snap.Revision, req)
 	case "agent data":
 		ok, failed, e := g.Store.AcceptAgent(ctx, snap, host, req.Session, req.Data)
 		if e != nil {
-			wire.JSON(conn, map[string]any{"response": "failed", "info": "durable storage unavailable"})
+			_ = writeAllBytes(conn, zbxdStorageUnavailableFrame)
 			return
 		}
-		wire.JSON(conn, map[string]any{"response": "success", "info": fmt.Sprintf("processed: %d; failed: %d; total: %d; seconds spent: 0.000001", ok, failed, ok+failed)})
+		var buf [192]byte
+		payload := append(buf[:0], `{"info":"processed: `...)
+		payload = strconv.AppendInt(payload, int64(ok), 10)
+		payload = append(payload, `; failed: `...)
+		payload = strconv.AppendInt(payload, int64(failed), 10)
+		payload = append(payload, `; total: `...)
+		payload = strconv.AppendInt(payload, int64(ok+failed), 10)
+		payload = append(payload, `; seconds spent: 0.000001","response":"success"}`...)
+		_ = wire.Write(conn, payload, false)
 	case "active check heartbeat":
 		if e := g.Store.Heartbeat(ctx, host, req.Heartbeat); e != nil {
 			return
 		}
-		wire.JSON(conn, map[string]any{"response": "success"})
+		_ = writeAllBytes(conn, zbxdSuccessFrame)
 	default:
-		wire.JSON(conn, map[string]any{"response": "failed", "info": "unsupported request"})
+		_ = writeAllBytes(conn, zbxdUnsupportedFrame)
 	}
 }
 func versionMajor(v string) int { n, _ := strconv.Atoi(strings.SplitN(v, ".", 2)[0]); return n }
@@ -593,17 +698,20 @@ func authorized(h *config.Host, c *native.Conn, addr string) bool {
 	return (&agentHost{host: h, allowed: allowedPrefixes(h.Allowed)}).authorized(c, addr)
 }
 func (entry *agentHost) authorized(c *native.Conn, addr string) bool {
+	var peer netip.Addr
+	if parsed, err := netip.ParseAddr(addr); err == nil {
+		peer = parsed.Unmap()
+	}
+	return entry.authorizedAddr(c, peer)
+}
+func (entry *agentHost) authorizedAddr(c *native.Conn, ip netip.Addr) bool {
 	h := entry.host
 	if c == nil {
-		if !config.AgentAccepts(*h, "unencrypted") {
-			return false
-		}
-		ip, err := netip.ParseAddr(addr)
-		if err != nil {
+		if !config.AgentAccepts(*h, "unencrypted") || !ip.IsValid() {
 			return false
 		}
 		for _, p := range entry.allowed {
-			if p.Contains(ip.Unmap()) {
+			if p.Contains(ip) {
 				return true
 			}
 		}
@@ -613,7 +721,7 @@ func (entry *agentHost) authorized(c *native.Conn, addr string) bool {
 	if c.Identity != "" {
 		mode = "psk"
 	}
-	return config.AgentAccepts(*h, mode) && authorizedMode(h, c, addr, mode)
+	return config.AgentAccepts(*h, mode) && authorizedMode(h, c, "", mode)
 }
 func authorizedMode(h *config.Host, c *native.Conn, addr, mode string) bool {
 	switch mode {

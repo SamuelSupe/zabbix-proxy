@@ -69,66 +69,9 @@ func RestartFields(current, next *config.Config) []string {
 
 type objectKey struct{ kind, host, key string }
 
-type diffIdentity struct {
-	objectKey
-	itemID int64
-}
-
 type comparableObject struct {
 	key   objectKey
 	value any
-}
-
-func objects(s *config.Snapshot) map[diffIdentity]comparableObject {
-	if s == nil {
-		return nil
-	}
-	count := len(s.Hosts) + len(s.Correlations) + 2
-	for _, h := range s.Hosts {
-		count += len(h.Items) + len(h.Triggers)
-	}
-	out := make(map[diffIdentity]comparableObject, count)
-	add := func(kind, host, key, identity, indexKey string, id int64, v any) {
-		out[diffIdentity{objectKey{kind, identity, indexKey}, id}] = comparableObject{objectKey{kind, host, key}, v}
-	}
-	for i := range s.Correlations {
-		rule := &s.Correlations[i]
-		add("correlation", "", rule.Name, "", rule.Name, 0, rule)
-	}
-	if s.HostObjects != nil {
-		add("service", "", "host_objects", "", "host_objects", 0, s.HostObjects)
-	}
-	if s.SNMPObjects != nil {
-		add("service", "", "snmp_objects", "", "snmp_objects", 0, s.SNMPObjects)
-	}
-	for i := range s.Hosts {
-		h := &s.Hosts[i]
-		identity := config.HostIdentity(*h)
-		metadata := *h
-		metadata.Items, metadata.Triggers = nil, nil
-		metadata.DiscoveryDefinition = nil
-		add("host", h.Name, h.Name, identity, identity, 0, &metadata)
-		for j := range h.Items {
-			it := &h.Items[j]
-			if it.HostObjectItem {
-				continue
-			}
-			key := it.OriginalKey
-			if key == "" {
-				key = it.Key
-			}
-			indexKey := key
-			if it.ID != 0 {
-				indexKey = ""
-			}
-			add("item", h.Name, key, identity, indexKey, it.ID, it)
-		}
-		for j := range h.Triggers {
-			tr := &h.Triggers[j]
-			add("trigger", h.Name, tr.ID, identity, tr.ID, 0, tr)
-		}
-	}
-	return out
 }
 
 type diffField struct {
@@ -247,7 +190,6 @@ func Diff(current, next *config.Snapshot) []Change {
 }
 
 func diff(current, next *config.Snapshot, redact *previewRedactor) []Change {
-	a, b := objects(current), objects(next)
 	var out []Change
 	add := func(old, next comparableObject, action string) {
 		v := next
@@ -274,16 +216,277 @@ func diff(current, next *config.Snapshot, redact *previewRedactor) []Change {
 		redact.change(&change, old.key, next.key)
 		out = append(out, change)
 	}
-	for k, old := range a {
-		if next, ok := b[k]; ok {
-			add(old, next, "update")
-		} else {
-			add(old, comparableObject{}, "remove")
+	diffService := func(name string, oldVal, nextVal any, oldPresent, nextPresent bool) {
+		k := objectKey{"service", "", name}
+		switch {
+		case oldPresent && nextPresent:
+			add(comparableObject{k, oldVal}, comparableObject{k, nextVal}, "update")
+		case oldPresent:
+			add(comparableObject{k, oldVal}, comparableObject{}, "remove")
+		case nextPresent:
+			add(comparableObject{}, comparableObject{k, nextVal}, "add")
 		}
 	}
-	for k, next := range b {
-		if _, ok := a[k]; !ok {
-			add(comparableObject{}, next, "add")
+	var oldCorrs, nextCorrs []config.Correlation
+	var oldHosts, nextHosts []config.Host
+	if current != nil {
+		oldCorrs, oldHosts = current.Correlations, current.Hosts
+	}
+	if next != nil {
+		nextCorrs, nextHosts = next.Correlations, next.Hosts
+	}
+	if len(oldCorrs) > 0 || len(nextCorrs) > 0 {
+		oldMap := make(map[string]*config.Correlation, len(oldCorrs))
+		for i := range oldCorrs {
+			oldMap[oldCorrs[i].Name] = &oldCorrs[i]
+		}
+		nextMap := make(map[string]*config.Correlation, len(nextCorrs))
+		for i := range nextCorrs {
+			nextMap[nextCorrs[i].Name] = &nextCorrs[i]
+		}
+		for name, oldRule := range oldMap {
+			k := objectKey{"correlation", "", name}
+			if nextRule, ok := nextMap[name]; ok {
+				add(comparableObject{k, oldRule}, comparableObject{k, nextRule}, "update")
+			} else {
+				add(comparableObject{k, oldRule}, comparableObject{}, "remove")
+			}
+		}
+		for name, nextRule := range nextMap {
+			if _, ok := oldMap[name]; !ok {
+				add(comparableObject{}, comparableObject{objectKey{"correlation", "", name}, nextRule}, "add")
+			}
+		}
+	}
+	diffService("host_objects", func() any {
+		if current != nil {
+			return current.HostObjects
+		}
+		return nil
+	}(), func() any {
+		if next != nil {
+			return next.HostObjects
+		}
+		return nil
+	}(), current != nil && current.HostObjects != nil, next != nil && next.HostObjects != nil)
+	diffService("snmp_objects", func() any {
+		if current != nil {
+			return current.SNMPObjects
+		}
+		return nil
+	}(), func() any {
+		if next != nil {
+			return next.SNMPObjects
+		}
+		return nil
+	}(), current != nil && current.SNMPObjects != nil, next != nil && next.SNMPObjects != nil)
+
+	hostMetaObj := func(h *config.Host) comparableObject {
+		metadata := *h
+		metadata.Items, metadata.Triggers = nil, nil
+		metadata.DiscoveryDefinition = nil
+		return comparableObject{objectKey{"host", h.Name, h.Name}, &metadata}
+	}
+	itemKey := func(it *config.Item) string {
+		if it.OriginalKey != "" {
+			return it.OriginalKey
+		}
+		return it.Key
+	}
+	type itemID struct {
+		indexKey string
+		id       int64
+	}
+	itemIdentity := func(it *config.Item) (itemID, string) {
+		key := itemKey(it)
+		if it.ID != 0 {
+			return itemID{id: it.ID}, key
+		}
+		return itemID{indexKey: key}, key
+	}
+	emitHostAll := func(h *config.Host, action string) {
+		obj := hostMetaObj(h)
+		if action == "remove" {
+			add(obj, comparableObject{}, "remove")
+		} else {
+			add(comparableObject{}, obj, "add")
+		}
+		for i := range h.Items {
+			it := &h.Items[i]
+			if it.HostObjectItem {
+				continue
+			}
+			co := comparableObject{objectKey{"item", h.Name, itemKey(it)}, it}
+			if action == "remove" {
+				add(co, comparableObject{}, "remove")
+			} else {
+				add(comparableObject{}, co, "add")
+			}
+		}
+		for i := range h.Triggers {
+			tr := &h.Triggers[i]
+			co := comparableObject{objectKey{"trigger", h.Name, tr.ID}, tr}
+			if action == "remove" {
+				add(co, comparableObject{}, "remove")
+			} else {
+				add(comparableObject{}, co, "add")
+			}
+		}
+	}
+	diffHostPair := func(oldH, nextH *config.Host) {
+		if !equalHostDiffMetadata(oldH, nextH) {
+			add(hostMetaObj(oldH), hostMetaObj(nextH), "update")
+		}
+		// Positional fast path for items (skipping HostObjectItem), fused into one pass.
+		aligned := true
+		outStart := len(out)
+		oi, ni := 0, 0
+		for {
+			for oi < len(oldH.Items) && oldH.Items[oi].HostObjectItem {
+				oi++
+			}
+			for ni < len(nextH.Items) && nextH.Items[ni].HostObjectItem {
+				ni++
+			}
+			if oi == len(oldH.Items) || ni == len(nextH.Items) {
+				if oi != len(oldH.Items) || ni != len(nextH.Items) {
+					aligned = false
+				}
+				break
+			}
+			oldIt, nextIt := &oldH.Items[oi], &nextH.Items[ni]
+			oid, _ := itemIdentity(oldIt)
+			nid, _ := itemIdentity(nextIt)
+			if oid != nid {
+				aligned = false
+				break
+			}
+			if !equalItemDiff(oldIt, nextIt) {
+				add(
+					comparableObject{objectKey{"item", oldH.Name, itemKey(oldIt)}, oldIt},
+					comparableObject{objectKey{"item", nextH.Name, itemKey(nextIt)}, nextIt},
+					"update",
+				)
+			}
+			oi++
+			ni++
+		}
+		if !aligned {
+			out = out[:outStart]
+			oldMap := make(map[itemID]*config.Item, len(oldH.Items))
+			for i := range oldH.Items {
+				it := &oldH.Items[i]
+				if it.HostObjectItem {
+					continue
+				}
+				id, _ := itemIdentity(it)
+				oldMap[id] = it
+			}
+			nextMap := make(map[itemID]*config.Item, len(nextH.Items))
+			for i := range nextH.Items {
+				it := &nextH.Items[i]
+				if it.HostObjectItem {
+					continue
+				}
+				id, _ := itemIdentity(it)
+				nextMap[id] = it
+			}
+			for id, oldIt := range oldMap {
+				oldCO := comparableObject{objectKey{"item", oldH.Name, itemKey(oldIt)}, oldIt}
+				if nextIt, ok := nextMap[id]; ok {
+					if !equalItemDiff(oldIt, nextIt) {
+						add(oldCO, comparableObject{objectKey{"item", nextH.Name, itemKey(nextIt)}, nextIt}, "update")
+					}
+				} else {
+					add(oldCO, comparableObject{}, "remove")
+				}
+			}
+			for id, nextIt := range nextMap {
+				if _, ok := oldMap[id]; !ok {
+					add(comparableObject{}, comparableObject{objectKey{"item", nextH.Name, itemKey(nextIt)}, nextIt}, "add")
+				}
+			}
+		}
+		// Positional fast path for triggers, fused into one pass.
+		trAligned := len(oldH.Triggers) == len(nextH.Triggers)
+		trOutStart := len(out)
+		if trAligned {
+			for i := range oldH.Triggers {
+				oldTr, nextTr := &oldH.Triggers[i], &nextH.Triggers[i]
+				if oldTr.ID != nextTr.ID {
+					trAligned = false
+					break
+				}
+				if !equalTriggerDiff(oldTr, nextTr) {
+					add(
+						comparableObject{objectKey{"trigger", oldH.Name, oldTr.ID}, oldTr},
+						comparableObject{objectKey{"trigger", nextH.Name, nextTr.ID}, nextTr},
+						"update",
+					)
+				}
+			}
+		}
+		if !trAligned {
+			out = out[:trOutStart]
+			oldTrMap := make(map[string]*config.Trigger, len(oldH.Triggers))
+			for i := range oldH.Triggers {
+				oldTrMap[oldH.Triggers[i].ID] = &oldH.Triggers[i]
+			}
+			nextTrMap := make(map[string]*config.Trigger, len(nextH.Triggers))
+			for i := range nextH.Triggers {
+				nextTrMap[nextH.Triggers[i].ID] = &nextH.Triggers[i]
+			}
+			for id, oldTr := range oldTrMap {
+				oldCO := comparableObject{objectKey{"trigger", oldH.Name, id}, oldTr}
+				if nextTr, ok := nextTrMap[id]; ok {
+					if !equalTriggerDiff(oldTr, nextTr) {
+						add(oldCO, comparableObject{objectKey{"trigger", nextH.Name, id}, nextTr}, "update")
+					}
+				} else {
+					add(oldCO, comparableObject{}, "remove")
+				}
+			}
+			for id, nextTr := range nextTrMap {
+				if _, ok := oldTrMap[id]; !ok {
+					add(comparableObject{}, comparableObject{objectKey{"trigger", nextH.Name, id}, nextTr}, "add")
+				}
+			}
+		}
+	}
+
+	hostsAligned := len(oldHosts) == len(nextHosts)
+	if hostsAligned {
+		for i := range oldHosts {
+			if config.HostIdentity(oldHosts[i]) != config.HostIdentity(nextHosts[i]) {
+				hostsAligned = false
+				break
+			}
+		}
+	}
+	if hostsAligned {
+		for i := range oldHosts {
+			diffHostPair(&oldHosts[i], &nextHosts[i])
+		}
+	} else {
+		oldByID := make(map[string]*config.Host, len(oldHosts))
+		for i := range oldHosts {
+			oldByID[config.HostIdentity(oldHosts[i])] = &oldHosts[i]
+		}
+		nextByID := make(map[string]*config.Host, len(nextHosts))
+		for i := range nextHosts {
+			nextByID[config.HostIdentity(nextHosts[i])] = &nextHosts[i]
+		}
+		for id, oldH := range oldByID {
+			if nextH, ok := nextByID[id]; ok {
+				diffHostPair(oldH, nextH)
+			} else {
+				emitHostAll(oldH, "remove")
+			}
+		}
+		for id, nextH := range nextByID {
+			if _, ok := oldByID[id]; !ok {
+				emitHostAll(nextH, "add")
+			}
 		}
 	}
 	for _, name := range []string{"agent_availability", "snmp_availability"} {
@@ -326,6 +529,334 @@ func diff(current, next *config.Snapshot, redact *previewRedactor) []Change {
 	})
 	return out
 }
+
+func diffBoolPtrEq(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func diffIntPtrEq(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func diffStrSliceEq(a, b []string, omitEmpty bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if !omitEmpty && (a == nil) != (b == nil) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func diffStrMapEq(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func diffIntMapEq(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func diffTagsEq(a, b config.Tags) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		bv, ok := b[k]
+		if !ok || !diffStrSliceEq(v, bv, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalHostDiffMetadata(a, b *config.Host) bool {
+	if a.PreviousName != b.PreviousName || a.SourceID != b.SourceID ||
+		a.DiscoveryOwner != b.DiscoveryOwner || a.DiscoveryDisabled != b.DiscoveryDisabled ||
+		a.InventoryMode != b.InventoryMode || a.Timezone != b.Timezone ||
+		a.SemanticsVersion != b.SemanticsVersion || a.Name != b.Name || a.VisibleName != b.VisibleName ||
+		a.Address != b.Address || a.TLSConnect != b.TLSConnect || a.Transport != b.Transport ||
+		a.PSKIdentity != b.PSKIdentity || a.PSKFile != b.PSKFile || a.Issuer != b.Issuer || a.Subject != b.Subject {
+		return false
+	}
+	if !diffBoolPtrEq(a.Enabled, b.Enabled) ||
+		!diffIntMapEq(a.MacroPriority, b.MacroPriority) ||
+		!diffStrMapEq(a.Inventory, b.Inventory) ||
+		!diffStrSliceEq(a.Groups, b.Groups, true) ||
+		!diffStrSliceEq(a.TLSAccept, b.TLSAccept, true) ||
+		!diffStrSliceEq(a.Allowed, b.Allowed, false) ||
+		!diffStrMapEq(a.Macros, b.Macros) ||
+		!diffTagsEq(a.Tags, b.Tags) ||
+		!diffStrSliceEq(a.Templates, b.Templates, true) {
+		return false
+	}
+	if len(a.AgentInterfaces) != len(b.AgentInterfaces) {
+		return false
+	}
+	for i := range a.AgentInterfaces {
+		x, y := &a.AgentInterfaces[i], &b.AgentInterfaces[i]
+		if x.ID != y.ID || x.Address != y.Address || x.IP != y.IP || x.DNS != y.DNS ||
+			!diffBoolPtrEq(x.UseIP, y.UseIP) || !diffBoolPtrEq(x.Main, y.Main) {
+			return false
+		}
+	}
+	if len(a.SNMPInterfaces) != len(b.SNMPInterfaces) {
+		return false
+	}
+	for i := range a.SNMPInterfaces {
+		x, y := &a.SNMPInterfaces[i], &b.SNMPInterfaces[i]
+		if x.ID != y.ID || x.Address != y.Address || x.IP != y.IP || x.DNS != y.DNS ||
+			x.Version != y.Version || x.Community != y.Community || x.CommunityFile != y.CommunityFile ||
+			x.SecurityName != y.SecurityName || x.SecurityLevel != y.SecurityLevel ||
+			x.AuthProtocol != y.AuthProtocol || x.AuthPassphrase != y.AuthPassphrase ||
+			x.AuthPassphraseFile != y.AuthPassphraseFile || x.PrivProtocol != y.PrivProtocol ||
+			x.PrivPassphrase != y.PrivPassphrase || x.PrivPassphraseFile != y.PrivPassphraseFile ||
+			x.ContextName != y.ContextName || x.MaxRepetitions != y.MaxRepetitions ||
+			x.Transport != y.Transport ||
+			!diffBoolPtrEq(x.UseIP, y.UseIP) || !diffBoolPtrEq(x.Main, y.Main) ||
+			!diffBoolPtrEq(x.Combined, y.Combined) || !diffIntPtrEq(x.Retries, y.Retries) ||
+			!diffStrSliceEq(x.TrapSources, y.TrapSources, true) {
+			return false
+		}
+	}
+	if !diffRegexMapEq(a.RegularExpressions, b.RegularExpressions) {
+		return false
+	}
+	return true
+}
+
+func diffRegexMapEq(a, b map[string][]config.RegularExpression) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || (av == nil) != (bv == nil) || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if av[i].Expression != bv[i].Expression || av[i].Type != bv[i].Type ||
+				av[i].Delimiter != bv[i].Delimiter || !diffBoolPtrEq(av[i].CaseSensitive, bv[i].CaseSensitive) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func equalItemDiff(a, b *config.Item) bool {
+	return equalItemDiffWithoutDiscovery(a, b) && equalDiscoveryDiff(a.Discovery, b.Discovery, 0)
+}
+
+func equalDiscoveryFilterDiff(a, b *config.DiscoveryFilter) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.EvalType != b.EvalType || a.Formula != b.Formula || len(a.Conditions) != len(b.Conditions) {
+		return false
+	}
+	for i := range a.Conditions {
+		if a.Conditions[i] != b.Conditions[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalDiscoveryOverrideDiff(a, b *config.DiscoveryOverride) bool {
+	if a.Name != b.Name || a.Step != b.Step || a.Stop != b.Stop || !equalDiscoveryFilterDiff(a.Filter, b.Filter) {
+		return false
+	}
+	if (a.Operations == nil) != (b.Operations == nil) || len(a.Operations) != len(b.Operations) {
+		return false
+	}
+	for i := range a.Operations {
+		x, y := &a.Operations[i], &b.Operations[i]
+		if x.Object != y.Object || x.Operator != y.Operator || x.Value != y.Value {
+			return false
+		}
+		if (x.Status == nil) != (y.Status == nil) || (x.Status != nil && x.Status.Value != y.Status.Value) ||
+			(x.Discover == nil) != (y.Discover == nil) || (x.Discover != nil && x.Discover.Value != y.Discover.Value) ||
+			(x.Period == nil) != (y.Period == nil) || (x.Period != nil && x.Period.Value != y.Period.Value) ||
+			(x.History == nil) != (y.History == nil) || (x.History != nil && x.History.Value != y.History.Value) ||
+			(x.Severity == nil) != (y.Severity == nil) || (x.Severity != nil && x.Severity.Value != y.Severity.Value) ||
+			(x.Trends == nil) != (y.Trends == nil) || (x.Trends != nil && x.Trends.Value != y.Trends.Value) ||
+			(x.Inventory == nil) != (y.Inventory == nil) || (x.Inventory != nil && x.Inventory.Mode != y.Inventory.Mode) {
+			return false
+		}
+		if len(x.Tags) != len(y.Tags) {
+			return false
+		}
+		for j := range x.Tags {
+			if x.Tags[j] != y.Tags[j] {
+				return false
+			}
+		}
+		if len(x.Templates) != len(y.Templates) {
+			return false
+		}
+		for j := range x.Templates {
+			if x.Templates[j] != y.Templates[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func equalItemNestedDiff(a, b *config.Item, depth int) bool {
+	if a.ID != b.ID || a.OriginalKey != b.OriginalKey || a.DiscoveryKey != b.DiscoveryKey ||
+		a.DiscoveryParent != b.DiscoveryParent || a.DiscoverySeen != b.DiscoverySeen ||
+		!diffBoolPtrEq(a.ManualEnabled, b.ManualEnabled) || !diffStrMapEq(a.DiscoveryMacros, b.DiscoveryMacros) {
+		return false
+	}
+	if !equalItemDiffWithoutDiscovery(a, b) {
+		return false
+	}
+	return equalDiscoveryDiff(a.Discovery, b.Discovery, depth)
+}
+
+func equalItemDiffWithoutDiscovery(a, b *config.Item) bool {
+	if a.PreviousKey != b.PreviousKey || a.InventoryLink != b.InventoryLink || a.Units != b.Units ||
+		a.HostObjectItem != b.HostObjectItem || a.Source != b.Source || a.Service != b.Service ||
+		a.LogTimeFormat != b.LogTimeFormat || a.SNMPOID != b.SNMPOID ||
+		a.ICMPInterface != b.ICMPInterface || a.AgentInterface != b.AgentInterface ||
+		a.SNMPInterface != b.SNMPInterface || a.SemanticsVersion != b.SemanticsVersion ||
+		a.DiscoveryDisabled != b.DiscoveryDisabled || a.SourceID != b.SourceID ||
+		a.APISourceID != b.APISourceID || a.Key != b.Key || a.Name != b.Name ||
+		a.Mode != b.Mode || a.ValueType != b.ValueType || a.Delay != b.Delay ||
+		a.Timeout != b.Timeout || a.History != b.History || a.Trends != b.Trends ||
+		a.Master != b.Master || a.Measurement != b.Measurement || a.Formula != b.Formula ||
+		a.Field != b.Field {
+		return false
+	}
+	if !diffBoolPtrEq(a.Enabled, b.Enabled) || !diffBoolPtrEq(a.Discover, b.Discover) ||
+		!diffTagsEq(a.Tags, b.Tags) {
+		return false
+	}
+	if a.ValueMap != b.ValueMap {
+		if a.ValueMap == nil || b.ValueMap == nil || a.ValueMap.Name != b.ValueMap.Name ||
+			len(a.ValueMap.Mappings) != len(b.ValueMap.Mappings) ||
+			(a.ValueMap.Mappings == nil) != (b.ValueMap.Mappings == nil) {
+			return false
+		}
+		for i := range a.ValueMap.Mappings {
+			if a.ValueMap.Mappings[i] != b.ValueMap.Mappings[i] {
+				return false
+			}
+		}
+	}
+	if len(a.Preprocessing) != len(b.Preprocessing) {
+		return false
+	}
+	for i := range a.Preprocessing {
+		x, y := &a.Preprocessing[i], &b.Preprocessing[i]
+		if x.Type != y.Type || x.OnFail != y.OnFail || x.ErrorValue != y.ErrorValue ||
+			!diffStrSliceEq(x.Params, y.Params, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalTriggerNestedDiff(a, b *config.Trigger) bool {
+	if a.ID != b.ID || a.AutoID != b.AutoID || a.DiscoveryPrototype != b.DiscoveryPrototype ||
+		a.DiscoveryParent != b.DiscoveryParent || !diffBoolPtrEq(a.ManualEnabled, b.ManualEnabled) {
+		return false
+	}
+	return equalTriggerDiff(a, b)
+}
+
+func equalDiscoveryDiff(a, b *config.Discovery, depth int) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if depth > 8 {
+		return equivalentFields(reflect.ValueOf(*a), reflect.ValueOf(*b))
+	}
+	if a.Lifetime != b.Lifetime || a.LifetimeType != b.LifetimeType ||
+		a.EnabledLifetime != b.EnabledLifetime || a.EnabledLifetimeType != b.EnabledLifetimeType ||
+		!diffStrMapEq(a.Context, b.Context) || !diffStrMapEq(a.MacroPaths, b.MacroPaths) ||
+		!equalDiscoveryFilterDiff(a.Filter, b.Filter) {
+		return false
+	}
+	if (a.Prototypes == nil) != (b.Prototypes == nil) || len(a.Prototypes) != len(b.Prototypes) {
+		return false
+	}
+	for i := range a.Prototypes {
+		if !equalItemNestedDiff(&a.Prototypes[i], &b.Prototypes[i], depth+1) {
+			return false
+		}
+	}
+	if len(a.Triggers) != len(b.Triggers) {
+		return false
+	}
+	for i := range a.Triggers {
+		if !equalTriggerNestedDiff(&a.Triggers[i], &b.Triggers[i]) {
+			return false
+		}
+	}
+	if len(a.Overrides) != len(b.Overrides) {
+		return false
+	}
+	for i := range a.Overrides {
+		if !equalDiscoveryOverrideDiff(&a.Overrides[i], &b.Overrides[i]) {
+			return false
+		}
+	}
+	if len(a.Hosts) != len(b.Hosts) {
+		return false
+	}
+	if len(a.Hosts) > 0 {
+		return equivalentFields(reflect.ValueOf(a.Hosts), reflect.ValueOf(b.Hosts))
+	}
+	return true
+}
+
+func equalTriggerDiff(a, b *config.Trigger) bool {
+	if a.SourceID != b.SourceID || a.APISourceID != b.APISourceID ||
+		a.CorrelationMode != b.CorrelationMode || a.CorrelationTag != b.CorrelationTag ||
+		a.ManualClose != b.ManualClose || a.EventMode != b.EventMode ||
+		a.DiscoveryDisabled != b.DiscoveryDisabled || a.RecoveryMode != b.RecoveryMode ||
+		a.Name != b.Name || a.EventName != b.EventName ||
+		a.Expression != b.Expression || a.Recovery != b.Recovery || a.Severity != b.Severity {
+		return false
+	}
+	return diffBoolPtrEq(a.Discover, b.Discover) && diffBoolPtrEq(a.Enabled, b.Enabled) &&
+		diffTagsEq(a.Tags, b.Tags) && diffStrSliceEq(a.Dependencies, b.Dependencies, true)
+}
 func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.Config, baseline string) Preview {
 	p := Preview{Report: candidate.Report, Baseline: baseline, Changes: []Change{}, RestartRequired: RestartFields(boot, candidate.Local)}
 	if current != nil {
@@ -367,7 +898,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			after := candidate.Local.Dataway
 			if before != after {
 				p.DatawayChange = &DatawayChange{Before: before, After: after, Retarget: before.URL != after.URL || before.TokenFile != after.TokenFile}
-				change := Change{Kind: "service", Object: "dataway", Action: "update"}
+				change := Change{Ref: Hash([]string{"service", "", "dataway"})[:24], Kind: "service", Object: "dataway", Action: "update"}
 				for _, field := range []struct {
 					name          string
 					before, after any
@@ -382,7 +913,7 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 		}
 		if len(p.RestartRequired) > 0 {
 			before, after := Runtime(boot), Runtime(candidate.Local)
-			ch := Change{Kind: "service", Object: "runtime", Action: "update"}
+			ch := Change{Ref: Hash([]string{"service", "", "runtime"})[:24], Kind: "service", Object: "runtime", Action: "update"}
 			for _, field := range p.RestartRequired {
 				ch.Fields = append(ch.Fields, FieldChange{Field: field, Before: SafeValue(field, before[field]), After: SafeValue(field, after[field])})
 			}

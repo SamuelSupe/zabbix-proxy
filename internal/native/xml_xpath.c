@@ -1,6 +1,7 @@
 #include "native.h"
 #include <libxml/parser.h>
 #include <libxml/xmlIO.h>
+#include <libxml/xmlerror.h>
 #include <libxml/xmlreader.h>
 #include <libxml/xpath.h>
 #include <math.h>
@@ -11,6 +12,24 @@
 
 enum { xpath_result_limit=32*1024*1024 };
 static pthread_once_t xml_init=PTHREAD_ONCE_INIT;
+
+static void silent_xml_generic_error(void *ctx,const char *msg,...) {
+ (void)ctx;
+ (void)msg;
+}
+#if LIBXML_VERSION >= 21200
+static void silent_xml_structured_error(void *userData,const xmlError *error) {
+#else
+static void silent_xml_structured_error(void *userData,xmlErrorPtr error) {
+#endif
+ (void)userData;
+ (void)error;
+}
+static void init_xml_parser(void) {
+ xmlInitParser();
+ xmlSetGenericErrorFunc(NULL,silent_xml_generic_error);
+ xmlSetStructuredErrorFunc(NULL,silent_xml_structured_error);
+}
 
 struct xpath_buffer { char *data; size_t length,capacity; };
 
@@ -58,7 +77,7 @@ static char *xpath_nodes(xmlDocPtr document,xmlNodeSetPtr nodes) {
 
 // Use libxml's streaming reader so XPath keeps the DOM parser's encoding support.
 const char *zxml_check(const char *value,int size) {
- pthread_once(&xml_init,xmlInitParser);
+ pthread_once(&xml_init,init_xml_parser);
  xmlTextReaderPtr reader=xmlReaderForMemory(value,size,"input.xml",NULL,XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING);
  if(!reader)return "invalid XML";
  const char *error=NULL;
@@ -81,12 +100,14 @@ const char *zxml_check(const char *value,int size) {
 }
 
 char *zxpath(const char *value,int size,const char *path,int *empty,char **error) {
- pthread_once(&xml_init,xmlInitParser);
+ pthread_once(&xml_init,init_xml_parser);
  xmlDocPtr document=xmlReadMemory(value,size,"input.xml",NULL,XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING);
  if(!document){*error=strdup("invalid XML");return NULL;}
  if(document->intSubset||document->extSubset){xmlFreeDoc(document);*error=strdup("DTD is not permitted");return NULL;}
  xmlXPathContextPtr context=xmlXPathNewContext(document);
  if(!context){xmlFreeDoc(document);*error=strdup("cannot allocate XPath context");return NULL;}
+ context->error=silent_xml_structured_error;
+ context->userData=NULL;
  context->opLimit=1000000;
  xmlXPathObjectPtr result=xmlXPathEvalExpression((const xmlChar*)path,context);
  char *out=NULL;

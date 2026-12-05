@@ -37,6 +37,9 @@ func (s *Sender) Probe(ctx context.Context, c config.Dataway, token string) ([]P
 	id := rand.Text()
 	results := make([]ProbeResult, 0, 4)
 	for _, category := range []string{"metric", "logging", "keyevent", "object"} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		kvs := point.NewTags(map[string]string{"service": "zabbix_proxy_console", "test_id": id})
 		if category == "metric" {
 			kvs = kvs.Add("value_float", float64(1))
@@ -65,6 +68,9 @@ func (s *Sender) Probe(ctx context.Context, c config.Dataway, token string) ([]P
 		test, cancel := context.WithTimeout(ctx, 10*time.Second)
 		status, _, sendErr := s.send(test, c, token, category, payload)
 		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		result := ProbeResult{Category: category, Accepted: sendErr == nil, Status: status}
 		if sendErr != nil {
 			result.Error = sendErr.Error()

@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"zabbix-proxy/internal/config"
 )
 
 type val struct {
@@ -151,6 +153,9 @@ func (p *parser) parse(min int) (*expr, error) {
 				p.i++
 			}
 		}
+		if !finiteFloat(n) {
+			return nil, fmt.Errorf("numeric literal overflow")
+		}
 		v := num(n)
 		if integer, e := strconv.ParseUint(p.s[start:p.i], 10, 64); e == nil {
 			v = unum(integer)
@@ -279,6 +284,10 @@ func (p *parser) operator() (string, int, int) {
 	return "", -1, 0
 }
 func (x *expr) eval(call func(string, []string) val) val {
+	return x.evalWithRegex(call, nil)
+}
+
+func (x *expr) evalWithRegex(call func(string, []string) val, groups map[string][]config.RegularExpression) val {
 	if x.op == "" {
 		return x.literal
 	}
@@ -288,18 +297,18 @@ func (x *expr) eval(call func(string, []string) val) val {
 		}
 		values := make([]val, 0, len(x.values))
 		for _, argument := range x.values {
-			value := argument.eval(call)
+			value := argument.evalWithRegex(call, groups)
 			if !value.known {
 				return val{}
 			}
 			values = append(values, value)
 		}
-		return evaluateValueFunction(x.op, values)
+		return evaluateValueFunctionWithRegex(x.op, values, groups)
 	}
 	if x.args != nil {
 		return call(x.op, x.args)
 	}
-	a := x.left.eval(call).numericOperand()
+	a := x.left.evalWithRegex(call, groups).numericOperand()
 	if x.op == "neg" {
 		if !a.known || a.str || a.vector {
 			return val{}
@@ -320,7 +329,7 @@ func (x *expr) eval(call func(string, []string) val) val {
 			return num(1)
 		}
 	}
-	b := x.right.eval(call).numericOperand()
+	b := x.right.evalWithRegex(call, groups).numericOperand()
 	if b.known && !b.str && !b.vector {
 		if x.op == "and" && b.n == 0 {
 			return num(0)
@@ -348,8 +357,21 @@ func (x *expr) eval(call func(string, []string) val) val {
 		}
 		return val{}
 	}
-	if (x.op == "=" || x.op == "<>") && a.integer && b.integer {
-		return boolean((a.u == b.u) == (x.op == "="))
+	if a.integer && b.integer {
+		switch x.op {
+		case "=":
+			return boolean(a.u == b.u)
+		case "<>":
+			return boolean(a.u != b.u)
+		case "<":
+			return boolean(a.u < b.u)
+		case ">":
+			return boolean(a.u > b.u)
+		case "<=":
+			return boolean(a.u <= b.u)
+		case ">=":
+			return boolean(a.u >= b.u)
+		}
 	}
 	switch x.op {
 	case "+":

@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	pathpkg "path"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -60,6 +62,10 @@ func (c *Config) secretFile(path string) (string, error) {
 	return strings.TrimRight(string(body), "\r\n"), nil
 }
 func (c *configPass) resolveSecrets(h *Host, inspect bool) error {
+	return c.resolveSecretsScoped(h, inspect, true, true)
+}
+
+func (c *configPass) resolveSecretsScoped(h *Host, inspect, injectGlobals, injectHost bool) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
@@ -77,28 +83,43 @@ func (c *configPass) resolveSecrets(h *Host, inspect bool) error {
 		ref  SecretReference
 		host bool
 	}
-	references := make(map[string]scopedReference)
-	for key, reference := range c.SecretMacros {
-		macro := key
-		hostMacro, specific := strings.CutPrefix(key, h.Name+"/")
-		if specific {
-			macro = hostMacro
-		} else if !strings.HasPrefix(key, "{$") {
+	globalRefs := make(map[string]SecretReference)
+	hostRefs := make(map[string]SecretReference)
+	for _, key := range slices.Sorted(maps.Keys(c.SecretMacros)) {
+		reference := c.SecretMacros[key]
+		if strings.HasPrefix(key, "{$") {
+			macro, err := canonicalMacroKey(key)
+			if err != nil {
+				return err
+			}
+			if previous, exists := globalRefs[macro]; exists && previous != reference {
+				return fmt.Errorf("conflicting secret references for macro %s", macro)
+			}
+			globalRefs[macro] = reference
 			continue
 		}
-		macro, err := canonicalMacroKey(macro)
+		hostPart, macroPart, hasSlash := strings.Cut(key, "/")
+		if !hasSlash || hostPart == "" || !strings.HasPrefix(macroPart, "{$") {
+			return fmt.Errorf("invalid secret_macros key %q", key)
+		}
+		macro, err := canonicalMacroKey(macroPart)
 		if err != nil {
 			return err
 		}
-		if previous, exists := references[macro]; exists {
-			if previous.host == specific && previous.ref != reference {
-				return fmt.Errorf("conflicting secret references for macro %s", macro)
-			}
-			if previous.host {
-				continue
-			}
+		if hostPart != h.Name {
+			continue
 		}
-		references[macro] = scopedReference{ref: reference, host: specific}
+		if previous, exists := hostRefs[macro]; exists && previous != reference {
+			return fmt.Errorf("conflicting secret references for macro %s", macro)
+		}
+		hostRefs[macro] = reference
+	}
+	references := make(map[string]scopedReference, len(globalRefs)+len(hostRefs))
+	for macro, ref := range globalRefs {
+		references[macro] = scopedReference{ref: ref, host: false}
+	}
+	for macro, ref := range hostRefs {
+		references[macro] = scopedReference{ref: ref, host: true}
 	}
 	if len(references) != 0 {
 		var err error
@@ -108,6 +129,9 @@ func (c *configPass) resolveSecrets(h *Host, inspect bool) error {
 		}
 	}
 	for macro, reference := range references {
+		if reference.host && !injectHost || !reference.host && !injectGlobals {
+			continue
+		}
 		if _, ok := h.Macros[macro]; !ok {
 			h.Macros[macro] = secretMarker + "text"
 			if h.MacroPriority != nil && !reference.host {
@@ -120,6 +144,11 @@ func (c *configPass) resolveSecrets(h *Host, inspect bool) error {
 	}
 	for key, value := range h.Macros {
 		scoped, explicit := references[key]
+		if explicit && !strings.HasPrefix(value, secretMarker) {
+			if scoped.host && !injectHost || !scoped.host && !injectGlobals {
+				explicit = false
+			}
+		}
 		reference := scoped.ref
 		if inspect && (explicit || strings.HasPrefix(value, secretMarker) || SensitiveMacroName(key)) {
 			h.Macros[key] = "<redacted>"

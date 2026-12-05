@@ -65,11 +65,12 @@ func (ids *inputIDs) UnmarshalJSON(raw []byte) error {
 // ComputationBatch belongs to the domain's single computation worker. It
 // stages a queue prefix, with no writes visible until the full commit succeeds.
 type ComputationBatch struct {
-	Inputs     []Input
-	store      *Store
-	generation uint64
-	tx         transaction
-	bytes      int
+	Inputs       []Input
+	store        *Store
+	generation   uint64
+	tx           transaction
+	stagedByItem map[int64][]int
+	bytes        int
 }
 
 func (s *Store) BeginComputation(ctx context.Context) (*ComputationBatch, error) {
@@ -116,7 +117,16 @@ func (b *ComputationBatch) Stage(ctx context.Context, in *Input, result Result) 
 		return false, err
 	}
 	b.tx.Consume = append(b.tx.Consume, t.Consume...)
-	b.tx.History = append(b.tx.History, t.History...)
+	if len(t.History) > 0 {
+		baseIdx := len(b.tx.History)
+		b.tx.History = append(b.tx.History, t.History...)
+		if b.stagedByItem == nil {
+			b.stagedByItem = make(map[int64][]int)
+		}
+		for i, sample := range t.History {
+			b.stagedByItem[sample.ItemID] = append(b.stagedByItem[sample.ItemID], baseIdx+i)
+		}
+	}
 	b.tx.Outputs = append(b.tx.Outputs, t.Outputs...)
 	maps.Copy(b.tx.State, t.State)
 	b.bytes += bytes
@@ -187,27 +197,61 @@ func (b *ComputationBatch) StateValues(ctx context.Context, keys, values []strin
 }
 
 func (b *ComputationBatch) HasHistoryInPeriod(ctx context.Context, item, since, end, ns int64) (bool, error) {
-	for _, sample := range b.tx.History {
-		if sample.ItemID == item && sample.InPeriod(since, end, ns) {
+	for _, idx := range b.stagedByItem[item] {
+		if b.tx.History[idx].InPeriod(since, end, ns) {
 			return true, nil
 		}
 	}
 	return b.store.HasHistoryInPeriod(ctx, item, since, end, ns)
 }
 func (b *ComputationBatch) HistoryAt(ctx context.Context, item, since, until, ns int64, limit int) ([]Sample, error) {
-	base, err := b.store.HistoryAt(ctx, item, since, until, ns, limit)
-	if err != nil || limit == 0 {
-		return base, err
+	if limit == 0 {
+		return b.store.HistoryAt(ctx, item, since, until, ns, 0)
 	}
-	var pending []Sample
-	for i := len(b.tx.History) - 1; i >= 0; i-- {
-		v := b.tx.History[i]
-		if v.ItemID == item && v.Clock >= since && (v.Clock < until || v.Clock == until && v.NS <= ns) {
+	indices := b.stagedByItem[item]
+	if len(indices) == 0 {
+		return b.store.HistoryAt(ctx, item, since, until, ns, limit)
+	}
+	pending := make([]Sample, 0, len(indices))
+	for i := len(indices) - 1; i >= 0; i-- {
+		v := b.tx.History[indices[i]]
+		if v.Clock >= since && (v.Clock < until || v.Clock == until && v.NS <= ns) {
 			pending = append(pending, v)
 		}
 	}
 	if len(pending) == 0 {
-		return base, nil
+		return b.store.HistoryAt(ctx, item, since, until, ns, limit)
+	}
+	if limit > 0 && len(pending) >= limit {
+		sort.SliceStable(pending, func(i, j int) bool {
+			if pending[i].Clock == pending[j].Clock {
+				return pending[i].NS > pending[j].NS
+			}
+			return pending[i].Clock > pending[j].Clock
+		})
+		cutoff := pending[limit-1]
+		s := b.store
+		s.mu.Lock()
+		err := s.readyRead(ctx)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		indexed := s.data.History[item]
+		end := sort.Search(len(indexed), func(i int) bool { return indexed[i].Clock > until || indexed[i].Clock == until && indexed[i].NS > ns })
+		satisfied := end == 0
+		if !satisfied {
+			newest := indexed[end-1]
+			satisfied = newest.Clock < since || newest.Clock < cutoff.Clock || newest.Clock == cutoff.Clock && newest.NS <= cutoff.NS
+		}
+		s.mu.Unlock()
+		if satisfied {
+			return pending[:limit], nil
+		}
+	}
+	base, err := b.store.HistoryAt(ctx, item, since, until, ns, limit)
+	if err != nil {
+		return base, err
 	}
 	// Stable sorting preserves later arrival first for equal timestamps.
 	rows := append(pending, base...)
@@ -229,7 +273,7 @@ func (b *ComputationBatch) TriggerStates(ctx context.Context, snap *config.Snaps
 		return nil, err
 	}
 	for key, value := range b.tx.State {
-		if strings.HasPrefix(key, "trigger:") {
+		if strings.HasPrefix(key, "trigger:") && !strings.HasPrefix(key, "trigger:retired:") {
 			if value == nil {
 				delete(states, key)
 			} else {

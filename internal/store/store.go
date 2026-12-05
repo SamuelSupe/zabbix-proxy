@@ -93,6 +93,8 @@ type Store struct {
 	agentMu                            sync.Mutex
 	agentQueue                         []*agentAdmission
 	agentWriting                       bool
+	agentClosed                        bool
+	agentDone                          chan struct{}
 	inboxChanged                       chan struct{}
 	deliveryChanged                    map[string]chan struct{}
 	online                             bool
@@ -121,10 +123,11 @@ type Store struct {
 	closeDone                 chan struct{}
 	readerMu                  sync.Mutex
 	readerOrder               list.List
-	readerFiles               map[string]*list.Element
+	readerFiles               map[readerKey]*list.Element
 	lock                      *os.File
 	checkpointMissing         bool
 	fault                     error
+	closing                   bool
 	closed                    bool
 	data                      diskState
 	inboxOrder                []int64
@@ -142,6 +145,12 @@ type Store struct {
 	snmpReceipts              map[string]int64
 	trendKeys                 map[int64][]trendKey
 	nonTrendState             map[string]struct{}
+	calcSchedules             map[int64]calcScheduleEntry
+	calcQueued                map[int64]struct{}
+	hostObjectSchedules       map[string]hostObjectScheduleEntry
+	hostObjectQueued          map[string]struct{}
+	triggerKeys               map[string]struct{}
+	retentionCache            *cachedRetention
 	activeSnapshot            *config.Snapshot
 	identityGeneration        uint64
 	computationGeneration     uint64
@@ -309,6 +318,15 @@ func openState(path string, max int, replica *ReplicaOptions, migration bool) (*
 	for _, rev := range s.inboxRevisions {
 		s.queuedRevisions[rev]++
 	}
+	// Compute the cold-copy seed digest before startup upgrades rewrite local
+	// checkpoint or channel WAL files with node-local nonces or chunk layouts.
+	var initialSeed string
+	if replica != nil && s.data.Replica == nil {
+		if initialSeed, err = s.seedDigest(); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("replica seed: %w", err)
+		}
+	}
 	// Publish the reader barrier before accepting data under new durable semantics.
 	// Older binaries must not ignore channel references or versioned computation state.
 	if !migration && (s.data.Version < checkpointVersion || s.checkpointMissing) {
@@ -318,12 +336,14 @@ func openState(path string, max int, replica *ReplicaOptions, migration bool) (*
 			return nil, fmt.Errorf("WAL upgrade: %w", err)
 		}
 	}
-	if err = s.migrateOutputs(); err != nil {
-		s.Close()
-		return nil, fmt.Errorf("outbox migration: %w", err)
+	if !migration {
+		if err = s.migrateOutputs(); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("outbox migration: %w", err)
+		}
 	}
 	if replica != nil {
-		if err = s.openReplica(); err != nil {
+		if err = s.openReplica(initialSeed); err != nil {
 			s.Close()
 			return nil, err
 		}
@@ -341,6 +361,15 @@ func openState(path string, max int, replica *ReplicaOptions, migration bool) (*
 func (s *Store) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+		return
+	}
+	// Reject new work immediately so continuous writers cannot starve shutdown.
+	s.closing = true
 	for s.checkpointDone != nil || s.replicaSending != nil || s.replicaMaintenance != nil {
 		done := s.replicaSending
 		if done == nil {
@@ -363,8 +392,15 @@ func (s *Store) Close() {
 	s.closed = true
 	s.closeDone = make(chan struct{})
 	defer close(s.closeDone)
+	s.agentMu.Lock()
+	s.agentClosed = true
+	agentDone := s.agentDone
+	s.agentMu.Unlock()
 	epoch := s.advanceReaderEpoch()
 	s.mu.Unlock()
+	if agentDone != nil {
+		<-agentDone
+	}
 	s.waitReaders(epoch)
 	s.mu.Lock()
 	for entry := s.readerOrder.Front(); entry != nil; entry = entry.Next() {
@@ -405,7 +441,7 @@ func (s *Store) readyRead(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.closed {
+	if s.closed || s.closing {
 		return os.ErrClosed
 	}
 	if s.fault != nil {
@@ -445,6 +481,8 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	if t.Snapshot != nil {
 		d.Snapshots[t.Snapshot.Revision] = t.snapshotRaw
 		s.activeSnapshot = t.Snapshot
+		s.retentionCache = nil
+		s.availabilityVersion++
 		previous := d.Revision
 		d.Revision = t.Snapshot.Revision
 		s.evictAdmission(previous)
@@ -504,7 +542,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 		d.AgentReceipts[receipt.Session] = ids
 		if receipt.Observed != 0 {
-			d.State[agentReceiptLastSeen+receipt.Session] = strconv.FormatInt(receipt.Observed, 10)
+			key := agentReceiptLastSeen + receipt.Session
+			val := strconv.FormatInt(receipt.Observed, 10)
+			s.indexState(key, d.State[key], &val, false)
+			d.State[key] = val
 		}
 		if !exists {
 			s.trackAgentSession(receipt.Session, true)
@@ -541,6 +582,19 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		if len(d.Inbox) == 0 {
 			s.inputCache = nil
 			s.inputRecord = recordRef{}
+			s.inboxOrder = nil
+			s.inboxHead = 0
+		} else {
+			for s.inboxHead < len(s.inboxOrder) {
+				if _, ok := d.Inbox[s.inboxOrder[s.inboxHead]]; ok {
+					break
+				}
+				s.inboxHead++
+			}
+			if s.inboxHead >= 4096 && s.inboxHead*2 >= len(s.inboxOrder) {
+				s.inboxOrder = append([]int64(nil), s.inboxOrder[s.inboxHead:]...)
+				s.inboxHead = 0
+			}
 		}
 	}
 	if !t.HistoryCopy {
@@ -577,9 +631,10 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 	}
 	for id, ref := range t.Relocations {
-		v := d.Outbox[id]
-		v.Ref = ref
-		d.Outbox[id] = v
+		if v, ok := d.Outbox[id]; ok {
+			v.Ref = ref
+			d.Outbox[id] = v
+		}
 	}
 	if t.Maintenance {
 		s.trimTrendPrefixes(t.State)
@@ -626,6 +681,7 @@ func (s *Store) apply(t transaction, ref recordRef) {
 		}
 		return change
 	}
+	var deliveredMask uint8
 	for _, u := range t.Updates {
 		v, ok := d.Outbox[u.ID]
 		if !ok {
@@ -644,6 +700,9 @@ func (s *Store) apply(t transaction, ref recordRef) {
 				q.pending--
 				if !q.removeBlocked(v.Stream, u.ID) {
 					q.stale++
+				}
+				if idx := categoryIndex(v.Category); idx >= 0 {
+					deliveredMask |= 1 << uint(idx)
 				}
 			}
 			delete(d.Outbox, u.ID)
@@ -684,6 +743,13 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	}
 	for q, change := range membership {
 		s.updateOutputIndex(q, change)
+	}
+	if deliveredMask != 0 {
+		for idx, cat := range outputCategories {
+			if deliveredMask&(1<<uint(idx)) != 0 {
+				s.compactOutputIndex(s.outboxOrder[cat])
+			}
+		}
 	}
 	for id, cutoff := range t.Prune {
 		rows := d.History[id]

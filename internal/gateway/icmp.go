@@ -28,7 +28,7 @@ func probeICMP(ctx context.Context, address string) (pingResult, error) {
 	// Bound DNS and the entire three-packet probe even when the process stalls.
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ping", "-n", "-q", "-c", "3", "-i", "1", "-s", "56", "-W", "1", "--", target)
+	cmd, noReplyExit := pingCommand(ctx, target)
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	output, err := cmd.Output()
 	if ctx.Err() != nil {
@@ -42,7 +42,7 @@ func probeICMP(ctx context.Context, address string) (pingResult, error) {
 		if reason := strings.TrimSpace(string(exit.Stderr)); reason != "" {
 			return pingResult{}, fmt.Errorf("ICMP probe failed: %s", reason)
 		}
-		if exit.ExitCode() != 1 {
+		if !noReplyExit(exit.ExitCode()) {
 			return pingResult{}, fmt.Errorf("ICMP probe failed: %w", err)
 		}
 	}
@@ -61,7 +61,7 @@ func parsePingSummary(output string) (pingResult, error) {
 			}
 		}
 		kind, times, measured := strings.Cut(line, " = ")
-		if measured && (kind == "rtt min/avg/max/mdev" || kind == "round-trip min/avg/max" || kind == "round-trip min/avg/max/stddev") {
+		if measured && (kind == "rtt min/avg/max/mdev" || kind == "round-trip min/avg/max" || kind == "round-trip min/avg/max/stddev" || kind == "round-trip min/avg/max/std-dev") {
 			values := strings.Split(times, "/")
 			if len(values) == 3 || len(values) == 4 {
 				ms, err := strconv.ParseFloat(values[1], 64)

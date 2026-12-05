@@ -82,11 +82,37 @@ func (s *Store) PollAvailability(ctx context.Context, revision int64) (map[strin
 	return maps.Clone(result), err
 }
 
+// PollAvailabilityIfChanged returns an updated scheduling view only when the
+// revision or scheduling-relevant availability state has changed since version.
+func (s *Store) PollAvailabilityIfChanged(ctx context.Context, revision int64, seenVersion uint64) (map[string]PassiveAvailability, uint64, bool, error) {
+	s.mu.Lock()
+	if err := s.readyRead(ctx); err != nil {
+		s.mu.Unlock()
+		return nil, seenVersion, false, err
+	}
+	if revision == 0 {
+		revision = s.data.Revision
+	}
+	if seenVersion != 0 && seenVersion == s.availabilityVersion+1 {
+		if _, ok := s.data.Snapshots[revision]; ok {
+			s.mu.Unlock()
+			return nil, seenVersion, false, nil
+		}
+	}
+	result, err := s.pollAvailability(ctx, revision)
+	version := s.availabilityVersion + 1
+	s.mu.Unlock()
+	if err != nil {
+		return nil, seenVersion, false, err
+	}
+	return maps.Clone(result), version, true, nil
+}
+
 func (s *Store) pollAvailability(ctx context.Context, revision int64) (map[string]PassiveAvailability, error) {
 	if err := s.readyRead(ctx); err != nil {
 		return nil, err
 	}
-	view, err := s.admission(revision)
+	view, err := s.admissionReadOnly(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
@@ -125,20 +151,36 @@ func (s *Store) AcceptPassive(ctx context.Context, snap *config.Snapshot, host s
 	return s.accept(ctx, snap, host, "", values, nil, "", &passiveObservation{item: item, reachable: reachable, clock: clock}, false)
 }
 func (s *Store) observePassive(t *transaction, h config.Host, a config.AgentInterface, epoch int64, policy config.AgentAvailability, o passiveObservation) error {
-	state, err := s.passiveState(h, a, epoch)
+	return s.observePassiveKey(t, h, a, epoch, passiveKey(h, a, epoch), policy, o)
+}
+
+func (s *Store) observePassiveKey(t *transaction, h config.Host, a config.AgentInterface, epoch int64, key string, policy config.AgentAvailability, o passiveObservation) error {
+	if key == "" {
+		key = passiveKey(h, a, epoch)
+	}
+	prev := PassiveAvailability{Available: 2}
+	raw := s.data.State[key]
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+			return fmt.Errorf("invalid passive Agent state: %w", err)
+		}
+	}
+	next, err := availabilityAfter(prev, policy, o)
 	if err != nil {
 		return err
 	}
-	state, err = availabilityAfter(state, policy, o)
-	if err != nil {
-		return err
+	if raw != "" && next == prev {
+		return nil
 	}
-	encoded, err := json.Marshal(state)
+	encoded, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
 	v := string(encoded)
-	t.State[passiveKey(h, a, epoch)] = &v
+	if t.State == nil {
+		t.State = make(map[string]*string, 1)
+	}
+	t.State[key] = &v
 	return nil
 }
 

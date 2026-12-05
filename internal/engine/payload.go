@@ -16,11 +16,16 @@ import (
 type parsedPayload struct {
 	raw                  string
 	jsonReady, walkReady bool
-	root                 any
+	doc                  *jsonDoc
 	jsonErr, walkErr     error
 	walk                 []snmp.WalkValue
 	byOID                map[string]int
 	lines                []prometheusLine
+	promIndexed          bool
+	promMetaAfterMetric  bool
+	linesByName          map[string][]int
+	promComments         []int
+	promMeta             map[string][2]string
 	series               map[int]cachedSeries
 }
 
@@ -29,13 +34,13 @@ func (p *parsedPayload) jsonPath(path string) (string, error) {
 		return "", fmt.Errorf("JSONPath must start with $")
 	}
 	if !p.jsonReady {
-		p.root, p.jsonErr = decodeJSON(p.raw)
+		p.doc, p.jsonErr = parseJSONDoc(p.raw)
 		p.jsonReady = true
 	}
 	if p.jsonErr != nil {
 		return "", p.jsonErr
 	}
-	return selectedJSONText(p.root, path)
+	return selectedJSONDocText(p.doc, path)
 }
 
 func (p *parsedPayload) walkValue(kind string, params []string) (string, error) {

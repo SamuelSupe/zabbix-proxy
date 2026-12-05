@@ -13,6 +13,7 @@ type previewRedactor struct {
 	merged        *config.Config
 	initialized   bool
 	masks         map[objectKey]map[string]bool
+	redactedHosts map[string]bool
 	scrub         func(string) string
 }
 
@@ -27,6 +28,7 @@ func (r *previewRedactor) initialize() {
 	r.initialized = true
 	values := map[string]bool{}
 	r.masks = map[objectKey]map[string]bool{}
+	r.redactedHosts = map[string]bool{}
 	mask := func(key objectKey, field string) {
 		if r.masks[key] == nil {
 			r.masks[key] = map[string]bool{}
@@ -40,6 +42,9 @@ func (r *previewRedactor) initialize() {
 		for _, origin := range s.Origins {
 			for _, field := range origin.RedactedFields {
 				mask(objectKey{origin.Kind, origin.Host, origin.Key}, field)
+				if origin.Kind == "host" && field == "host" {
+					r.redactedHosts[origin.Host] = true
+				}
 				if origin.Kind == "agent_interface" {
 					mask(objectKey{"host", origin.Host, origin.Host}, "agent_interfaces")
 				}
@@ -70,22 +75,8 @@ func (r *previewRedactor) initialize() {
 		}
 	}
 	if c := r.merged; c != nil {
-		for _, value := range c.ResolvedSecrets {
+		for _, value := range collectConfigSecrets(c, false) {
 			values[value] = true
-		}
-		addMacros := func(macros map[string]string) {
-			for key, value := range macros {
-				if config.SensitiveMacroName(key) {
-					values[value] = true
-				}
-			}
-		}
-		addMacros(c.Macros)
-		for _, h := range c.Hosts {
-			addMacros(h.Macros)
-		}
-		for _, t := range c.Templates {
-			addMacros(t.Macros)
 		}
 	}
 	delete(values, "")
@@ -95,6 +86,9 @@ func (r *previewRedactor) initialize() {
 }
 
 func (r *previewRedactor) change(change *Change, old, next objectKey) {
+	if r == nil {
+		return
+	}
 	r.initialize()
 	for i := range change.Fields {
 		f := &change.Fields[i]
@@ -105,14 +99,26 @@ func (r *previewRedactor) change(change *Change, old, next objectKey) {
 			if f.After != nil {
 				f.After = "<redacted>"
 			}
-		} else if r.scrub != nil {
-			f.Before = scrubPreviewValue(f.Before, r.scrub)
-			f.After = scrubPreviewValue(f.After, r.scrub)
+		} else {
+			if f.Field == "previous_host" {
+				if s, ok := f.Before.(string); ok && r.redactedHosts[s] {
+					f.Before = "<redacted>"
+				}
+				if s, ok := f.After.(string); ok && r.redactedHosts[s] {
+					f.After = "<redacted>"
+				}
+			}
+			if r.scrub != nil {
+				f.Before = scrubPreviewValue(f.Before, r.scrub)
+				f.After = scrubPreviewValue(f.After, r.scrub)
+			}
 		}
 	}
-	if r.masks[old]["host"] || r.masks[next]["host"] {
+	if r.masks[old]["host"] || r.masks[next]["host"] || r.redactedHosts[old.host] || r.redactedHosts[next.host] {
 		change.Host = "<redacted>"
-		change.Object = "<redacted>"
+		if change.Kind == "host" || r.masks[old]["host"] || r.masks[next]["host"] {
+			change.Object = "<redacted>"
+		}
 	}
 	if r.scrub != nil {
 		change.Host = r.scrub(change.Host)
@@ -122,7 +128,7 @@ func (r *previewRedactor) change(change *Change, old, next objectKey) {
 
 func (r *previewRedactor) review(p *Preview) {
 	r.initialize()
-	if r.scrub == nil {
+	if r.scrub == nil && len(r.redactedHosts) == 0 {
 		return
 	}
 	p.Report.Objects = slices.Clone(p.Report.Objects)
@@ -130,9 +136,38 @@ func (r *previewRedactor) review(p *Preview) {
 		o := &p.Report.Objects[i]
 		o.Fields = slices.Clone(o.Fields)
 		o.Effective = maps.Clone(o.Effective)
+		if r.redactedHosts[o.Host] {
+			if o.Kind == "host" {
+				o.Name = "<redacted>"
+			}
+			o.Host = "<redacted>"
+		}
+	}
+	p.Report.Diagnostics = slices.Clone(p.Report.Diagnostics)
+	var hostScrub func(string) string
+	if len(r.redactedHosts) > 0 {
+		hostScrub = secretReplacer(slices.Collect(maps.Keys(r.redactedHosts)))
+	}
+	for i := range p.Report.Diagnostics {
+		d := &p.Report.Diagnostics[i]
+		if r.redactedHosts[d.Host] {
+			d.Host = "<redacted>"
+		}
+		if hostScrub != nil {
+			d.Object = hostScrub(d.Object)
+			d.Message = hostScrub(d.Message)
+		}
+	}
+	for i := range p.DiscoveryChanges {
+		d := &p.DiscoveryChanges[i]
+		if r.redactedHosts[d.Host] {
+			d.Host = "<redacted>"
+		}
+	}
+	if r.scrub == nil {
+		return
 	}
 	scrubObjects(&p.Report, r.scrub)
-	p.Report.Diagnostics = slices.Clone(p.Report.Diagnostics)
 	for i := range p.Report.Diagnostics {
 		d := &p.Report.Diagnostics[i]
 		d.Host, d.Object, d.Message = r.scrub(d.Host), r.scrub(d.Object), r.scrub(d.Message)

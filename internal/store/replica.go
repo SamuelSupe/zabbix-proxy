@@ -85,7 +85,7 @@ func (s *Store) checkReplicaManifest() error {
 	return nil
 }
 
-func (s *Store) openReplica() error {
+func (s *Store) openReplica(initialSeed string) error {
 	pendingPath := filepath.Join(s.dir, replicaPendingFile)
 	if f, err := os.Open(pendingPath); err == nil {
 		body, err := io.ReadAll(io.LimitReader(f, MaxReplicaRecord+1))
@@ -124,9 +124,13 @@ func (s *Store) openReplica() error {
 	if s.data.Replica != nil {
 		return nil
 	}
-	digest, err := s.seedDigest()
-	if err != nil {
-		return err
+	digest := initialSeed
+	if digest == "" {
+		var err error
+		digest, err = s.seedDigest()
+		if err != nil {
+			return err
+		}
 	}
 	s.data.Replica = &replicaHead{Digest: digest}
 	return s.checkpoint()
@@ -294,6 +298,17 @@ func (s *Store) encodeReplicaRecord(position replicaPosition, t transaction) (*r
 	if len(payload) > maxRecord-1024 {
 		return nil, ErrRecordTooLarge
 	}
+	// Replacing small inline payloads with WAL references can enlarge the core
+	// transaction; reject batches whose post-preparation core record would fail.
+	if len(t.Outputs) > 0 {
+		var encodedPayloadBytes int
+		for _, out := range t.Outputs {
+			encodedPayloadBytes += ((len(out.Payload) + 2) / 3) * 4
+		}
+		if coreEstimate := len(payload) - encodedPayloadBytes + len(t.Outputs)*240; coreEstimate > maxRecord-1024 {
+			return nil, ErrRecordTooLarge
+		}
+	}
 	body, err := json.Marshal(struct {
 		replicaPosition
 		Tx json.RawMessage
@@ -317,13 +332,22 @@ func (s *Store) encodeReplicaRecord(position replicaPosition, t transaction) (*r
 func (s *Store) ResumeReplication(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.replicaSending != nil {
-		return s.ready(ctx)
+	for s.replicaSending != nil {
+		done := s.replicaSending
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if s.fault != nil {
 		return s.fault
 	}
-	if s.closed {
+	if s.closed || s.closing {
 		return os.ErrClosed
 	}
 	if s.pendingReplica == nil {
@@ -435,7 +459,7 @@ func (s *Store) runReplicaMaintenance() {
 			var err error
 			moved, err = s.compactHistory(ctx)
 			if err != nil {
-				if s.fault == nil && !errors.Is(err, ErrRecordTooLarge) {
+				if s.fault == nil && !errors.Is(err, ErrRecordTooLarge) && !errors.Is(err, os.ErrClosed) {
 					s.readFailure(err)
 				}
 				return

@@ -39,6 +39,7 @@ type destination struct {
 const batchProbeRounds = 32
 
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+var gzipBuffers = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) }}
 
 func New(s *store.Store, c config.Dataway) *Sender {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -52,11 +53,29 @@ func New(s *store.Store, c config.Dataway) *Sender {
 // request retains its original destination and may still be acknowledged there.
 func (s *Sender) Configure(c config.Dataway) {
 	if previous := s.target.Load(); previous != nil && previous.Dataway == c {
-		return
+		if !previous.refreshTokenChanged() {
+			return
+		}
 	}
 	if previous := s.target.Swap(&destination{Dataway: c, changed: make(chan struct{})}); previous != nil {
 		close(previous.changed)
 	}
+}
+
+func (d *destination) refreshTokenChanged() bool {
+	d.tokenMu.Lock()
+	old := d.token
+	d.token = ""
+	d.tokenChecked = time.Time{}
+	d.tokenMu.Unlock()
+	if d.TokenFile == "" {
+		return false
+	}
+	fresh, err := ReadToken(d.TokenFile)
+	if err != nil {
+		return false
+	}
+	return fresh != old
 }
 
 func (s *Sender) Configuration() config.Dataway { return s.target.Load().Dataway }
@@ -209,13 +228,16 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 				continue
 			}
 			batch, code, retry, err := response.batch, response.status, response.retry, response.err
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				continue
+			}
 			if code == http.StatusUnauthorized || code == http.StatusForbidden {
 				current.invalidateToken()
 			}
 			reason := err.Error()
 			slog.Warn("DataWay delivery deferred", "category", category, "status", code, "error", reason)
 			if code == 400 || code == 413 || code == 422 {
-				rejected = rejected || code == 400 || code == 422
+				rejected = rejected || code == 400 || code == 422 || code == 413 && len(batch.IDs) == 1
 				if len(batch.IDs) > 1 {
 					if code == 413 && probe && len(batch.IDs) > maxBatch {
 						// Retry at the ceiling that passed the clean rounds.
@@ -335,7 +357,11 @@ func (s *Sender) Send(ctx context.Context, category string, payload []byte) (int
 }
 
 func gzipBody(payload []byte) (*bytes.Buffer, error) {
-	body := bytes.NewBuffer(make([]byte, 0, min(max(len(payload)/4, 4096), 2<<20)))
+	body := gzipBuffers.Get().(*bytes.Buffer)
+	body.Reset()
+	if want := min(max(len(payload)/4, 4096), 2<<20); body.Cap() < want {
+		body.Grow(want)
+	}
 	writer := gzipWriters.Get().(*gzip.Writer)
 	writer.Reset(body)
 	defer func() {
@@ -352,6 +378,28 @@ func gzipBody(payload []byte) (*bytes.Buffer, error) {
 	return body, nil
 }
 
+func releaseGzipBuffer(body *bytes.Buffer) {
+	if body != nil && body.Cap() <= 2<<20 {
+		body.Reset()
+		gzipBuffers.Put(body)
+	}
+}
+
+func sanitizeTransportError(err error, token string) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	msg := err.Error()
+	if token != "" {
+		msg = strings.ReplaceAll(msg, token, "[redacted]")
+		if escaped := url.QueryEscape(token); escaped != token {
+			msg = strings.ReplaceAll(msg, escaped, "[redacted]")
+		}
+	}
+	return msg
+}
+
 func (s *Sender) send(ctx context.Context, c config.Dataway, token, category string, payload []byte) (int, time.Duration, error) {
 	body, err := gzipBody(payload)
 	if err != nil {
@@ -360,30 +408,72 @@ func (s *Sender) send(ctx context.Context, c config.Dataway, token, category str
 	return s.sendCompressed(ctx, c, token, category, body)
 }
 
+type pooledBodyReader struct {
+	mu     sync.Mutex
+	reader *bytes.Reader
+	buf    *bytes.Buffer
+	closed bool
+}
+
+func (r *pooledBodyReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.reader == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return r.reader.Read(p)
+}
+
+func (r *pooledBodyReader) Close() error {
+	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
+		r.reader = nil
+		buf := r.buf
+		r.buf = nil
+		r.mu.Unlock()
+		releaseGzipBuffer(buf)
+		return nil
+	}
+	r.mu.Unlock()
+	return nil
+}
+
 func (s *Sender) sendCompressed(ctx context.Context, c config.Dataway, token, category string, body *bytes.Buffer) (int, time.Duration, error) {
 	if category != "metric" && category != "keyevent" && category != "logging" && category != "object" {
+		releaseGzipBuffer(body)
 		return 0, 0, fmt.Errorf("invalid category")
 	}
 	u, e := url.Parse(strings.TrimRight(c.URL, "/") + "/v1/write/" + category)
 	if e != nil {
+		releaseGzipBuffer(body)
 		return 0, 0, fmt.Errorf("invalid DataWay URL")
 	}
 	q := u.Query()
 	q.Set("token", token)
 	u.RawQuery = q.Encode()
-	req, e := http.NewRequestWithContext(ctx, "POST", u.String(), body)
+	bodyReader := &pooledBodyReader{reader: bytes.NewReader(body.Bytes()), buf: body}
+	req, e := http.NewRequestWithContext(ctx, "POST", u.String(), bodyReader)
 	if e != nil {
+		_ = bodyReader.Close()
 		return 0, 0, fmt.Errorf("invalid DataWay request")
 	}
+	req.ContentLength = int64(body.Len())
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("Content-Type", "application/protobuf; proto=com.guance.Point")
-	req.Header.Set("User-Agent", "zabbix-proxy/0.1-dev")
+	req.Header.Set("User-Agent", "zabbix-proxy/1.0")
 	resp, e := s.Client.Do(req)
 	if e != nil {
-		return 0, 0, fmt.Errorf("DataWay transport failure")
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+		return 0, 0, fmt.Errorf("DataWay transport failure: %s", sanitizeTransportError(e, token))
 	}
 	defer resp.Body.Close()
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
+	if e != nil && ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
 	if e != nil || len(b) > 65536 {
 		return resp.StatusCode, 0, fmt.Errorf("incomplete or oversized DataWay response")
 	}

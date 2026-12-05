@@ -19,14 +19,15 @@ zconfig *zconfig_new(uintptr_t server_keys) {
  return config;
 }
 int zconfig_key(zconfig*c,const char*id,const uchar*k,int n){
+ if(!c||!id||!k||n<0||(size_t)n>sizeof(((struct entry*)0)->key))return 0;
  struct entry *e=calloc(1,sizeof(*e));
  if(!e)return 0;
  e->id=strdup(id);
  if(!e->id){free(e);return 0;}
- memcpy(e->key,k,n);e->n=n;e->next=c->keys;c->keys=e;
+ memcpy(e->key,k,(size_t)n);e->n=n;e->next=c->keys;c->keys=e;
  return 1;
 }
-void zconfig_free(zconfig*c){struct entry *e=c->keys;while(e){struct entry*n=e->next;free(e->id);OPENSSL_cleanse(e->key,sizeof(e->key));free(e);e=n;}free(c);}
+void zconfig_free(zconfig*c){if(!c)return;struct entry *e=c->keys;while(e){struct entry*n=e->next;free(e->id);OPENSSL_cleanse(e->key,sizeof(e->key));free(e);e=n;}free(c);}
 extern unsigned int zlookup_psk(uintptr_t, char *, unsigned char *, unsigned int);
 static unsigned int server_psk(SSL *ssl, const char *id, unsigned char *key, unsigned int capacity) {
  zconfig *config = SSL_get_app_data(ssl);
@@ -43,7 +44,18 @@ static unsigned int server_psk(SSL *ssl, const char *id, unsigned char *key, uns
  return size;
 }
 static unsigned int client_psk(SSL*s,const char*hint,char*id,unsigned int maxid,unsigned char*key,unsigned int max){zconfig*c=SSL_get_app_data(s);if(!c)return 0;for(struct entry*e=c->keys;e;e=e->next)if(strcmp(c->client,e->id)==0&&strlen(e->id)<maxid&&strlen(e->id)<sizeof(c->identity)&&e->n<=max){strcpy(id,e->id);strcpy(c->identity,e->id);memcpy(key,e->key,e->n);return e->n;}return 0;}
-static void dn(X509_NAME*n,char*out,size_t max){BIO*b=BIO_new(BIO_s_mem());if(!b)return;X509_NAME_print_ex(b,n,0,XN_FLAG_RFC2253);int len=BIO_read(b,out,max-1);out[len>0?len:0]=0;BIO_free(b);}
+static int dn(X509_NAME*n,char*out,size_t max){
+ BIO*b=BIO_new(BIO_s_mem());
+ if(!b)return 0;
+ if(X509_NAME_print_ex(b,n,0,XN_FLAG_RFC2253)<0){BIO_free(b);return 0;}
+ size_t pending=BIO_ctrl_pending(b);
+ if(pending>=max){BIO_free(b);return 0;}
+ int len=pending?BIO_read(b,out,(int)pending):0;
+ if(len<0||(size_t)len>=max){BIO_free(b);return 0;}
+ out[len]=0;
+ BIO_free(b);
+ return 1;
+}
 zcontext *zcontext_new(int server,int psk,const char*ca,const char*crl,const char*cert,const char*key) {
  SSL_CTX *ctx=SSL_CTX_new(TLS_method());
  if(!ctx)return NULL;
@@ -122,7 +134,7 @@ int zhandshake_step(zconn*z,int*want){
  const char*pi=SSL_get_psk_identity(ssl);if(SSL_version(ssl)>=TLS1_3_VERSION&&SSL_session_reused(ssl)&&*c->identity)pi=c->identity;
  if(!server&&*c->client&&!pi)return -1;
  if(pi)snprintf(z->identity,sizeof(z->identity),"%s",pi);
- X509*peer=SSL_get1_peer_certificate(ssl);if(peer){if(SSL_get_verify_result(ssl)!=X509_V_OK){X509_free(peer);return -1;}dn(X509_get_subject_name(peer),z->subject,sizeof(z->subject));dn(X509_get_issuer_name(peer),z->issuer,sizeof(z->issuer));X509_free(peer);}else if(!pi)return -1;
+ X509*peer=SSL_get1_peer_certificate(ssl);if(peer){if(SSL_get_verify_result(ssl)!=X509_V_OK||!dn(X509_get_subject_name(peer),z->subject,sizeof(z->subject))||!dn(X509_get_issuer_name(peer),z->issuer,sizeof(z->issuer))){X509_free(peer);return -1;}X509_free(peer);}else if(!pi)return -1;
  return 1;
 }
 const char*zidentity(zconn*z){return z->identity;}const char*zissuer(zconn*z){return z->issuer;}const char*zsubject(zconn*z){return z->subject;}
@@ -162,6 +174,9 @@ size_t *zregex_at(zregex*pattern,const char*input,size_t size,size_t offset,int*
  pcre2_set_match_limit(ctx,1000000);
  pcre2_set_depth_limit(ctx,1000);
  int n=pcre2_match(code,(PCRE2_SPTR)(size?input:""),size,offset,0,match,ctx);
+ if(n==PCRE2_ERROR_JIT_STACKLIMIT){
+  n=pcre2_match(code,(PCRE2_SPTR)(size?input:""),size,offset,PCRE2_NO_JIT,match,ctx);
+ }
  if(n>0){
   size_t bytes=2*(size_t)n*sizeof(*out);
   out=malloc(bytes);
@@ -194,21 +209,26 @@ static duk_ret_t js_bridge(duk_context*ctx){
 }
 struct heap_budget {size_t used;int oom;};
 typedef union {size_t size;max_align_t align;} js_allocation;
+#define JS_HEAP_LIMIT (512u*1024u*1024u)
 static void *js_alloc(void*ud,duk_size_t size){
  struct heap_budget*b=ud;
  if(!size)return NULL;
- js_allocation*p=size<=512*1024*1024-b->used?malloc(size+sizeof(*p)):NULL;
+ if(size>JS_HEAP_LIMIT-sizeof(js_allocation)){b->oom=1;return NULL;}
+ size_t charged=size+sizeof(js_allocation);
+ js_allocation*p=charged<=JS_HEAP_LIMIT-b->used?malloc(charged):NULL;
  if(!p){b->oom=1;return NULL;}
- p->size=size;b->used+=size;return p+1;
+ p->size=charged;b->used+=charged;return p+1;
 }
 static void js_free(void*ud,void*ptr){if(!ptr)return;struct heap_budget*b=ud;js_allocation*p=((js_allocation*)ptr)-1;b->used-=p->size;free(p);}
 static void *js_realloc(void*ud,void*ptr,duk_size_t size){
  if(!ptr)return js_alloc(ud,size);
  if(!size){js_free(ud,ptr);return NULL;}
  struct heap_budget*b=ud;js_allocation*p=((js_allocation*)ptr)-1;size_t old=p->size;
- p=size<=512*1024*1024-(b->used-old)?realloc(p,size+sizeof(*p)):NULL;
+ if(size>JS_HEAP_LIMIT-sizeof(js_allocation)){b->oom=1;return NULL;}
+ size_t charged=size+sizeof(js_allocation);
+ p=charged<=JS_HEAP_LIMIT-(b->used-old)?realloc(p,charged):NULL;
  if(!p){b->oom=1;return NULL;}
- p->size=size;b->used=b->used-old+size;return p+1;
+ p->size=charged;b->used=b->used-old+charged;return p+1;
 }
 static void js_fatal(void *ud,const char *message){
  static const char diagnostic[]="fatal Duktape worker error\n";
@@ -245,7 +265,7 @@ int zjs_forget(zjsengine*e,const char*key,int scope){
  struct js_key request={key,scope};
  return duk_safe_call(e->ctx,js_forget,&request,0,0)==DUK_EXEC_SUCCESS;
 }
-struct js_invocation {const char *key,*code,*value,*prelude;int *execution,*discard;char **error;char *result;};
+struct js_invocation {const char *key,*code,*value,*prelude;size_t code_len,value_len,*result_len;int *execution,*discard;char **error;char *result;};
 static duk_ret_t js_init_scope(duk_context*ctx,void*prelude){
  duk_push_c_function(ctx,js_bridge,1);duk_put_global_string(ctx,"__zbx_call");
  duk_eval_string(ctx,(const char *)prelude);
@@ -256,14 +276,30 @@ static duk_ret_t js_invoke(duk_context*ctx,void*user){
  duk_push_global_stash(ctx);
  if(!duk_get_prop_string(ctx,-1,"bytecode")){
   duk_pop(ctx);
-  duk_push_sprintf(ctx,"function(value){%s\n}",req->code);
+  duk_push_lstring(ctx,"function(value){",16);
+  duk_push_lstring(ctx,req->code_len?req->code:"",req->code_len);
+  duk_push_lstring(ctx,"\n}",2);
+  duk_concat(ctx,3);
   duk_push_string(ctx,"script");
   if(duk_pcompile(ctx,DUK_COMPILE_FUNCTION))return duk_throw(ctx);
   duk_dump_function(ctx);duk_dup(ctx,-1);duk_put_prop_string(ctx,-3,"bytecode");
  }
- duk_remove(ctx,-2);duk_load_function(ctx);duk_push_string(ctx,req->value);
+ duk_remove(ctx,-2);duk_load_function(ctx);
+ duk_push_lstring(ctx,req->value_len?req->value:"",req->value_len);
  *req->execution=2;
  duk_call(ctx,1);
+ if(duk_is_null(ctx,-1)){
+  *req->discard=1;
+  *req->execution=1;
+  return 0;
+ }
+ if(duk_is_undefined(ctx,-1)){
+  *req->execution=1;
+  *req->error=strdup("script returned undefined");
+  return 0;
+ }
+ // Coerce inside duk_safe_call so ToString exceptions fail execution.
+ duk_to_lstring(ctx,-1,NULL);
  *req->execution=1;
  return 1;
 }
@@ -284,15 +320,30 @@ static duk_ret_t js_eval_scope(duk_context*ctx,void*user){
   duk_dup(ctx,-1);duk_put_prop_string(ctx,-3,req->key);
  }
  if(duk_safe_call(scope,js_invoke,req,0,1)!=DUK_EXEC_SUCCESS)*req->error=strdup(duk_safe_to_string(scope,-1));
- else if(duk_is_null(scope,-1))*req->discard=1;
- else if(duk_is_undefined(scope,-1))*req->error=strdup("script returned undefined");
- else req->result=strdup(duk_safe_to_string(scope,-1));
+ else if(!*req->discard&&!*req->error){
+  duk_size_t len=0;
+  const char *s=duk_get_lstring(scope,-1,&len);
+  if(s){
+   if(len>(duk_size_t)(32u*1024u*1024u)){
+    *req->error=strdup("JavaScript result exceeds 32 MiB");
+   }else{
+    char *copy=malloc(len+1);
+    if(copy){
+     memcpy(copy,s,len);
+     copy[len]=0;
+     req->result=copy;
+     *req->result_len=len;
+    }
+   }
+  }
+ }
  cleanup:
  duk_set_top(scope,0);
  return 0;
 }
-char*zjs_eval(zjsengine*e,const char*key,const char*code,const char*value,int*discard,int*execution,char**err){
- struct js_invocation req={key,code,value,e->prelude,execution,discard,err,NULL};
+char*zjs_eval(zjsengine*e,const char*key,const char*code,size_t code_len,const char*value,size_t value_len,size_t*result_len,int*discard,int*execution,char**err){
+ *result_len=0;
+ struct js_invocation req={key,code,value,e->prelude,code_len,value_len,result_len,execution,discard,err,NULL};
  if(duk_safe_call(e->ctx,js_eval_scope,&req,0,1)!=DUK_EXEC_SUCCESS){
   const char *msg=duk_get_string(e->ctx,-1);
   *err=strdup(msg?msg:"JavaScript execution failed or out of memory");

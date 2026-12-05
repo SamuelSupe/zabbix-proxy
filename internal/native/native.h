@@ -31,7 +31,7 @@ typedef struct zjsengine zjsengine;
 zjsengine*zjs_new(const char*,char**);
 size_t zjs_heap_used(zjsengine*);int zjs_heap_oom(zjsengine*);
 void zjs_free(zjsengine*);int zjs_forget(zjsengine*,const char*,int);
-char*zjs_eval(zjsengine*,const char*,const char*,const char*,int*,int*,char**);
+char*zjs_eval(zjsengine*,const char*,const char*,size_t,const char*,size_t,size_t*,int*,int*,char**);
 typedef struct { char *json, *text; size_t text_size; } zjs_reply;
 typedef struct zhttp zhttp;
 typedef struct zhttp_share zhttp_share;

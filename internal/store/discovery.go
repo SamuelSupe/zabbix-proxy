@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -341,9 +342,9 @@ func sameDiscoveryDefinition[T any](a, b T) bool {
 		return true
 	}
 	// Equivalent persisted definitions may differ only in omitted empty fields.
-	before, _ := json.Marshal(a)
-	after, _ := json.Marshal(b)
-	return string(before) == string(after)
+	before, errA := json.Marshal(a)
+	after, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(before, after)
 }
 
 const discoveryLastCheckPrefix = "lld:lastcheck:"

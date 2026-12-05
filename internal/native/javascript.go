@@ -56,7 +56,7 @@ func allowedScriptHTTP(target, provisioned string) bool {
 		return false
 	}
 	for raw := range strings.SplitSeq(provisioned, ",") {
-		if strings.TrimRight(strings.TrimSpace(raw), "/") == origin {
+		if allowed, ok := scriptHTTPOrigin(strings.TrimRight(strings.TrimSpace(raw), "/")); ok && allowed == origin {
 			return true
 		}
 	}
@@ -140,9 +140,16 @@ func zjs_call_go(payload *C.char, size C.size_t, reply *C.zjs_reply) {
 			result["error"] = err.Error()
 		} else {
 			if response, ok := value.(scriptHTTPResponse); ok {
-				reply.text, reply.text_size = scriptHTTPText(response.body, response.size)
+				text, textSize, err := scriptHTTPText(response.body, response.size)
+				if err != nil {
+					result["error"] = err.Error()
+				} else {
+					reply.text, reply.text_size = text, textSize
+					result["value"] = value
+				}
+			} else {
+				result["value"] = value
 			}
-			result["value"] = value
 		}
 	}
 	body, err := json.Marshal(result)
@@ -188,9 +195,15 @@ func asciiJSON(body []byte) string {
 	return unsafe.String(unsafe.SliceData(body), len(body))
 }
 
+const maxScriptHTTPBytes = 32 << 20
+
 // Leave ordinary UTF-8 in the libcurl buffer. Match the old JSON bridge's
 // replacement of invalid bytes and Duktape's surrogate-pair string semantics.
-func scriptHTTPText(body *C.char, size C.size_t) (*C.char, C.size_t) {
+func scriptHTTPText(body *C.char, size C.size_t) (*C.char, C.size_t, error) {
+	if uint64(size) > maxScriptHTTPBytes {
+		C.free(unsafe.Pointer(body))
+		return nil, 0, fmt.Errorf("HTTP response exceeds 32 MiB")
+	}
 	data := unsafe.Slice((*byte)(unsafe.Pointer(body)), int(size))
 	for i := 0; i < len(data); {
 		if data[i] < utf8.RuneSelf {
@@ -205,20 +218,32 @@ func scriptHTTPText(body *C.char, size C.size_t) (*C.char, C.size_t) {
 				r, n := utf8.DecodeRune(data[i:])
 				i += n
 				if n == 4 {
+					if len(out)+6 > maxScriptHTTPBytes {
+						C.free(unsafe.Pointer(body))
+						return nil, 0, fmt.Errorf("HTTP response exceeds 32 MiB after UTF-8 normalization")
+					}
 					high, low := utf16.EncodeRune(r)
 					for _, unit := range [...]rune{high, low} {
 						out = append(out, byte(0xe0|unit>>12), byte(0x80|unit>>6&63), byte(0x80|unit&63))
 					}
 				} else {
+					add := utf8.RuneLen(r)
+					if add < 0 {
+						add = 3
+					}
+					if len(out)+add > maxScriptHTTPBytes {
+						C.free(unsafe.Pointer(body))
+						return nil, 0, fmt.Errorf("HTTP response exceeds 32 MiB after UTF-8 normalization")
+					}
 					out = utf8.AppendRune(out, r)
 				}
 			}
 			C.free(unsafe.Pointer(body))
-			return (*C.char)(C.CBytes(out)), C.size_t(len(out))
+			return (*C.char)(C.CBytes(out)), C.size_t(len(out)), nil
 		}
 		i += n
 	}
-	return body, size
+	return body, size, nil
 }
 
 func javascriptCall(op string, args []json.RawMessage) (any, error) {
@@ -245,11 +270,11 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		workerLogBytes += size
 		return nil, nil
 	case "sleep":
-		var delay float64
-		if json.Unmarshal(arg(0), &delay) != nil || delay < 0 || delay > 4294967295 {
+		var delay *float64
+		if json.Unmarshal(arg(0), &delay) != nil || delay == nil || *delay < 0 || *delay > 4294967295 {
 			return nil, fmt.Errorf("invalid script sleep delay")
 		}
-		duration := time.Duration(uint64(delay)) * time.Millisecond
+		duration := time.Duration(uint64(*delay)) * time.Millisecond
 		if duration > time.Until(workerDeadline) {
 			return nil, fmt.Errorf("JavaScript sleep exceeds execution deadline")
 		}

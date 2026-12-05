@@ -21,26 +21,33 @@ func (e *importAuditError) Error() string {
 // Presentation-only export metadata has no collection or calculation semantics.
 // Every other unmodelled field is an error, including fields added by future versions.
 func exportMetadata(t reflect.Type, key string) bool {
-	common := "uuid description"
+	if key == "uuid" || key == "description" {
+		return true
+	}
 	switch t.Name() {
 	case "export":
-		common += " date groups template_groups host_groups graphs maps images media_types screens value_maps"
+		switch key {
+		case "date", "groups", "template_groups", "host_groups", "graphs", "maps", "images", "media_types", "screens", "value_maps":
+			return true
+		}
 	case "exportHost":
-		common += " vendor dashboards screens graphs wizard_ready readme"
+		switch key {
+		case "vendor", "dashboards", "screens", "graphs", "wizard_ready", "readme":
+			return true
+		}
 	case "exportMacro":
-		common += " config"
-	case "ValueMap":
-		common += " uuid"
+		return key == "config"
 	case "exportItem":
-		common += " applications graph_prototypes"
+		return key == "applications" || key == "graph_prototypes"
 	case "exportTrigger":
-		common += " opdata url url_name comments"
+		switch key {
+		case "opdata", "url", "url_name", "comments":
+			return true
+		}
 	case "exportInterface":
-		common += " interfaceid"
-	default:
-		common += " description"
+		return key == "interfaceid"
 	}
-	return strings.Contains(" "+common+" ", " "+key+" ")
+	return false
 }
 func auditExport(n *yaml.Node, t reflect.Type, path, host, object string, depth int, visits *int) []Diagnostic {
 	if n == nil {

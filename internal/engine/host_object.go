@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -222,13 +223,25 @@ func (e *Engine) hostObject(ctx context.Context, snap *config.Snapshot, in *stor
 			if n.MTU != nil {
 				old.MTU = n.MTU
 			}
-			if n.IP4 != "" {
-				old.IP4 = n.IP4
-				old.IP4All = n.IP4All
+			if n.IP4 != "" || len(n.IP4All) > 0 {
+				if old.IP4 == "" {
+					if n.IP4 != "" {
+						old.IP4 = n.IP4
+					} else {
+						old.IP4 = n.IP4All[0]
+					}
+				}
+				old.IP4All = appendUniqueIPs(old.IP4All, n.IP4, n.IP4All)
 			}
-			if n.IP6 != "" {
-				old.IP6 = n.IP6
-				old.IP6All = n.IP6All
+			if n.IP6 != "" || len(n.IP6All) > 0 {
+				if old.IP6 == "" {
+					if n.IP6 != "" {
+						old.IP6 = n.IP6
+					} else {
+						old.IP6 = n.IP6All[0]
+					}
+				}
+				old.IP6All = appendUniqueIPs(old.IP6All, n.IP6, n.IP6All)
 			}
 			interfaces[n.Name] = old
 		}
@@ -365,4 +378,17 @@ func (e *Engine) hostObject(ctx context.Context, snap *config.Snapshot, in *stor
 	out.Stream = "host:" + host.Name
 	r.Outputs = append(r.Outputs, out)
 	return r, nil
+}
+
+func appendUniqueIPs(dst []string, primary string, all []string) []string {
+	add := func(ip string) {
+		if ip != "" && !slices.Contains(dst, ip) {
+			dst = append(dst, ip)
+		}
+	}
+	for _, ip := range all {
+		add(ip)
+	}
+	add(primary)
+	return dst
 }

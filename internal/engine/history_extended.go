@@ -66,23 +66,25 @@ func validateHistoryParameters(fn string, args []string) error {
 // Samples are in descending timestamp order. Counter resets add the preceding
 // counter value; endpoint extrapolation follows PromQL rate rather than delta/time.
 func counterRate(samples []store.Sample, w historyWindow) val {
-	if len(samples) < 2 || !w.Period {
+	if len(samples) < 2 || !w.Period || w.End <= w.Since {
 		return val{}
 	}
 	oldest, newest := samples[len(samples)-1], samples[0]
-	timestamp := func(s store.Sample) float64 { return float64(s.Clock) + float64(s.NS)/1e9 }
-	elapsed := timestamp(newest) - timestamp(oldest)
+	deltaSec := func(c1, ns1, c2, ns2 int64) float64 {
+		return float64(c1-c2) + float64(ns1-ns2)/1e9
+	}
+	elapsed := deltaSec(newest.Clock, newest.NS, oldest.Clock, oldest.NS)
 	if elapsed <= 0 {
 		return val{}
 	}
 	first, err := strconv.ParseFloat(oldest.Value, 64)
-	if err != nil || first < 0 {
+	if err != nil || !finiteFloat(first) || first < 0 {
 		return val{}
 	}
 	previous, delta := first, 0.0
 	for i := len(samples) - 2; i >= 0; i-- {
 		n, err := strconv.ParseFloat(samples[i].Value, 64)
-		if err != nil || n < 0 {
+		if err != nil || !finiteFloat(n) || n < 0 {
 			return val{}
 		}
 		if n < previous {
@@ -92,8 +94,8 @@ func counterRate(samples []store.Sample, w historyWindow) val {
 		}
 		previous = n
 	}
-	start := timestamp(oldest) - (float64(w.Since) + float64(w.NS)/1e9)
-	end := float64(w.End) + float64(w.NS)/1e9 - timestamp(newest)
+	start := deltaSec(oldest.Clock, oldest.NS, w.Since, w.NS)
+	end := deltaSec(w.End, w.NS, newest.Clock, newest.NS)
 	average := elapsed / float64(len(samples)-1)
 	if delta > 0 {
 		start = math.Min(start, elapsed*first/delta)
@@ -112,7 +114,7 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 		return counterRate(hs, w), true
 	case "fuzzytime":
 		n, err := strconv.ParseFloat(hs[0].Value, 64)
-		if err != nil {
+		if err != nil || !finiteFloat(n) {
 			return val{}, true
 		}
 		d, err := config.Duration(args[1])
@@ -125,11 +127,21 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 		if len(args) > 2 {
 			mode = argumentString(args[2])
 		}
+		if fn != "changecount" {
+			for _, s := range hs {
+				if s.Type != "uint" {
+					return val{}, true
+				}
+				if _, err := strconv.ParseUint(s.Value, 10, 64); err != nil {
+					return val{}, true
+				}
+			}
+		}
 		count := 0
 		for i := len(hs) - 2; i >= 0; i-- {
 			a, b := hs[i], hs[i+1]
 			compare := strings.Compare(a.Value, b.Value)
-			if a.Type == "uint" {
+			if a.Type == "uint" && b.Type == "uint" {
 				x, ex := strconv.ParseUint(a.Value, 10, 64)
 				y, ey := strconv.ParseUint(b.Value, 10, 64)
 				if ex != nil || ey != nil {
@@ -141,7 +153,7 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 				} else if x < y {
 					compare = -1
 				}
-			} else if a.Type == "float" {
+			} else if (a.Type == "float" || a.Type == "uint") && (b.Type == "float" || b.Type == "uint") {
 				x, ex := strconv.ParseFloat(a.Value, 64)
 				y, ey := strconv.ParseFloat(b.Value, 64)
 				if ex != nil || ey != nil {
@@ -161,9 +173,6 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 					count++
 				}
 			} else {
-				if a.Type != "uint" {
-					return val{}, true
-				}
 				if fn == "monoinc" && compare < 0 || fn == "monodec" && compare > 0 || mode == "strict" && compare == 0 {
 					return num(0), true
 				}
@@ -174,6 +183,13 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 		}
 		return num(1), true
 	case "percentile":
+		if len(args) != 3 || len(hs) == 0 {
+			return val{}, true
+		}
+		p, err := strconv.ParseFloat(args[2], 64)
+		if err != nil || !finiteFloat(p) || p < 0 || p > 100 {
+			return val{}, true
+		}
 		values := make([]val, len(hs))
 		for i, s := range hs {
 			if s.Type == "uint" {
@@ -184,7 +200,7 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 				values[i] = unum(n)
 			} else {
 				n, err := strconv.ParseFloat(s.Value, 64)
-				if err != nil {
+				if err != nil || !finiteFloat(n) {
 					return val{}, true
 				}
 				values[i] = num(n)
@@ -196,13 +212,11 @@ func extendedHistory(fn string, args []string, hs []store.Sample, w historyWindo
 			}
 			return values[i].n < values[j].n
 		})
-		p, err := strconv.ParseFloat(args[2], 64)
-		if err != nil {
-			return val{}, true
-		}
 		index := int(math.Ceil(float64(len(values))*p/100)) - 1
 		if index < 0 {
 			index = 0
+		} else if index >= len(values) {
+			index = len(values) - 1
 		}
 		return values[index], true
 	}

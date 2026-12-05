@@ -6,6 +6,22 @@ import (
 	"io"
 )
 
+type stickyWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (sw *stickyWriter) Write(p []byte) (int, error) {
+	if sw.err != nil {
+		return 0, sw.err
+	}
+	n, err := sw.w.Write(p)
+	if err != nil {
+		sw.err = err
+	}
+	return n, err
+}
+
 func Print(w io.Writer, value any, format string) error {
 	if format == "json" {
 		enc := json.NewEncoder(w)
@@ -15,6 +31,8 @@ func Print(w io.Writer, value any, format string) error {
 	if format != "text" {
 		return fmt.Errorf("format must be json or text")
 	}
+	sw := &stickyWriter{w: w}
+	w = sw
 	report := func(r Report) {
 		fmt.Fprintf(w, "Configuration: %s\nFull Zabbix compatibility: %t\nCandidate: %s\nGraph validation: %s\n", r.Status, r.FullyCompatible, r.CandidateHash, r.GraphValidation)
 		if r.View == "active" {
@@ -73,5 +91,5 @@ func Print(w io.Writer, value any, format string) error {
 	default:
 		return fmt.Errorf("text rendering is unavailable for this response")
 	}
-	return nil
+	return sw.err
 }

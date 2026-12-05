@@ -6,20 +6,35 @@ import (
 )
 
 func (c *Config) semanticProfile(h Host) (string, error) {
-	if c.SemanticsVersion != "" {
-		return c.SemanticsVersion, nil
+	byName := make(map[string]*Template, len(c.Templates))
+	for i := range c.Templates {
+		byName[c.Templates[i].Name] = &c.Templates[i]
 	}
-	sources := c.Sources
-	// Prefer the exports actually linked to this host, including parent templates.
-	// Unrelated imports in the same catalog must not change its execution profile.
-	if len(h.Templates) > 0 {
-		byName := make(map[string]*Template, len(c.Templates))
-		for i := range c.Templates {
-			byName[c.Templates[i].Name] = &c.Templates[i]
+	return resolveSemanticProfile(c.SemanticsVersion, c.Sources, byName, h)
+}
+
+func (c *configPass) semanticProfile(h Host) (string, error) {
+	return resolveSemanticProfile(c.SemanticsVersion, c.Sources, c.templates, h)
+}
+
+func resolveSemanticProfile(explicit string, allSources []Source, byName map[string]*Template, h Host) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	// Prefer versioned exports actually bound to this host (host export itself
+	// plus linked parent templates) so unrelated imports in the same catalog
+	// do not alter or conflict with this host's execution profile.
+	var linked []Source
+	if h.Meta != nil {
+		for _, loc := range h.Meta.Fields["host"] {
+			if loc.Source.Version != "" {
+				linked = append(linked, loc.Source)
+			}
 		}
-		var linked []Source
+	}
+	if len(h.Templates) > 0 {
 		queue := append([]string(nil), h.Templates...)
-		seen := map[string]bool{}
+		seen := make(map[string]bool, len(h.Templates))
 		for len(queue) > 0 {
 			name := queue[0]
 			queue = queue[1:]
@@ -37,10 +52,21 @@ func (c *Config) semanticProfile(h Host) (string, error) {
 				}
 			}
 		}
-		if len(linked) > 0 {
-			sources = linked
-		}
 	}
+	if len(linked) > 0 {
+		return profileFromSources(linked, true)
+	}
+	// A host without versioned host/template metadata inherits a single
+	// unambiguous catalog version, or defaults to 7.4 when unrelated exports
+	// of different versions coexist in the catalog.
+	profile, err := profileFromSources(allSources, false)
+	if err != nil {
+		return "7.4", nil
+	}
+	return profile, nil
+}
+
+func profileFromSources(sources []Source, strictMixed bool) (string, error) {
 	profile := ""
 	for _, source := range sources {
 		parts := strings.Split(source.Version, ".")
@@ -49,7 +75,10 @@ func (c *Config) semanticProfile(h Host) (string, error) {
 		}
 		version := strings.Join(parts[:2], ".")
 		if profile != "" && profile != version {
-			return "", fmt.Errorf("mixed Zabbix versions require an explicit semantics_version")
+			if strictMixed {
+				return "", fmt.Errorf("mixed Zabbix versions require an explicit semantics_version")
+			}
+			return "7.4", nil
 		}
 		profile = version
 	}

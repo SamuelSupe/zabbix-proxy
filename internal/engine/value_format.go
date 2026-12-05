@@ -99,7 +99,10 @@ func formatItemValue(item config.Item, raw, zone string) (string, error) {
 			v = -v
 		}
 		days := math.Floor(v / 86400)
-		v -= days * 86400
+		rem := math.Mod(v, 86400)
+		if rem < 0 {
+			rem = 0
+		}
 		if days > 0 {
 			label := " days, "
 			if days == 1 {
@@ -107,7 +110,8 @@ func formatItemValue(item config.Item, raw, zone string) (string, error) {
 			}
 			prefix += strconv.FormatFloat(days, 'f', 0, 64) + label
 		}
-		return prefix + fmt.Sprintf("%02d:%02d:%02d", int(v/3600), int(v/60)%60, int(v)%60), nil
+		sec := int(rem)
+		return prefix + fmt.Sprintf("%02d:%02d:%02d", sec/3600, (sec/60)%60, sec%60), nil
 	}
 	prefix := ""
 	if strings.HasPrefix(unit, "!") {
@@ -130,13 +134,17 @@ func formatItemValue(item config.Item, raw, zone string) (string, error) {
 }
 
 func formatSeconds(n float64) string {
-	if math.Floor(math.Abs(n)*1000) == 0 {
-		if n == 0 {
-			return "0s"
+	if math.Abs(n) < 1e15 {
+		if math.Floor(math.Abs(n)*1000) == 0 {
+			if n == 0 {
+				return "0s"
+			}
+			return "< 1ms"
 		}
-		return "< 1ms"
+		n = math.Round(n*1000) / 1000
+	} else {
+		n = math.Round(n)
 	}
-	n = math.Round(n*1000) / 1000
 	prefix := ""
 	if n < 0 {
 		prefix = "-"

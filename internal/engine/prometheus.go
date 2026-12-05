@@ -146,6 +146,41 @@ func (m prometheusMatch) matches(value string) (bool, error) {
 	return yes, nil
 }
 
+func parsePrometheusComment(line string) (kind, metric, value string, ok bool) {
+	rest := strings.TrimLeft(line[1:], " \t")
+	i := strings.IndexAny(rest, " \t")
+	if i <= 0 {
+		return "", "", "", false
+	}
+	kind = rest[:i]
+	if kind != "TYPE" && kind != "HELP" {
+		return "", "", "", false
+	}
+	rest = strings.TrimLeft(rest[i+1:], " \t")
+	i = strings.IndexAny(rest, " \t")
+	if i <= 0 {
+		return "", "", "", false
+	}
+	metric = rest[:i]
+	value = strings.TrimLeft(rest[i+1:], " \t")
+	return kind, metric, value, true
+}
+
+func applyPrometheusComment(metadata map[string][2]string, line string) {
+	kind, metric, val, ok := parsePrometheusComment(line)
+	if !ok {
+		return
+	}
+	m := metadata[metric]
+	switch kind {
+	case "TYPE":
+		m[0] = val
+	case "HELP":
+		m[1] = strings.NewReplacer(`\n`, "\n", `\\`, `\`).Replace(val)
+	}
+	metadata[metric] = m
+}
+
 func prometheusPreprocess(value, pattern, operation, output string, toJSON bool, cache *parsedPayload) (string, error) {
 	pattern = strings.TrimSpace(pattern)
 	matchers := []prometheusMatch{}
@@ -188,79 +223,34 @@ func prometheusPreprocess(value, pattern, operation, output string, toJSON bool,
 		}
 	}
 	var nameMatchers, labelMatchers []prometheusMatch
+	exactName, exactConflict := "", false
 	for _, m := range matchers {
 		if m.name == "__name__" {
 			nameMatchers = append(nameMatchers, m)
+			if m.operator == "=" {
+				if exactName == "" {
+					exactName = m.value
+				} else if exactName != m.value {
+					exactConflict = true
+				}
+			}
 		} else {
 			labelMatchers = append(labelMatchers, m)
 		}
 	}
-	metadata := map[string][2]string{}
 	var rows strings.Builder
 	if toJSON {
 		rows.WriteByte('[')
 	}
 	var first prometheusRow
-	count, lines := 0, 0
+	count := 0
 	sum, minimum, maximum := 0.0, math.Inf(1), math.Inf(-1)
-scan:
-	for value != "" {
-		if lines >= 100000 {
-			return "", fmt.Errorf("Prometheus line limit exceeded")
-		}
-		var record prometheusLine
-		if cache != nil && lines < len(cache.lines) {
-			record = cache.lines[lines]
-		} else {
-			var err error
-			record, err = nextPrometheusLine(value)
-			if err != nil {
-				return "", err
-			}
-			if cache != nil {
-				cache.lines = append(cache.lines, record)
-			}
-		}
-		lines++
-		value = value[record.bytes:]
-		line := record.text
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "#") {
-			if !toJSON {
-				continue
-			}
-			parts := strings.SplitN(strings.TrimSpace(line[1:]), " ", 3)
-			if len(parts) == 3 {
-				m := metadata[parts[1]]
-				switch parts[0] {
-				case "TYPE":
-					m[0] = parts[2]
-				case "HELP":
-					m[1] = strings.NewReplacer(`\n`, "\n", `\\`, `\`).Replace(parts[2])
-				}
-				metadata[parts[1]] = m
-			}
-			continue
-		}
-		name := record.name
-		if name == "" {
-			return "", fmt.Errorf("invalid Prometheus metric")
-		}
-		for _, m := range nameMatchers {
-			ok, err := m.matches(name)
-			if err != nil {
-				return "", err
-			}
-			if !ok {
-				continue scan
-			}
-		}
+
+	processLine := func(idx int, line, name string, metadata map[string][2]string) error {
 		var series cachedSeries
 		var cached bool
 		if cache != nil {
-			series, cached = cache.series[lines]
+			series, cached = cache.series[idx]
 		}
 		if !cached {
 			series = parseSeries(line, name)
@@ -268,40 +258,49 @@ scan:
 				if cache.series == nil {
 					cache.series = make(map[int]cachedSeries)
 				}
-				cache.series[lines] = series
+				cache.series[idx] = series
 			}
 		}
 		if series.err != nil {
-			return "", series.err
+			return series.err
 		}
 		for _, m := range labelMatchers {
 			ok, err := m.matches(series.row.Labels[m.name])
 			if err != nil {
-				return "", err
+				return err
 			}
 			if !ok {
-				continue scan
+				return nil
 			}
 		}
-		if comparison != "" && !(math.Abs(series.number-want) < 1e-6) {
-			continue
+		if comparison != "" && !(series.number == want || math.Abs(series.number-want) <= 1e-6) {
+			return nil
 		}
 		count++
 		if !toJSON {
 			switch operation {
 			case "value", "label":
 				if count > 1 {
-					return "", fmt.Errorf("multiple Prometheus metrics matched")
+					return fmt.Errorf("multiple Prometheus metrics matched")
 				}
 				first = series.row
 			case "sum", "avg":
+				if !finiteFloat(series.number) {
+					return fmt.Errorf("Prometheus %s requires finite numbers", operation)
+				}
 				sum += series.number
 			case "min":
+				if !finiteFloat(series.number) {
+					return fmt.Errorf("Prometheus min requires finite numbers")
+				}
 				minimum = math.Min(minimum, series.number)
 			case "max":
+				if !finiteFloat(series.number) {
+					return fmt.Errorf("Prometheus max requires finite numbers")
+				}
 				maximum = math.Max(maximum, series.number)
 			}
-			continue
+			return nil
 		}
 		meta, exists := metadata[name]
 		if !exists {
@@ -319,16 +318,122 @@ scan:
 			remaining--
 		}
 		if prometheusRowSize(row, remaining) > remaining {
-			return "", fmt.Errorf("Prometheus JSON output exceeds 32 MiB")
+			return fmt.Errorf("Prometheus JSON output exceeds 32 MiB")
 		}
 		encoded, err := json.Marshal(row)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if count > 1 {
 			rows.WriteByte(',')
 		}
 		rows.Write(encoded)
+		return nil
+	}
+
+	if cache != nil && cache.promIndexed && exactName != "" && !exactConflict && (!toJSON || !cache.promMetaAfterMetric) {
+		matchedName := true
+		for _, m := range nameMatchers {
+			ok, err := m.matches(exactName)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				matchedName = false
+				break
+			}
+		}
+		if matchedName {
+			var metadata map[string][2]string
+			if toJSON {
+				if cache.promMeta == nil {
+					cache.promMeta = make(map[string][2]string, len(cache.promComments))
+					for _, ci := range cache.promComments {
+						applyPrometheusComment(cache.promMeta, cache.lines[ci].text)
+					}
+				}
+				metadata = cache.promMeta
+			}
+			for _, idx := range cache.linesByName[exactName] {
+				if err := processLine(idx, cache.lines[idx].text, exactName, metadata); err != nil {
+					return "", err
+				}
+			}
+		}
+	} else {
+		metadata := map[string][2]string{}
+		lines := 0
+	scan:
+		for value != "" {
+			if lines >= 100000 {
+				return "", fmt.Errorf("Prometheus line limit exceeded")
+			}
+			idx := lines
+			var record prometheusLine
+			if cache != nil && idx < len(cache.lines) {
+				record = cache.lines[idx]
+			} else {
+				var err error
+				record, err = nextPrometheusLine(value)
+				if err != nil {
+					return "", err
+				}
+				if cache != nil {
+					cache.lines = append(cache.lines, record)
+					if record.text != "" {
+						if record.text[0] == '#' {
+							cache.promComments = append(cache.promComments, idx)
+							if !cache.promMetaAfterMetric && len(cache.linesByName) > 0 {
+								if _, metric, _, ok := parsePrometheusComment(record.text); ok {
+									if len(cache.linesByName[metric]) > 0 ||
+										len(cache.linesByName[metric+"_bucket"]) > 0 ||
+										len(cache.linesByName[metric+"_sum"]) > 0 ||
+										len(cache.linesByName[metric+"_count"]) > 0 {
+										cache.promMetaAfterMetric = true
+									}
+								}
+							}
+						} else if record.name != "" {
+							if cache.linesByName == nil {
+								cache.linesByName = make(map[string][]int)
+							}
+							cache.linesByName[record.name] = append(cache.linesByName[record.name], idx)
+						}
+					}
+				}
+			}
+			lines++
+			value = value[record.bytes:]
+			line := record.text
+			if line == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "#") {
+				if toJSON {
+					applyPrometheusComment(metadata, line)
+				}
+				continue
+			}
+			name := record.name
+			if name == "" {
+				return "", fmt.Errorf("invalid Prometheus metric")
+			}
+			for _, m := range nameMatchers {
+				ok, err := m.matches(name)
+				if err != nil {
+					return "", err
+				}
+				if !ok {
+					continue scan
+				}
+			}
+			if err := processLine(idx, line, name, metadata); err != nil {
+				return "", err
+			}
+		}
+		if cache != nil {
+			cache.promIndexed = true
+		}
 	}
 	if toJSON {
 		rows.WriteByte(']')
@@ -361,6 +466,9 @@ scan:
 		result = maximum
 	default:
 		return "", fmt.Errorf("invalid Prometheus result operation")
+	}
+	if !finiteFloat(result) {
+		return "", fmt.Errorf("Prometheus %s result is not finite", operation)
 	}
 	return strconv.FormatFloat(result, 'g', -1, 64), nil
 }

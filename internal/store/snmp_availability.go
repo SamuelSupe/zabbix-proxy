@@ -83,20 +83,44 @@ func (s *Store) AcceptSNMP(ctx context.Context, snap *config.Snapshot, host stri
 	return s.accept(ctx, snap, host, "", values, nil, "", &passiveObservation{item: item, reachable: reachable, clock: clock, snmp: true}, false)
 }
 func (s *Store) observeSNMP(t *transaction, h config.Host, a config.SNMPInterface, epoch int64, policy config.AgentAvailability, o passiveObservation) error {
-	state, err := s.snmpState(h, a, epoch)
+	return s.observeSNMPKey(t, h, a, epoch, snmpStateKey(h, a, epoch), policy, o)
+}
+
+func (s *Store) observeSNMPKey(t *transaction, h config.Host, a config.SNMPInterface, epoch int64, key string, policy config.AgentAvailability, o passiveObservation) error {
+	if key == "" {
+		key = snmpStateKey(h, a, epoch)
+	}
+	prev := PassiveAvailability{Available: 2}
+	raw := s.data.State[key]
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+			return fmt.Errorf("invalid SNMP interface state: %w", err)
+		}
+	} else if epoch == 0 {
+		if legacy := s.data.State[SNMPAvailabilityKey(config.HostIdentity(h), a.ID)]; legacy != "" {
+			value, err := strconv.Atoi(legacy)
+			if err != nil || value < 0 || value > 2 {
+				return fmt.Errorf("invalid legacy SNMP state")
+			}
+			prev.Available = value
+		}
+	}
+	next, err := availabilityAfter(prev, policy, o)
 	if err != nil {
 		return err
 	}
-	state, err = availabilityAfter(state, policy, o)
-	if err != nil {
-		return err
+	if raw != "" && next == prev {
+		return nil
 	}
-	b, err := json.Marshal(state)
+	b, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
 	v := string(b)
-	t.State[snmpStateKey(h, a, epoch)] = &v
+	if t.State == nil {
+		t.State = make(map[string]*string, 1)
+	}
+	t.State[key] = &v
 	return nil
 }
 func snmpEpochs(next, old *config.Snapshot) {

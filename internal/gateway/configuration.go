@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -100,9 +101,7 @@ func (g *Gateway) reloadLocked(ctx context.Context, path, expected string) (asse
 		return assessment.Preview{}, err
 	}
 	candidate := g.prepare(ctx, path, current)
-	if candidate.Local != nil {
-		g.watched.Store(candidate.Local)
-	}
+	g.storeWatched(candidate)
 	preview := assessment.BuildPreview(candidate, current, g.Config, "active WAL snapshot")
 	if expected != "" && expected != preview.PlanHash {
 		return preview, fmt.Errorf("preview is stale; regenerate preview-config before reloading")
@@ -133,7 +132,7 @@ func (g *Gateway) reloadLocked(ctx context.Context, path, expected string) (asse
 		g.configStatus.UsingLastValid = true
 		g.configStatus.Diagnostics = preview.Report.Diagnostics
 	} else {
-		g.current.Store(candidate.Snapshot)
+		g.advanceCurrent(candidate.Snapshot)
 		g.sender.Configure(*candidate.Snapshot.Dataway)
 		g.source.Store(candidate.Local)
 		g.replicaSourceMismatch.Store(false)
@@ -159,6 +158,26 @@ type watchedFile struct {
 	checked time.Time
 }
 
+func (g *Gateway) storeWatched(candidate *assessment.Candidate) {
+	if candidate == nil || candidate.Local == nil {
+		return
+	}
+	watched := *candidate.Local
+	if candidate.Merged != nil && len(candidate.Merged.Files) > 0 {
+		merged := maps.Clone(watched.Files)
+		if merged == nil {
+			merged = make(map[string]string, len(candidate.Merged.Files))
+		}
+		maps.Copy(merged, candidate.Merged.Files)
+		watched.Files = merged
+	}
+	g.watched.Store(&watched)
+	if len(watched.Files) > 0 {
+		fp := assessment.Hash(watched.Files)
+		g.syncedFingerprint.Store(&fp)
+	}
+}
+
 func (g *Gateway) fingerprint(cache map[string]watchedFile, now time.Time) string {
 	c := g.watched.Load()
 	if c == nil || c.Path == "" {
@@ -174,19 +193,24 @@ func (g *Gateway) fingerprint(cache map[string]watchedFile, now time.Time) strin
 	for _, p := range paths {
 		info, statErr := os.Stat(p)
 		old := cache[p]
-		if statErr == nil && old.info != nil && os.SameFile(old.info, info) && old.info.Size() == info.Size() &&
-			old.info.Mode() == info.Mode() && old.info.ModTime() == info.ModTime() && now.Sub(old.checked) < time.Minute {
+		if statErr == nil && old.info != nil && sameCredentialFile(old.info, info) &&
+			old.checked.Sub(info.ModTime()) >= credentialMtimeWindow && now.Sub(old.checked) < time.Minute {
 			files[p] = old.digest
 			continue
 		}
 		b, e := config.ReadSourceFile(p)
 		if e != nil {
 			files[p] = "unreadable"
-		} else {
-			h := sha256.Sum256(b)
-			files[p] = hex.EncodeToString(h[:])
+			delete(cache, p)
+			continue
 		}
-		cache[p] = watchedFile{info, files[p], now}
+		h := sha256.Sum256(b)
+		files[p] = hex.EncodeToString(h[:])
+		if after, afterErr := os.Stat(p); statErr == nil && afterErr == nil && sameCredentialFile(info, after) {
+			cache[p] = watchedFile{after, files[p], now}
+		} else {
+			delete(cache, p)
+		}
 	}
 	for p := range cache {
 		if _, current := files[p]; !current {
@@ -222,6 +246,9 @@ func (g *Gateway) refresh(ctx context.Context) {
 			if g.replicaSourceMismatch.Load() {
 				continue
 			}
+			if synced := g.syncedFingerprint.Swap(nil); synced != nil && *synced != "" {
+				observed = *synced
+			}
 			fingerprint := g.fingerprint(files, now)
 			localChanged := fingerprint != "" && fingerprint != observed
 			retryFailed := g.syncError.Load() && !now.Before(nextRetry)
@@ -254,9 +281,7 @@ func (g *Gateway) Stage(ctx context.Context, path string) (assessment.Preview, e
 		return assessment.Preview{}, err
 	}
 	candidate := g.prepare(ctx, path, current)
-	if candidate.Local != nil {
-		g.watched.Store(candidate.Local)
-	}
+	g.storeWatched(candidate)
 	preview := assessment.BuildPreview(candidate, current, g.Config, "active WAL snapshot")
 	err = preview.ValidationError()
 	if err == nil && len(preview.RestartRequired) > 0 {
@@ -267,7 +292,7 @@ func (g *Gateway) Stage(ctx context.Context, path string) (assessment.Preview, e
 func (g *Gateway) recordStage(preview assessment.Preview, err error) (assessment.Preview, error) {
 	g.statusMu.Lock()
 	defer g.statusMu.Unlock()
-	g.configStatus.Pending = !preview.NoChanges && (err != nil || preview.Report.CandidateHash != g.configStatus.CandidateHash || preview.SourcesChanged || len(preview.Changes) > 0 || len(preview.RestartRequired) > 0)
+	g.configStatus.Pending = !preview.NoChanges && (err != nil || (g.configStatus.CandidateHash != "" && preview.Report.CandidateHash != "" && preview.Report.CandidateHash != g.configStatus.CandidateHash) || preview.SourcesChanged || len(preview.Changes) > 0 || len(preview.RestartRequired) > 0)
 	g.configStatus.PendingRevision = 0
 	g.configStatus.PendingPlanHash = ""
 	g.configStatus.PendingStale = false

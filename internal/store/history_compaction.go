@@ -47,6 +47,9 @@ func historyJSONStringSize(value string) int {
 type historySegmentUsage struct {
 	bytes        int64
 	rows, legacy int
+	hasClock     bool
+	minClock     int64
+	maxClock     int64
 }
 
 func (s *Store) trackHistorySegment(item int64, row historyRef, delta int) {
@@ -78,6 +81,20 @@ func (s *Store) trackHistorySegment(item int64, row historyRef, delta int) {
 	if row.Bytes == 0 {
 		u.legacy += delta
 	}
+	if delta > 0 {
+		if !u.hasClock {
+			u.hasClock = true
+			u.minClock = row.Clock
+			u.maxClock = row.Clock
+		} else {
+			if row.Clock < u.minClock {
+				u.minClock = row.Clock
+			}
+			if row.Clock > u.maxClock {
+				u.maxClock = row.Clock
+			}
+		}
+	}
 	s.historySegments[id] = u
 }
 
@@ -94,26 +111,32 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	// Sealed segment sizes are immutable. Recheck liveness after discovery.
-	inspect := make(map[uint64]bool)
+	var inspect map[uint64]bool
 	for id, u := range s.historySegments {
 		if id <= through && s.compactionChecked[id] != u.rows {
+			if inspect == nil {
+				inspect = make(map[uint64]bool)
+			}
 			inspect[id] = true
 		}
 	}
 	epoch := s.pinReader()
 	s.mu.Unlock()
 	segments, err := s.segments()
-	sizes := make(map[uint64]int64)
-	for _, id := range segments {
-		if !inspect[id] {
-			continue
+	var sizes map[uint64]int64
+	if err == nil && len(inspect) > 0 {
+		sizes = make(map[uint64]int64, len(inspect))
+		for _, id := range segments {
+			if !inspect[id] {
+				continue
+			}
+			info, statErr := os.Stat(filepath.Join(s.dir, segmentName(id)))
+			if statErr != nil {
+				err = statErr
+				break
+			}
+			sizes[id] = info.Size()
 		}
-		info, statErr := os.Stat(filepath.Join(s.dir, segmentName(id)))
-		if statErr != nil {
-			err = statErr
-			break
-		}
-		sizes[id] = info.Size()
 	}
 	s.unpinReader(epoch)
 	s.mu.Lock()
@@ -122,6 +145,16 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 	}
 	if err := s.ready(ctx); err != nil {
 		return false, err
+	}
+	hasOld := false
+	for _, id := range segments {
+		if id <= through {
+			hasOld = true
+			break
+		}
+	}
+	if !hasOld {
+		return false, nil
 	}
 	pinned := map[uint64]bool{}
 	for _, ref := range s.data.Inbox {
@@ -168,13 +201,29 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		return reclaimable, nil
 	}
 	items := make(map[int64]bool)
-	for _, id := range selected {
+	hasBounds := true
+	var segMin, segMax int64
+	for idx, id := range selected {
+		u := s.historySegments[id]
+		if !u.hasClock {
+			hasBounds = false
+		} else if idx == 0 {
+			segMin, segMax = u.minClock, u.maxClock
+		} else {
+			segMin = min(segMin, u.minClock)
+			segMax = max(segMax, u.maxClock)
+		}
 		for item := range s.historySegmentItems[id] {
 			items[item] = true
 		}
 	}
 	for item := range items {
 		rows := s.data.History[item]
+		if hasBounds && len(rows) > 0 {
+			start := sort.Search(len(rows), func(i int) bool { return rows[i].Clock >= segMin })
+			end := sort.Search(len(rows), func(i int) bool { return rows[i].Clock > segMax })
+			rows = rows[start:end]
+		}
 		for _, row := range rows {
 			if c := candidates[row.Ref.Record.Segment]; c != nil {
 				ref := row.Ref.Record
@@ -220,7 +269,9 @@ func (s *Store) compactHistory(ctx context.Context) (bool, error) {
 		s.compactionChecked = make(map[uint64]int)
 	}
 	for _, id := range dense {
-		s.compactionChecked[id] = candidates[id].rows
+		if u, ok := s.historySegments[id]; ok && u.rows == candidates[id].rows {
+			s.compactionChecked[id] = u.rows
+		}
 	}
 	if len(samples) == 0 {
 		return reclaimable, nil
@@ -289,8 +340,8 @@ func (s *Store) readHistorySegment(ctx context.Context, path string, segmentByte
 		if err := ctx.Err(); err != nil {
 			return historyCopy{}, err
 		}
-		record, err := s.readTransaction(f, ref)
-		if err != nil {
+		var record struct{ History []Sample }
+		if err := s.readTransactionInto(f, ref, &record); err != nil {
 			return historyCopy{}, err
 		}
 		for _, pos := range byRecord[ref] {

@@ -125,12 +125,21 @@ func (o *OverrideOperation) UnmarshalYAML(n *yaml.Node) error {
 		}{*raw.TrendsFlat}
 	}
 	if raw.TagsFlat != nil {
+		if len(o.Tags) > 0 {
+			return fmt.Errorf("duplicate override tags")
+		}
 		o.Tags = raw.TagsFlat
 	}
 	if raw.TemplatesFlat != nil {
+		if len(o.Templates) > 0 {
+			return fmt.Errorf("duplicate override templates")
+		}
 		o.Templates = raw.TemplatesFlat
 	}
 	if raw.InventoryFlat != nil {
+		if o.Inventory != nil {
+			return fmt.Errorf("duplicate override inventory_mode")
+		}
 		o.Inventory = &InventoryOverride{*raw.InventoryFlat}
 	}
 	return nil

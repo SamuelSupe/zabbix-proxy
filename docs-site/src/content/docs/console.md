@@ -26,6 +26,8 @@ Use host or template details to jump to scoped items, discovery rules, and trigg
 
 Preprocessing and discovery trials use isolated state. A template trial requires a linked host for macro context. SNMP trials can make real read-only requests to devices. DataWay tests send one metric, log, event and object to the target in the form without changing the production queues or configuration. Check the workspace for actual ingestion.
 
+Online SNMP collection trials can use endpoints already authorized by the active configuration. Apply changes before testing a new endpoint. Credential file references come from server-managed settings or the console’s private credential store. Keep the administrator token file, external import paths, and new server-side credential references in the main configuration.
+
 ## Save, review, and roll back
 
 1. Saving writes `state_dir/console/draft.json`. Draft version checks detect conflicts across tabs.

@@ -62,16 +62,35 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 	}
 	hostRows := map[string]nestedRow{}
 	var matchingHosts []config.Host
+	var matchingHostIndex *config.DiscoveredHosts
+	var claimedMatching []bool
 	if len(rule.Discovery.Hosts) > 0 {
 		for _, prior := range existing {
 			if prior.DiscoveryOwner == h.Name && prior.DiscoveryParent == rule.ID {
 				matchingHosts = append(matchingHosts, prior)
 			}
 		}
+		if len(matchingHosts) > 0 {
+			matchingHostIndex = config.IndexDiscoveredHosts(matchingHosts)
+			claimedMatching = make([]bool, len(matchingHosts))
+		}
+	}
+	uniqueTriggerSource := map[string]int{}
+	uniqueTriggerAPI := map[string]int{}
+	for _, proto := range rule.Discovery.Triggers {
+		if proto.SourceID != "" {
+			uniqueTriggerSource[proto.SourceID]++
+		}
+		if proto.APISourceID != "" {
+			uniqueTriggerAPI[proto.APISourceID]++
+		}
 	}
 	priorIDs, discoveredIDs := map[string]int64{}, map[string]int64{}
 	for _, item := range h.Items {
 		priorIDs[item.Key] = item.ID
+		if item.DiscoveryParent != rule.ID {
+			discoveredIDs[item.Key] = item.ID
+		}
 	}
 	priorTriggers := map[string]string{}
 	triggersByID := map[string]*config.Trigger{}
@@ -102,6 +121,21 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		return nil, fmt.Errorf("LLD row limit exceeded")
 	}
 	ordered := sortedOverrides(rule.Discovery)
+	ruleFilterPatterns, err := prepareDiscoveryFilter(h, rule.Discovery.Filter)
+	if err != nil {
+		return nil, err
+	}
+	var overrideFilterPatterns [][]string
+	if len(ordered) > 0 {
+		overrideFilterPatterns = make([][]string, len(ordered))
+		for i, o := range ordered {
+			p, err := prepareDiscoveryFilter(h, o.Filter)
+			if err != nil {
+				return nil, err
+			}
+			overrideFilterPatterns[i] = p
+		}
+	}
 	paths := make(map[string]string, len(rule.Discovery.MacroPaths))
 	for macro, path := range rule.Discovery.MacroPaths {
 		var err error
@@ -119,15 +153,19 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		return nil
 	}
 	for _, row := range rows {
-		macros := map[string]string{}
+		macros := make(map[string]string, len(rule.Discovery.Context)+len(row)+len(paths))
 		for key, value := range rule.Discovery.Context {
 			macros[key] = value
 		}
 		for k, v := range row {
 			if strings.HasPrefix(k, "{#") && strings.HasSuffix(k, "}") {
-				switch v.(type) {
-				case string, json.Number, bool:
-					macros[k] = fmt.Sprint(v)
+				switch x := v.(type) {
+				case string:
+					macros[k] = x
+				case json.Number:
+					macros[k] = string(x)
+				case bool:
+					macros[k] = strconv.FormatBool(x)
 				default:
 					if h.SemanticsVersion == "7.4" {
 						encoded, err := json.Marshal(v)
@@ -164,7 +202,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, fmt.Errorf("LLD macro value exceeds 64 KiB")
 			}
 		}
-		allowed, e := discoveryFilter(h, rule.Discovery.Filter, macros)
+		allowed, e := discoveryFilterPrepared(h, rule.Discovery.Filter, ruleFilterPatterns, macros)
 		if e != nil {
 			var unknown *lldFilterUnknown
 			if errors.As(e, &unknown) {
@@ -176,7 +214,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		if !allowed {
 			continue
 		}
-		ops, err := rowOverrides(h, ordered, macros, &diagnostics)
+		ops, err := rowOverrides(h, ordered, overrideFilterPatterns, macros, &diagnostics)
 		if err != nil {
 			return nil, err
 		}
@@ -192,20 +230,16 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			return out
 		}
 
-		suppressed := map[string]bool{}
-		rowStart := len(d.Items)
-		// A projection without a prior snapshot detaches the complete definition
-		// tree, including nested host prototypes and override operation slices.
-		definitions := config.Host{Items: rule.Discovery.Prototypes, Triggers: rule.Discovery.Triggers}
-		if len(definitions.Items)+len(definitions.Triggers) > 0 {
-			copy, _, err := config.ProjectConfiguration(nil, &config.Snapshot{Hosts: []config.Host{definitions}})
-			if err != nil {
-				return nil, err
+		var suppressed map[string]bool
+		markSuppressed := func(k string) {
+			if suppressed == nil {
+				suppressed = map[string]bool{}
 			}
-			definitions = copy.Hosts[0]
+			suppressed[k] = true
 		}
-		for i, it := range definitions.Items {
-			prototype := rule.Discovery.Prototypes[i]
+		rowStart := len(d.Items)
+		for _, prototype := range rule.Discovery.Prototypes {
+			it := config.CloneItem(prototype)
 			it.DiscoveryKey = prototype.Key
 			it.DiscoveryMacros = macros
 			it.DiscoveryParent = rule.ID
@@ -213,13 +247,15 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if expansionError != nil {
 				return nil, expansionError
 			}
-			if err := overrideItem(&it, ops); err != nil {
-				return nil, err
+			if len(ops) > 0 {
+				if err := overrideItem(&it, ops); err != nil {
+					return nil, err
+				}
 			}
 			if !config.Active(it.Discover) {
 				key, err := config.ExpandProfile(replace(it.Key), h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 				if err == nil {
-					suppressed[key] = true
+					markSuppressed(key)
 				}
 				continue
 			}
@@ -241,7 +277,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			}
 			if seen[it.Key] {
 				diagnostics.collision(it.Key, "item with the same key already exists")
-				suppressed[it.Key] = true
+				markSuppressed(it.Key)
 				continue
 			}
 			index, err := items.Match(it)
@@ -250,14 +286,14 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			}
 			if items.Collides(it.Key, index) {
 				diagnostics.collision(it.Key, "item with the same key already exists")
-				suppressed[it.Key] = true
+				markSuppressed(it.Key)
 				continue
 			}
 			if index >= 0 {
 				prior := h.Items[index]
 				if prior.ID != 0 && claimedItems[prior.ID] {
 					diagnostics.collision(it.Key, "discovery rows claim the same prior item")
-					suppressed[it.Key] = true
+					markSuppressed(it.Key)
 					continue
 				}
 				claimedItems[prior.ID] = true
@@ -310,29 +346,61 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 		}
 		// Export order need not put masters before dependents. A colliding or
 		// suppressed master must not redirect a dependent to an unrelated item.
-		for changed := true; changed; {
-			changed = false
-			kept := d.Items[:rowStart]
-			for _, it := range d.Items[rowStart:] {
-				if it.Mode == "dependent" && suppressed[it.Master] {
-					suppressed[it.Key] = true
-					changed = true
-					continue
+		if len(suppressed) > 0 {
+			for changed := true; changed; {
+				changed = false
+				kept := d.Items[:rowStart]
+				for _, it := range d.Items[rowStart:] {
+					if it.Mode == "dependent" && suppressed[it.Master] {
+						suppressed[it.Key] = true
+						delete(seen, it.Key)
+						if it.ID != 0 {
+							delete(claimedItems, it.ID)
+						}
+						delete(discoveredIDs, it.Key)
+						changed = true
+						continue
+					}
+					kept = append(kept, it)
 				}
-				kept = append(kept, it)
+				d.Items = kept
 			}
-			d.Items = kept
 		}
 		var rowTriggers []config.Trigger
 		rowTriggerIDs := map[string]string{}
-		for i, tr := range definitions.Triggers {
-			proto := rule.Discovery.Triggers[i]
+		suppressedTriggerIDs := map[string]bool{}
+		var suppressedTriggers []config.Trigger
+		recordSuppressedTrigger := func(proto, expanded config.Trigger, hasExpanded bool) {
+			if proto.ID != "" {
+				suppressedTriggerIDs[proto.ID] = true
+			}
+			if proto.SourceID != "" {
+				suppressedTriggerIDs[proto.SourceID] = true
+			}
+			if proto.APISourceID != "" {
+				suppressedTriggerIDs[proto.APISourceID] = true
+			}
+			if hasExpanded {
+				suppressedTriggers = append(suppressedTriggers, expanded)
+			}
+		}
+		for _, proto := range rule.Discovery.Triggers {
+			tr := config.CloneTrigger(proto)
 			tr.Name = replace(tr.Name)
 			tr.EventName = replace(tr.EventName)
+			if expansionError != nil {
+				return nil, expansionError
+			}
 			if err := overrideTrigger(&tr, ops); err != nil {
 				return nil, err
 			}
 			if !config.Active(tr.Discover) {
+				expanded := tr
+				expanded.Enabled = nil
+				ok := config.ExpandTriggerExpressions(&expanded, func(text string) (string, error) {
+					return config.ExpandLLD(text, macros, false, h.SemanticsVersion)
+				}) == nil && config.ExpandTrigger(&expanded, *h) == nil
+				recordSuppressedTrigger(proto, expanded, ok)
 				continue
 			}
 			if err := config.ExpandTriggerExpressions(&tr, func(text string) (string, error) { return config.ExpandLLD(text, macros, false, h.SemanticsVersion) }); err != nil {
@@ -368,6 +436,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				}
 			}
 			if skip {
+				recordSuppressedTrigger(proto, tr, true)
 				continue
 			}
 			tr.ID = stable("lld-trigger", config.HostIdentity(*h), strconv.FormatInt(rule.ID, 10), proto.ID,
@@ -396,14 +465,38 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, fmt.Errorf("LLD trigger expansion resource limit exceeded")
 			}
 			rowTriggers = append(rowTriggers, tr)
-			rowTriggerIDs[proto.ID] = tr.ID
+			if proto.ID != "" {
+				rowTriggerIDs[proto.ID] = tr.ID
+			}
+			if proto.SourceID != "" && uniqueTriggerSource[proto.SourceID] == 1 {
+				rowTriggerIDs[proto.SourceID] = tr.ID
+			}
+			if proto.APISourceID != "" && uniqueTriggerAPI[proto.APISourceID] == 1 {
+				rowTriggerIDs[proto.APISourceID] = tr.ID
+			}
 		}
 		for i := range rowTriggers {
-			for j, dep := range rowTriggers[i].Dependencies {
+			kept := rowTriggers[i].Dependencies[:0]
+			for _, dep := range rowTriggers[i].Dependencies {
 				if id := rowTriggerIDs[dep]; id != "" {
-					rowTriggers[i].Dependencies[j] = id
+					kept = append(kept, id)
+					continue
+				}
+				if suppressedTriggerIDs[dep] {
+					continue
+				}
+				drop := false
+				for _, sup := range suppressedTriggers {
+					if config.TriggerDependencyMatches(dep, sup) {
+						drop = true
+						break
+					}
+				}
+				if !drop {
+					kept = append(kept, dep)
 				}
 			}
+			rowTriggers[i].Dependencies = kept
 		}
 		d.Triggers = append(d.Triggers, rowTriggers...)
 		for _, prototype := range rule.Discovery.Hosts {
@@ -417,13 +510,24 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 			if !config.Active(prototype.Discover) {
 				continue
 			}
-			index, err := config.DiscoveredHostIndex(matchingHosts, config.Host{Name: name, DiscoveryOwner: h.Name, DiscoveryParent: rule.ID, DiscoveryPrototype: prototype.ID, DiscoveryMacros: macros})
-			if err != nil {
-				return nil, err
+			index := -1
+			if matchingHostIndex != nil {
+				probe := config.Host{Name: name, DiscoveryOwner: h.Name, DiscoveryParent: rule.ID, DiscoveryPrototype: prototype.ID, DiscoveryMacros: macros}
+				index, err = matchingHostIndex.Match(probe)
+				if err != nil {
+					return nil, err
+				}
+				if index >= 0 && claimedMatching[index] {
+					index, err = config.DiscoveredHostIndex(matchingHosts, probe)
+					if err != nil {
+						return nil, err
+					}
+				}
 			}
 			var prior config.Host
 			if index >= 0 {
 				prior = matchingHosts[index]
+				claimedMatching[index] = true
 				matchingHosts[index].DiscoveryParent = -1 // Exclude this instance from subsequent rows.
 				prototype.Host.DiscoveryIdentity = config.HostIdentity(prior)
 			} else {
@@ -476,7 +580,7 @@ func discover(h *config.Host, rule config.Item, value string, clock int64, exist
 				return nil, fmt.Errorf("LLD host expansion limit exceeded")
 			}
 			d.Hosts = append(d.Hosts, child)
-			needsRow := func(it config.Item) bool { return it.Mode == "nested" && config.Active(it.Enabled) }
+			needsRow := func(it config.Item) bool { return it.Mode == "nested" && (config.Active(it.Enabled) || it.DiscoveryDisabled) }
 			if slices.ContainsFunc(child.Items, needsRow) || slices.ContainsFunc(prior.Items, needsRow) {
 				raw, err := rowJSON()
 				if err != nil {
@@ -618,11 +722,7 @@ func validateDiscovered(snap *config.Snapshot, d *store.DiscoveryResult) (*confi
 	if len(renames) > 0 {
 		for i := range candidate.Hosts {
 			if !updated[config.HostIdentity(candidate.Hosts[i])] {
-				copy, _, err := config.ProjectConfiguration(nil, &config.Snapshot{Hosts: candidate.Hosts[i : i+1]})
-				if err != nil {
-					return nil, err
-				}
-				candidate.Hosts[i] = copy.Hosts[0]
+				candidate.Hosts[i] = config.CloneHost(candidate.Hosts[i])
 				config.RebindHostReferences(candidate.Hosts[i:i+1], renames)
 			}
 		}

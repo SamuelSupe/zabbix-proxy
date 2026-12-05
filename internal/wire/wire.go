@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
@@ -8,7 +9,22 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 )
+
+var (
+	payloadChunkPool = sync.Pool{New: func() any { return new([256 << 10]byte) }}
+	zlibReaderPool   sync.Pool
+	zlibWriterPool   sync.Pool
+	writeBufferPool  = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+)
+
+type pooledZlibReader struct {
+	frame io.LimitedReader
+	extra [1]byte
+	br    *bufio.Reader
+	zr    io.ReadCloser
+}
 
 func Read(r io.Reader, max int) ([]byte, error) {
 	return ReadAdmitted(r, max, nil)
@@ -18,8 +34,9 @@ func Read(r io.Reader, max int) ([]byte, error) {
 // caller releases a granted reservation on read failure or after consuming the
 // returned payload. Compressed input is streamed within its declared length.
 func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) {
-	var header [5]byte
-	if _, e := io.ReadFull(r, header[:]); e != nil {
+	var head [21]byte
+	header := head[:5]
+	if _, e := io.ReadFull(r, header); e != nil {
 		return nil, e
 	}
 	if string(header[:4]) != "ZBXD" || header[4]&1 == 0 || header[4]&^byte(7) != 0 {
@@ -29,7 +46,7 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 	if header[4]&4 != 0 {
 		n = 16
 	}
-	length := make([]byte, n)
+	length := head[5 : 5+n]
 	if _, e := io.ReadFull(r, length); e != nil {
 		return nil, e
 	}
@@ -52,22 +69,45 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 		return readPayload(r, int(size))
 	}
 	// Bound the inflater's input to this frame, even if it reads ahead.
-	frame := &io.LimitedReader{R: r, N: int64(size)}
-	z, err := zlib.NewReader(frame)
+	var pz *pooledZlibReader
+	var err error
+	if v := zlibReaderPool.Get(); v != nil {
+		pz = v.(*pooledZlibReader)
+		pz.frame = io.LimitedReader{R: r, N: int64(size)}
+		pz.br.Reset(&pz.frame)
+		err = pz.zr.(zlib.Resetter).Reset(pz.br, nil)
+		if err != nil {
+			pz.br.Reset(nil)
+			pz.frame.R = nil
+			zlibReaderPool.Put(pz)
+			return nil, err
+		}
+	} else {
+		pz = &pooledZlibReader{frame: io.LimitedReader{R: r, N: int64(size)}}
+		pz.br = bufio.NewReaderSize(&pz.frame, 4096)
+		zr, zerr := zlib.NewReader(pz.br)
+		if zerr != nil {
+			return nil, zerr
+		}
+		pz.zr = zr
+	}
+	defer func() {
+		pz.zr.Close()
+		pz.br.Reset(nil)
+		pz.frame.R = nil
+		zlibReaderPool.Put(pz)
+	}()
+	payload, err := readPayload(pz.zr, int(uncompressed))
 	if err != nil {
 		return nil, err
 	}
-	defer z.Close()
-	payload, err := readPayload(z, int(uncompressed))
-	if err != nil {
-		return nil, err
-	}
-	var extra [1]byte
-	if n, err := io.ReadFull(z, extra[:]); n != 0 || err != io.EOF {
+	if n, err := io.ReadFull(pz.zr, pz.extra[:]); n != 0 || err != io.EOF {
 		return nil, fmt.Errorf("invalid decompressed length or checksum")
 	}
-	if _, err := io.CopyN(io.Discard, frame, frame.N); err != nil {
-		return nil, err
+	if pz.frame.N > 0 {
+		if _, err := io.CopyN(io.Discard, &pz.frame, pz.frame.N); err != nil {
+			return nil, err
+		}
 	}
 	return payload, nil
 }
@@ -75,41 +115,77 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 // A declared length only buys one bounded chunk until bytes arrive.
 func readPayload(r io.Reader, size int) ([]byte, error) {
 	const firstChunk = 64 << 10
-	first := make([]byte, min(firstChunk, size))
-	if _, err := io.ReadFull(r, first); err != nil {
-		return nil, err
-	}
-	if len(first) == size {
-		return first, nil
-	}
-	var storage [8][]byte
-	chunks := append(storage[:0], first)
-	nextSize := 2 * firstChunk
-	for remaining := size - len(first); remaining > 0; {
-		chunk := make([]byte, min(nextSize, remaining))
-		if _, err := io.ReadFull(r, chunk); err != nil {
+	if size <= firstChunk {
+		first := make([]byte, size)
+		if _, err := io.ReadFull(r, first); err != nil {
 			return nil, err
 		}
+		return first, nil
+	}
+	var chunkBuf [128]*[256 << 10]byte
+	var lenBuf [128]int
+	chunks := chunkBuf[:0]
+	lens := lenBuf[:0]
+	defer func() {
+		for _, c := range chunks {
+			payloadChunkPool.Put(c)
+		}
+	}()
+	nextSize := firstChunk
+	for remaining := size; remaining > 0; {
+		n := min(nextSize, remaining)
+		chunk := payloadChunkPool.Get().(*[256 << 10]byte)
 		chunks = append(chunks, chunk)
-		remaining -= len(chunk)
+		lens = append(lens, n)
+		if _, err := io.ReadFull(r, chunk[:n]); err != nil {
+			return nil, err
+		}
+		remaining -= n
 		nextSize = min(2*nextSize, 256<<10)
 	}
 	payload := make([]byte, size)
 	offset := 0
 	for i, chunk := range chunks {
-		offset += copy(payload[offset:], chunk)
-		chunks[i] = nil
+		offset += copy(payload[offset:], chunk[:lens[i]])
 	}
 	return payload, nil
 }
 func Write(w io.Writer, b []byte, compressed bool) error {
+	if uint64(len(b)) > math.MaxUint32 {
+		return fmt.Errorf("frame payload exceeds 32-bit Zabbix header limit")
+	}
+	if !compressed && len(b) <= 4096 {
+		var frame [13 + 4096]byte
+		copy(frame[:], "ZBXD")
+		frame[4] = 1
+		binary.LittleEndian.PutUint32(frame[5:], uint32(len(b)))
+		copy(frame[13:], b)
+		return writeAll(w, frame[:13+len(b)])
+	}
 	var h [13]byte
 	copy(h[:], "ZBXD")
 	h[4] = 1
 	if compressed {
 		binary.LittleEndian.PutUint32(h[9:], uint32(len(b)))
-		var buf bytes.Buffer
-		z := zlib.NewWriter(&buf)
+		buf := writeBufferPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer func() {
+			if buf.Cap() <= 256<<10 {
+				buf.Reset()
+				writeBufferPool.Put(buf)
+			}
+		}()
+		var z *zlib.Writer
+		if v := zlibWriterPool.Get(); v != nil {
+			z = v.(*zlib.Writer)
+			z.Reset(buf)
+		} else {
+			z = zlib.NewWriter(buf)
+		}
+		defer func() {
+			z.Reset(io.Discard)
+			zlibWriterPool.Put(z)
+		}()
 		if _, e := z.Write(b); e != nil {
 			return e
 		}
@@ -117,6 +193,9 @@ func Write(w io.Writer, b []byte, compressed bool) error {
 			return e
 		}
 		b = buf.Bytes()
+		if uint64(len(b)) > math.MaxUint32 {
+			return fmt.Errorf("compressed frame exceeds 32-bit Zabbix header limit")
+		}
 		h[4] |= 2
 	}
 	binary.LittleEndian.PutUint32(h[5:], uint32(len(b)))
@@ -177,6 +256,10 @@ type Value struct {
 // existing WAL records; conflicting aliases must not silently change identity.
 func (v *Value) UnmarshalJSON(data []byte) error {
 	type value Value
+	if !hasLegacyLogEventID(data) {
+		*v = Value{}
+		return json.Unmarshal(data, (*value)(v))
+	}
 	var decoded struct {
 		value
 		Canonical *int64 `json:"eventid"`
@@ -195,4 +278,58 @@ func (v *Value) UnmarshalJSON(data []byte) error {
 	}
 	*v = Value(decoded.value)
 	return nil
+}
+
+func hasLegacyLogEventID(data []byte) bool {
+	const key = "logeventid"
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		start := i + 1
+		i++
+		hasUnicodeEsc := false
+		for i < len(data) {
+			c := data[i]
+			if c == '\\' {
+				if i+1 < len(data) && data[i+1] == 'u' {
+					hasUnicodeEsc = true
+				}
+				i += 2
+				continue
+			}
+			if c == '"' {
+				break
+			}
+			i++
+		}
+		if i >= len(data) {
+			return true
+		}
+		tok := data[start:i]
+		// Only object keys (strings followed by optional whitespace and ':') can match logeventid.
+		j := i + 1
+		for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
+			j++
+		}
+		if j >= len(data) || data[j] != ':' {
+			continue
+		}
+		if hasUnicodeEsc {
+			return true
+		}
+		if len(tok) == len(key) {
+			matched := true
+			for k := 0; k < len(key); k++ {
+				if (tok[k] | 0x20) != key[k] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+	}
+	return false
 }

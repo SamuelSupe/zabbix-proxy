@@ -7,12 +7,12 @@ package snmp
 #include <stdlib.h>
 #include <stdint.h>
 
-static void proxy_snmp_init(void) {
+static void proxy_snmp_init(int load_mibs) {
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_DISABLE_PERSISTENT_LOAD,1);
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_DISABLE_PERSISTENT_SAVE,1);
  netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_MIB_ERRORS,0);
  netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,NETSNMP_DS_LIB_MIB_WARNINGS,0);
- if(!getenv("MIBS")){
+ if(!load_mibs){
   register_mib_handlers();
   char no_modules[]="[snmp] mibs :";
   // init_mib() does not process the library's queued configuration.
@@ -39,11 +39,18 @@ static char *proxy_snmp_oid(const char *name) {
  }
  return out;
 }
-static int proxy_snmp_has_hint(const char *name) {
+static int proxy_snmp_has_hint(const char *name, int *leaf_depth) {
+ *leaf_depth = 0;
  oid ids[MAX_OID_LEN];size_t n=MAX_OID_LEN;
  if(!snmp_parse_oid(name,ids,&n))return 0;
  struct tree *node=get_tree(ids,n,get_tree_head());
- return node && node->hint;
+ if(!node)return 0;
+ if(!node->child_list){
+  int depth=0;
+  for(struct tree *p=node;p;p=p->parent)depth++;
+  *leaf_depth=depth;
+ }
+ return node->hint != NULL;
 }
 static char *proxy_snmp_format(const char *name,int type,const void *data,size_t len,uint64_t integer,double real,int whole) {
  oid ids[MAX_OID_LEN],value_oid[MAX_OID_LEN];size_t n=MAX_OID_LEN,vn=MAX_OID_LEN;
@@ -94,8 +101,19 @@ var mibMu sync.Mutex
 var mibOnce sync.Once
 var mibsEnabled = strings.Trim(os.Getenv("MIBS"), ": ") != ""
 var displayHints oidCache[bool]
+var leafDisplayHints oidCache[bool]
 var symbolicOIDs oidCache[string]
 var errUnresolvedOID = errors.New("cannot resolve SNMP OID; check numeric form and installed MIBs")
+
+func initNetSNMP() {
+	mibOnce.Do(func() {
+		load := C.int(0)
+		if mibsEnabled {
+			load = 1
+		}
+		C.proxy_snmp_init(load)
+	})
+}
 
 // The MIB set is fixed at process startup. Cache negative lookups as well.
 type oidCache[V any] struct {
@@ -148,14 +166,51 @@ func hasDisplayHint(name string) bool {
 	if hint, ok := displayHints.get(resolved); ok {
 		return hint
 	}
+	for prefix := resolved; prefix != ""; {
+		if hint, ok := leafDisplayHints.get(prefix); ok {
+			return hint
+		}
+		dot := strings.LastIndexByte(prefix, '.')
+		if dot <= 0 {
+			break
+		}
+		prefix = prefix[:dot]
+	}
 	mibMu.Lock()
 	defer mibMu.Unlock()
-	mibOnce.Do(func() { C.proxy_snmp_init() })
+	initNetSNMP()
 	s := C.CString(resolved)
 	defer C.free(unsafe.Pointer(s))
-	hint := C.proxy_snmp_has_hint(s) != 0
+	var leafDepth C.int
+	hint := C.proxy_snmp_has_hint(s, &leafDepth) != 0
+	if leafDepth > 0 {
+		if col, ok := oidPrefixArcs(resolved, int(leafDepth)); ok {
+			leafDisplayHints.put(col, hint)
+			displayHints.put(resolved, hint)
+			return hint
+		}
+	}
 	displayHints.put(resolved, hint)
 	return hint
+}
+
+func oidPrefixArcs(oid string, arcs int) (string, bool) {
+	if arcs <= 0 || len(oid) == 0 || oid[0] != '.' {
+		return "", false
+	}
+	seen := 0
+	for i := 1; i < len(oid); i++ {
+		if oid[i] == '.' {
+			seen++
+			if seen == arcs {
+				return oid[:i], true
+			}
+		}
+	}
+	if seen+1 == arcs {
+		return oid, true
+	}
+	return "", false
 }
 
 // Standard aliases also work on distributions that omit IETF MIB text files.
@@ -212,7 +267,7 @@ func resolveOID(name string, lookupMIB bool) (string, error) {
 	}
 	mibMu.Lock()
 	defer mibMu.Unlock()
-	mibOnce.Do(func() { C.proxy_snmp_init() })
+	initNetSNMP()
 	s := C.CString(name)
 	defer C.free(unsafe.Pointer(s))
 	out := C.proxy_snmp_oid(s)
@@ -309,7 +364,10 @@ func formatPDU(p gosnmp.SnmpPDU, whole, fast bool) (string, error) {
 	}
 	if p.Type == gosnmp.IPAddress {
 		ip := strings.Split(string(raw), ".")
-		raw = nil
+		if len(ip) != 4 {
+			return "", fmt.Errorf("invalid SNMP IPv4 address")
+		}
+		raw = make([]byte, 0, 4)
 		for _, part := range ip {
 			n, e := strconv.ParseUint(part, 10, 8)
 			if e != nil {
@@ -320,7 +378,7 @@ func formatPDU(p gosnmp.SnmpPDU, whole, fast bool) (string, error) {
 	}
 	mibMu.Lock()
 	defer mibMu.Unlock()
-	mibOnce.Do(func() { C.proxy_snmp_init() })
+	initNetSNMP()
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
 	var data unsafe.Pointer
@@ -341,11 +399,35 @@ func formatPDU(p gosnmp.SnmpPDU, whole, fast bool) (string, error) {
 	defer C.free(unsafe.Pointer(out))
 	formatted := C.GoString(out)
 	if whole && p.Type == gosnmp.OctetString {
-		if prefix, value, ok := strings.Cut(formatted, " = STRING: "); ok && !strings.HasPrefix(value, "\"") {
-			formatted = prefix + " = STRING: " + strconv.Quote(value)
+		if prefix, value, ok := strings.Cut(formatted, " = STRING: "); ok {
+			// Net-SNMP omits outer quotes when a MIB DISPLAY-HINT formats the
+			// string. Match ParseWalk escaping (\ and " only, preserving newlines).
+			unquoted := !strings.HasPrefix(value, "\"")
+			if !unquoted && mibsEnabled {
+				var leafDepth C.int
+				unquoted = C.proxy_snmp_has_hint(cname, &leafDepth) != 0
+			}
+			if unquoted {
+				formatted = prefix + " = STRING: " + quoteWalkString(value)
+			}
 		}
 	}
 	return formatted, nil
+}
+
+func quoteWalkString(value string) string {
+	var text strings.Builder
+	text.Grow(len(value) + 2)
+	text.WriteByte('"')
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b == '\\' || b == '"' {
+			text.WriteByte('\\')
+		}
+		text.WriteByte(b)
+	}
+	text.WriteByte('"')
+	return text.String()
 }
 
 // formatNumericPDU matches the default Net-SNMP rendering for numeric walks.
@@ -369,10 +451,7 @@ func formatNumericPDU(name string, kind gosnmp.Asn1BER, raw []byte, number uint6
 	case gosnmp.Counter64:
 		return prefix + "Counter64: " + strconv.FormatUint(number, 10), true
 	case gosnmp.TimeTicks, gosnmp.Uinteger32:
-		if int64(number) > math.MaxUint32 {
-			number = uint64(uint32(number))
-		}
-		return prefix + strconv.FormatUint(number, 10), true
+		return prefix + strconv.FormatUint(uint64(uint32(number)), 10), true
 	case gosnmp.ObjectIdentifier:
 		if oid, ok := numericOID(string(raw)); ok {
 			return prefix + "OID: " + oid, true
@@ -390,6 +469,7 @@ func formatNumericPDU(name string, kind gosnmp.Asn1BER, raw []byte, number uint6
 	case gosnmp.EndOfMibView:
 		return prefix + "No more variables left in this MIB View (It is past the end of the MIB tree)", true
 	case gosnmp.OpaqueFloat, gosnmp.OpaqueDouble:
+		// Net-SNMP's sprint_realloc_double emits "Opaque: Float: " for both float and double.
 		if kind == gosnmp.OpaqueFloat {
 			real = float64(float32(real))
 		}

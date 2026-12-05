@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {localOverride,sameValue,parseRoute,routeHash,filterRows,rowsFor,putObject,removeObject,boundHosts} from './api.js';
+import {api,localOverride,sameValue,parseRoute,routeHash,filterRows,rowsFor,putObject,removeObject,boundHosts,parseCommaList,triggerIdentity,defaultScopedObject} from './api.js';
 
 test('editing one inherited macro preserves future inheritance of untouched values',()=>{
  const initial={host:'h',macros:{'{$CPU}':'75','{$FS}':'85'},enabled:true};
@@ -108,4 +108,45 @@ test('console language survives reload and keeps diagnostic details and field va
   if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
   else delete globalThis.localStorage;
  }
+});
+
+test('api preserves HTTP status on non-JSON error responses and passes AbortSignal', async () => {
+ const originalFetch = globalThis.fetch;
+ let seenSignal = null;
+ const controller = new AbortController();
+ globalThis.fetch = async (_url, init) => {
+  seenSignal = init.signal;
+  return {
+   ok: false,
+   status: 502,
+   text: async () => '<html>Bad Gateway</html>',
+  };
+ };
+ try {
+  await assert.rejects(
+   api('status', 'GET', undefined, {signal: controller.signal}),
+   err => err.status === 502 && err.message.includes('Bad Gateway')
+  );
+  assert.equal(seenSignal, controller.signal);
+ } finally {
+  globalThis.fetch = originalFetch;
+ }
+});
+
+test('scoped item defaults follow selected owner and comma/trigger helpers stay stable', () => {
+ const workspace = {
+  effective: {
+   hosts: [
+    {host: 'agent-only', allowed_ips: ['127.0.0.1']},
+    {host: 'switch-1', snmp_interfaces: [{id: 'snmp1', address: '10.0.0.1:161', version: '2c'}]},
+   ],
+   templates: [{name: 'Base'}],
+  },
+ };
+ assert.equal(defaultScopedObject('items', workspace, {host: 'agent-only'}).mode, 'active');
+ assert.equal(defaultScopedObject('items', workspace, {host: 'switch-1'}).mode, 'snmp');
+ assert.equal(defaultScopedObject('items', workspace, {template: 'Base'}).mode, 'active');
+ assert.deepEqual(parseCommaList('127.0.0.1, 10.0.0.0/24, '), ['127.0.0.1', '10.0.0.0/24']);
+ assert.equal(triggerIdentity({name: 'High CPU'}), 'High CPU');
+ assert.equal(triggerIdentity({id: 'trig-1', name: 'High CPU'}), 'trig-1');
 });

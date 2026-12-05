@@ -10,7 +10,102 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+type jsonPathFastKind uint8
+
+const (
+	jsonPathFastNone jsonPathFastKind = iota
+	jsonPathFastDefinite
+	jsonPathFastLength
+	jsonPathFastFirst
+	jsonPathFastSuffix
+)
+
+type compiledJSONPath struct {
+	steps      []jsonSelector
+	fastKind   jsonPathFastKind
+	prefixLen  int // number of definite name/index steps before trailing op
+	streamable bool
+}
+
+type jsonPathCacheKey struct {
+	path         string
+	definiteOnly bool
+}
+
+var (
+	jsonPathCacheMu sync.RWMutex
+	jsonPathCache   = make(map[jsonPathCacheKey]compiledJSONPath, 256)
+)
+
+const maxJSONPathCacheEntries = 4096
+
+func classifyJSONPath(steps []jsonSelector) (jsonPathFastKind, int, bool) {
+	if len(steps) == 0 {
+		return jsonPathFastDefinite, 0, true
+	}
+	last := steps[len(steps)-1]
+	kind := jsonPathFastNone
+	prefixLen := len(steps)
+	switch {
+	case last.suffix:
+		kind = jsonPathFastSuffix
+		prefixLen = len(steps) - 1
+	case last.function == "length":
+		kind = jsonPathFastLength
+		prefixLen = len(steps) - 1
+	case last.function == "first":
+		kind = jsonPathFastFirst
+		prefixLen = len(steps) - 1
+	case last.function != "":
+		return jsonPathFastNone, 0, false
+	default:
+		kind = jsonPathFastDefinite
+	}
+	streamable := true
+	for i := range prefixLen {
+		sel := steps[i]
+		if sel.filter != nil || sel.recursive || sel.wildcard || sel.slice || sel.suffix || sel.function != "" || len(sel.names)+len(sel.indexes) != 1 {
+			return jsonPathFastNone, 0, false
+		}
+		if len(sel.indexes) == 1 && sel.indexes[0] < 0 {
+			streamable = false
+		}
+	}
+	return kind, prefixLen, streamable
+}
+
+func cachedJSONPath(path string, definiteOnly bool) (compiledJSONPath, error) {
+	key := jsonPathCacheKey{path: path, definiteOnly: definiteOnly}
+	jsonPathCacheMu.RLock()
+	compiled, ok := jsonPathCache[key]
+	jsonPathCacheMu.RUnlock()
+	if ok {
+		return compiled, nil
+	}
+	steps, err := parseJSONPath(path, definiteOnly)
+	if err != nil {
+		return compiledJSONPath{}, err
+	}
+	kind, prefixLen, streamable := classifyJSONPath(steps)
+	compiled = compiledJSONPath{
+		steps:      steps,
+		fastKind:   kind,
+		prefixLen:  prefixLen,
+		streamable: streamable,
+	}
+	if len(path) <= 1024 {
+		jsonPathCacheMu.Lock()
+		if len(jsonPathCache) >= maxJSONPathCacheEntries {
+			clear(jsonPathCache)
+		}
+		jsonPathCache[key] = compiled
+		jsonPathCacheMu.Unlock()
+	}
+	return compiled, nil
+}
 
 var errJSONPathNoMatch = errors.New("JSONPath has no matching value")
 
@@ -32,11 +127,18 @@ func jsonPath(value, path string) (string, error) {
 	if !strings.HasPrefix(path, "$") {
 		return "", fmt.Errorf("JSONPath must start with $")
 	}
-	root, err := decodeJSON(value)
+	compiled, err := cachedJSONPath(path, false)
 	if err != nil {
 		return "", err
 	}
-	return selectedJSONText(root, path)
+	if compiled.fastKind != jsonPathFastNone && compiled.streamable {
+		return streamJSONPath(value, compiled)
+	}
+	doc, err := parseJSONDoc(value)
+	if err != nil {
+		return "", err
+	}
+	return selectedJSONDocTextCompiled(doc, compiled)
 }
 func decodeJSON(value string) (any, error) {
 	var root any
@@ -64,14 +166,14 @@ func selectedJSONText(root any, path string) (string, error) {
 // Filter operands use definite paths. Missing properties remain missing instead
 // of becoming a JSON string that could accidentally compare as a scalar.
 func selectJSON(root, current any, path string, definiteOnly bool) (any, bool, error) {
-	steps, err := parseJSONPath(path, definiteOnly)
+	compiled, err := cachedJSONPath(path, definiteOnly)
 	if err != nil {
 		return nil, false, err
 	}
 	if path[0] == '@' {
-		return runJSONPath(root, current, steps)
+		return runJSONPath(root, current, compiled.steps)
 	}
-	return runJSONPath(root, root, steps)
+	return runJSONPath(root, root, compiled.steps)
 }
 func parseJSONPath(path string, definiteOnly bool) ([]jsonSelector, error) {
 	var steps []jsonSelector
@@ -239,11 +341,21 @@ const maxJSONPathVisits = 1000000
 const maxJSONPathWorkBytes = 32 << 20
 
 func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
-	matches := []jsonMatch{{value: current}}
+	var initMatch [1]jsonMatch
+	initMatch[0] = jsonMatch{value: current}
+	matches := initMatch[:]
 	work := jsonPathWork{root: root, bytes: maxJSONPathWorkBytes}
 	matched := 0
 	indefinite := false
-	for _, sel := range steps {
+	needName := false
+	for _, s := range steps {
+		if s.suffix {
+			needName = true
+			break
+		}
+	}
+	for stepIdx := 0; stepIdx < len(steps); stepIdx++ {
+		sel := steps[stepIdx]
 		if sel.suffix {
 			if len(matches) == 0 {
 				return nil, false, fmt.Errorf("invalid JSONPath name suffix")
@@ -254,6 +366,44 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 			continue
 		}
 		if sel.function != "" {
+			if sel.function == "length" {
+				if !indefinite && len(matches) == 1 {
+					a, ok := matches[0].value.([]any)
+					if !ok {
+						return nil, false, fmt.Errorf("JSONPath function expects an array")
+					}
+					matches = initMatch[:1]
+					matches[0] = jsonMatch{value: len(a)}
+				} else {
+					n := len(matches)
+					matches = initMatch[:1]
+					matches[0] = jsonMatch{value: n}
+				}
+				indefinite = false
+				continue
+			}
+			if sel.function == "first" {
+				if !indefinite && len(matches) == 1 {
+					a, ok := matches[0].value.([]any)
+					if !ok {
+						return nil, false, fmt.Errorf("JSONPath function expects an array")
+					}
+					if len(a) == 0 {
+						return nil, false, fmt.Errorf("JSONPath function has no values")
+					}
+					matches = initMatch[:1]
+					matches[0] = jsonMatch{value: a[0]}
+				} else {
+					if len(matches) == 0 {
+						return nil, false, fmt.Errorf("JSONPath function has no values")
+					}
+					first := matches[0].value
+					matches = initMatch[:1]
+					matches[0] = jsonMatch{value: first}
+				}
+				indefinite = false
+				continue
+			}
 			values := make([]any, len(matches))
 			for i, m := range matches {
 				values[i] = m.value
@@ -262,11 +412,126 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 			if err != nil {
 				return nil, false, err
 			}
-			matches = []jsonMatch{{value: v}}
+			matches = initMatch[:1]
+			matches[0] = jsonMatch{value: v}
 			indefinite = false
 			continue
 		}
 		indefinite = indefinite || sel.wildcard || sel.recursive || sel.filter != nil || sel.slice || len(sel.names)+len(sel.indexes) > 1
+		// Fused count-only path when a trailing .length() immediately follows a
+		// non-recursive indefinite selector (e.g. $.items[?(@ == 1)].length()).
+		countOnly := !needName && indefinite && !sel.recursive && stepIdx+1 == len(steps)-1 && steps[stepIdx+1].function == "length"
+		if countOnly {
+			count := 0
+			for _, m := range matches {
+				object, isObject := m.value.(map[string]any)
+				array, _ := m.value.([]any)
+				iterate := sel.wildcard || sel.filter != nil
+				n := len(sel.names) + len(sel.indexes)
+				start, end := 0, len(array)
+				if sel.slice {
+					if sel.start != nil {
+						start = boundedIndex(*sel.start, len(array))
+					}
+					if sel.end != nil {
+						end = boundedIndex(*sel.end, len(array))
+					}
+					n = max(0, end-start)
+				}
+				if iterate {
+					n += len(object) + len(array)
+				}
+				work.visited += max(1, n)
+				if work.visited > maxJSONPathVisits {
+					return nil, false, fmt.Errorf("JSONPath traversal limit exceeded")
+				}
+				if sel.wildcard && len(object)+len(array) > maxJSONPathMatches-matched {
+					return nil, false, fmt.Errorf("JSONPath match limit exceeded")
+				}
+				inc := func() error {
+					matched++
+					if matched > maxJSONPathMatches {
+						return fmt.Errorf("JSONPath match limit exceeded")
+					}
+					count++
+					return nil
+				}
+				if sel.wildcard || sel.filter != nil {
+					if isObject {
+						keys := make([]string, 0, len(object))
+						for k := range object {
+							keys = append(keys, k)
+						}
+						sort.Strings(keys)
+						for _, k := range keys {
+							if sel.filter != nil {
+								ok, err := sel.filter.matches(object[k], &work)
+								if err != nil {
+									return nil, false, err
+								}
+								if !ok {
+									continue
+								}
+							}
+							if err := inc(); err != nil {
+								return nil, false, err
+							}
+						}
+					}
+					for _, v := range array {
+						if sel.filter != nil {
+							ok, err := sel.filter.matches(v, &work)
+							if err != nil {
+								return nil, false, err
+							}
+							if !ok {
+								continue
+							}
+						}
+						if err := inc(); err != nil {
+							return nil, false, err
+						}
+					}
+				} else if isObject {
+					for _, k := range sel.names {
+						if _, ok := object[k]; ok {
+							if err := inc(); err != nil {
+								return nil, false, err
+							}
+						}
+					}
+				} else if sel.slice {
+					for i := start; i < end; i++ {
+						if err := inc(); err != nil {
+							return nil, false, err
+						}
+					}
+				} else if len(array) > 0 {
+					indexes := sel.indexes
+					if len(indexes) > 1 && indexes[0] < 0 {
+						indexes = slices.Clone(indexes)
+						for i, k := range indexes {
+							if k < 0 {
+								indexes[i] += len(array)
+							}
+						}
+						slices.Sort(indexes)
+						indexes = slices.Compact(indexes)
+					}
+					for _, i := range indexes {
+						if len(sel.indexes) == 1 && i < 0 {
+							i += len(array)
+						}
+						if i >= 0 && i < len(array) {
+							if err := inc(); err != nil {
+								return nil, false, err
+							}
+						}
+					}
+				}
+			}
+			return count, true, nil
+		}
 		var next []jsonMatch
 		appendMatch := func(child jsonMatch) error {
 			matched++
@@ -324,26 +589,42 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 					return appendMatch(m)
 				}
 				for _, k := range keys {
-					if err := accept(jsonMatch{object[k], k}); err != nil {
+					name := ""
+					if needName {
+						name = k
+					}
+					if err := accept(jsonMatch{object[k], name}); err != nil {
 						return err
 					}
 				}
 				for i, v := range array {
-					if err := accept(jsonMatch{v, strconv.Itoa(i)}); err != nil {
+					name := ""
+					if needName {
+						name = strconv.Itoa(i)
+					}
+					if err := accept(jsonMatch{v, name}); err != nil {
 						return err
 					}
 				}
 			} else if isObject {
 				for _, k := range sel.names {
 					if v, ok := object[k]; ok {
-						if err := appendMatch(jsonMatch{v, k}); err != nil {
+						name := ""
+						if needName {
+							name = k
+						}
+						if err := appendMatch(jsonMatch{v, name}); err != nil {
 							return err
 						}
 					}
 				}
 			} else if sel.slice {
 				for i := start; i < end; i++ {
-					if err := appendMatch(jsonMatch{array[i], strconv.Itoa(i)}); err != nil {
+					name := ""
+					if needName {
+						name = strconv.Itoa(i)
+					}
+					if err := appendMatch(jsonMatch{array[i], name}); err != nil {
 						return err
 					}
 				}
@@ -364,7 +645,11 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 						i += len(array)
 					}
 					if i >= 0 && i < len(array) {
-						if err := appendMatch(jsonMatch{array[i], strconv.Itoa(i)}); err != nil {
+						name := ""
+						if needName {
+							name = strconv.Itoa(i)
+						}
+						if err := appendMatch(jsonMatch{array[i], name}); err != nil {
 							return err
 						}
 					}
@@ -492,11 +777,25 @@ func jsonPathFunction(name string, values []any, indefinite bool) (any, error) {
 	}
 	sum, min, max := 0.0, math.Inf(1), math.Inf(-1)
 	for _, v := range values {
-		s, e := jsonText(v)
-		if e != nil {
-			return nil, e
+		var n float64
+		var e error
+		switch x := v.(type) {
+		case json.Number:
+			n, e = x.Float64()
+		case float64:
+			n = x
+		case int:
+			n = float64(x)
+		case int64:
+			n = float64(x)
+		case string:
+			if len(x) > maxPreprocessBytes {
+				return nil, fmt.Errorf("JSONPath output exceeds 32 MiB")
+			}
+			n, e = strconv.ParseFloat(x, 64)
+		default:
+			return nil, fmt.Errorf("JSONPath aggregate requires finite numbers")
 		}
-		n, e := strconv.ParseFloat(s, 64)
 		if e != nil || math.IsInf(n, 0) || math.IsNaN(n) {
 			return nil, fmt.Errorf("JSONPath aggregate requires finite numbers")
 		}

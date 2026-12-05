@@ -100,12 +100,14 @@ func extendedValueFunction(name string, v []val) (val, bool) {
 	}
 	switch name {
 	case "bytelength", "bitlength":
-		if n, ok := asUint(a); ok {
-			length := bits.Len64(n)
-			if name == "bytelength" {
-				length = (length + 7) / 8
+		if a.integer || (!a.str && a.known && a.n == math.Trunc(a.n)) {
+			if n, ok := asUint(a); ok {
+				length := bits.Len64(n)
+				if name == "bytelength" {
+					length = (length + 7) / 8
+				}
+				return num(float64(length)), true
 			}
-			return num(float64(length)), true
 		}
 		length := len(valueString(a))
 		if name == "bitlength" {
@@ -262,8 +264,12 @@ func extendedValueFunction(name string, v []val) (val, bool) {
 		if p != math.Trunc(p) || p < 0 || p > 15 {
 			return val{}, true
 		}
-		scale := math.Pow10(int(p))
-		result = math.Trunc(x*scale) / scale
+		if math.Abs(x) >= 1<<53 {
+			result = x
+		} else {
+			scale := math.Pow10(int(p))
+			result = math.Trunc(x*scale) / scale
+		}
 	default:
 		if !statisticalFunctions[name] {
 			return val{}, false
@@ -304,40 +310,60 @@ func statistics(name string, values []float64) val {
 	for _, v := range values {
 		mean += v / float64(len(values))
 	}
-	second, third, fourth := 0.0, 0.0, 0.0
+	maxAbsDev := 0.0
 	for _, v := range values {
-		d := v - mean
-		second += d * d
-		third += d * d * d
-		fourth += d * d * d * d
+		if d := math.Abs(v - mean); d > maxAbsDev {
+			maxAbsDev = d
+		}
 	}
 	n := float64(len(values))
-	variance := second / n
+	if maxAbsDev == 0 {
+		switch name {
+		case "varpop", "stddevpop":
+			return num(0)
+		case "varsamp", "stddevsamp":
+			if len(values) < 2 {
+				return val{}
+			}
+			return num(0)
+		default:
+			return val{}
+		}
+	}
+	second, third, fourth := 0.0, 0.0, 0.0
+	for _, v := range values {
+		d := (v - mean) / maxAbsDev
+		d2 := d * d
+		second += d2
+		third += d2 * d
+		fourth += d2 * d2
+	}
+	normVar := second / n
 	switch name {
 	case "varpop":
-		return num(variance)
+		return num(normVar * maxAbsDev * maxAbsDev)
 	case "varsamp":
 		if len(values) < 2 {
 			return val{}
 		}
-		return num(second / (n - 1))
+		return num((second / (n - 1)) * maxAbsDev * maxAbsDev)
 	case "stddevpop":
-		return num(math.Sqrt(variance))
+		return num(math.Sqrt(normVar) * maxAbsDev)
 	case "stddevsamp":
 		if len(values) < 2 {
 			return val{}
 		}
-		return num(math.Sqrt(second / (n - 1)))
+		return num(math.Sqrt(second/(n-1)) * maxAbsDev)
 	case "skewness":
-		if variance == 0 {
+		if normVar == 0 {
 			return val{}
 		}
-		return num(third / n / math.Pow(variance, 1.5))
+		return num((third / n) / math.Pow(normVar, 1.5))
 	case "kurtosis":
-		if variance == 0 {
+		if normVar == 0 {
 			return val{}
 		}
-		return num(fourth / n / (variance * variance))
+		return num((fourth / n) / (normVar * normVar))
 	}
 	return val{}
 }

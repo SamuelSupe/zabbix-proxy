@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"maps"
+	"os"
+	"sync/atomic"
 	"time"
 
 	"zabbix-proxy/internal/config"
@@ -17,6 +19,8 @@ type agentAdmission struct {
 	frequency     int64
 	values        []wire.Value
 	done          chan struct{}
+	claimed       bool
+	canceled      bool
 	accepted      int
 	failed        int
 	err           error
@@ -50,16 +54,40 @@ func (g *agentAdmissionGroup) add(t transaction) {
 	}
 }
 
-func (s *Store) enqueueAgentAdmission(request *agentAdmission) {
+func (s *Store) enqueueAgentAdmission(request *agentAdmission) (int, int, error) {
+	if err := request.ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	request.done = make(chan struct{})
 	s.agentMu.Lock()
+	if s.agentClosed {
+		s.agentMu.Unlock()
+		return 0, 0, os.ErrClosed
+	}
 	s.agentQueue = append(s.agentQueue, request)
 	if !s.agentWriting {
 		s.agentWriting = true
-		go s.writeAgentAdmissions()
+		done := make(chan struct{})
+		s.agentDone = done
+		go s.writeAgentAdmissions(done)
 	}
 	s.agentMu.Unlock()
-	<-request.done
+	select {
+	case <-request.done:
+		return request.accepted, request.failed, request.err
+	case <-request.ctx.Done():
+		s.agentMu.Lock()
+		if !request.claimed {
+			request.canceled = true
+			s.agentMu.Unlock()
+			return 0, 0, request.ctx.Err()
+		}
+		s.agentMu.Unlock()
+		// Once claimed by the group committer, wait for the real commit outcome so
+		// the caller does not race on request.values or unpin its snapshot early.
+		<-request.done
+		return request.accepted, request.failed, request.err
+	}
 }
 
 func (s *Store) stageAgentStatus(request *agentAdmission, group *agentAdmissionGroup) {
@@ -88,18 +116,25 @@ func (s *Store) stageAgentStatus(request *agentAdmission, group *agentAdmissionG
 	}
 }
 
-func (s *Store) writeAgentAdmissions() {
+func (s *Store) writeAgentAdmissions(done chan struct{}) {
+	defer close(done)
 	for {
 		s.agentMu.Lock()
 		if len(s.agentQueue) == 0 {
 			s.agentQueue = nil
 			s.agentWriting = false
+			s.agentDone = nil
 			s.agentMu.Unlock()
 			return
 		}
 		var group []*agentAdmission
 		bytes := 0
+		consumed := 0
 		for _, request := range s.agentQueue {
+			if request.canceled {
+				consumed++
+				continue
+			}
 			estimate := len(request.values) * 512
 			for _, value := range request.values {
 				estimate += 6 * (len(value.Key) + len(value.Host) + len(value.Source))
@@ -111,12 +146,16 @@ func (s *Store) writeAgentAdmissions() {
 				break
 			}
 			bytes += estimate
+			request.claimed = true
 			group = append(group, request)
+			consumed++
 		}
-		clear(s.agentQueue[:len(group)])
-		s.agentQueue = s.agentQueue[len(group):]
+		clear(s.agentQueue[:consumed])
+		s.agentQueue = s.agentQueue[consumed:]
 		s.agentMu.Unlock()
-		s.commitAgentAdmissions(group)
+		if len(group) > 0 {
+			s.commitAgentAdmissions(group)
+		}
 	}
 }
 
@@ -134,10 +173,62 @@ func (s *Store) commitAgentAdmissions(requests []*agentAdmission) {
 	if len(requests) == 0 {
 		return
 	}
-	// A canceled caller must not change whether other requests in this group
-	// commit. The deadline bounds admission waits and remote WAL replication.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	// Derive the group commit context from the active callers so caller
+	// cancellations propagate immediately and deadlines stay bounded at 60s.
+	now := time.Now()
+	defaultDeadline := now.Add(10 * time.Second)
+	maxAllowed := now.Add(60 * time.Second)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if len(requests) == 1 {
+		rctx := requests[0].ctx
+		if d, ok := rctx.Deadline(); ok && !d.After(maxAllowed) {
+			ctx = rctx
+		} else {
+			d = defaultDeadline
+			if rd, ok := rctx.Deadline(); ok && rd.After(maxAllowed) {
+				d = maxAllowed
+			}
+			ctx, cancel = context.WithDeadline(rctx, d)
+			defer cancel()
+		}
+	} else {
+		var maxDeadline time.Time
+		for _, r := range requests {
+			d, ok := r.ctx.Deadline()
+			if !ok {
+				d = defaultDeadline
+			}
+			if d.After(maxDeadline) {
+				maxDeadline = d
+			}
+		}
+		if maxDeadline.After(maxAllowed) {
+			maxDeadline = maxAllowed
+		}
+		ctx, cancel = context.WithDeadline(context.Background(), maxDeadline)
+		defer cancel()
+		var remaining atomic.Int64
+		remaining.Store(int64(len(requests)))
+		var stops [16]func() bool
+		nStops := 0
+		for _, r := range requests {
+			if r.ctx.Done() == nil {
+				continue
+			}
+			stops[nStops] = context.AfterFunc(r.ctx, func() {
+				if remaining.Add(-1) == 0 {
+					cancel()
+				}
+			})
+			nStops++
+		}
+		defer func() {
+			for i := 0; i < nStops; i++ {
+				stops[i]()
+			}
+		}()
+	}
 	s.mu.Lock()
 	err := s.ready(ctx)
 	if err == nil {

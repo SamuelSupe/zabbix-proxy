@@ -56,18 +56,26 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 				// to event macros before the database inventory column truncates it.
 				if refHost.InventoryMode == "AUTOMATIC" {
 					for _, item := range refHost.Items {
-						if item.InventoryLink == "" {
+						if item.InventoryLink == "" || item.ValueType == "log" {
 							continue
 						}
 						for _, sample := range r.History {
 							if sample.ItemID != item.ID {
 								continue
 							}
-							value, err := formatItemValue(item, inventoryBuffer(sample.Value), refHost.Timezone)
+							raw := sample.Value
+							if n := strings.IndexByte(raw, 0); n >= 0 {
+								raw = raw[:n]
+							}
+							value, err := formatItemValue(item, inventoryBuffer(raw), refHost.Timezone)
 							if err != nil {
 								return nil, err
 							}
-							inventory[item.InventoryLink] = inventoryBuffer(value)
+							value = inventoryBuffer(value)
+							if n := strings.IndexByte(value, 0); n >= 0 {
+								value = value[:n]
+							}
+							inventory[item.InventoryLink] = value
 						}
 					}
 				}
@@ -151,7 +159,7 @@ func (e *Engine) eventValues(ctx context.Context, s *config.Snapshot, h *config.
 		}
 	}
 	for i, call := range tp.functionSlots {
-		v := call.eval(evaluate)
+		v := call.evalWithRegex(evaluate, h.RegularExpressions)
 		if first, _ := ctx.Value(evaluationReadErrorKey{}).(*error); first != nil && *first != nil {
 			return nil, *first
 		}

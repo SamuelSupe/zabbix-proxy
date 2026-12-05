@@ -28,6 +28,7 @@ type Engine struct {
 	eventClock   func() time.Time
 	mu           sync.Mutex
 	versions     [16]compiledVersion
+	hotVersion   atomic.Pointer[compiledVersion]
 	publishMu    sync.Mutex
 	lastEviction atomic.Int64
 }
@@ -90,12 +91,18 @@ func (e *Engine) Process(ctx context.Context, in *store.Input) (store.Result, er
 type executionPlanKey struct{}
 
 func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snapshot, plan *executionPlan) (store.Result, error) {
-	ctx = context.WithValue(ctx, executionPlanKey{}, plan)
-	r := store.Result{State: map[string]string{}}
+	var r store.Result
+	ensureState := func() map[string]string {
+		if r.State == nil {
+			r.State = map[string]string{}
+		}
+		return r.State
+	}
 	if in.Kind == "host-object" {
 		return e.hostObject(ctx, snap, in, plan.lookup.hosts[in.Host])
 	}
 	if in.Kind == "manual-close" {
+		ensureState()
 		return e.closeProblem(ctx, plan.lookup.hosts[in.Host], in, r)
 	}
 	timer := in.Kind == "timer" || in.Kind == "" && in.Value.Key == "__proxy_timer__" && in.Value.Value == nil
@@ -106,6 +113,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 	h := &snap.Hosts[target.host]
 	it := &h.Items[target.item]
 	if !timer && snap.HostObjects != nil && config.Active(snap.HostObjects.Enabled) && (it.Mode == "active" || it.Mode == "passive") {
+		ensureState()
 		if err := e.observeHost(ctx, in, *it, &r); err != nil {
 			return r, err
 		}
@@ -120,7 +128,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		return e.readState(ctx, k)
 	}
 	var discoveryGraph *config.Snapshot
-	itemUpdates := make(map[string]string)
+	var itemUpdates map[string]string
 	usedBytes := resultMetadataBytes(&r)
 	var process func(config.Item, string, string, *parsedPayload) error
 	process = func(item config.Item, raw, problem string, cache *parsedPayload) error {
@@ -128,23 +136,46 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			return nil
 		}
 		item.PreprocessingEpoch = snap.PreprocessingEpochs[item.ID]
-		clear(itemUpdates)
+		if itemUpdates != nil {
+			clear(itemUpdates)
+		}
 		staged := store.Result{State: itemUpdates}
+		ensureStagedState := func() map[string]string {
+			if staged.State == nil {
+				itemUpdates = make(map[string]string)
+				staged.State = itemUpdates
+			}
+			return staged.State
+		}
 		var candidate *config.Snapshot
 		discoveryBytes := 0
 		value := raw
 		discard := false
 		ranPreprocessing := false
+		startIdx := 0
 		var err error
 		if problem != "" && in.Kind != "calculated" {
-			value, discard, problem, err = unsupportedValue(item, problem)
+			var matchedIdx int
+			value, discard, problem, matchedIdx, err = unsupportedValueIndex(item, problem)
 			if err != nil {
 				problem = err.Error()
+			} else if matchedIdx >= 0 {
+				startIdx = matchedIdx + 1
 			}
 		}
 		if problem == "" && !discard {
 			ranPreprocessing = true
+			hasStateful := false
+			for _, s := range item.Preprocessing {
+				if statefulStep(s.Type) {
+					hasStateful = true
+					break
+				}
+			}
 			var stateErr error
+			if hasStateful {
+				ensureStagedState()
+			}
 			read := func(key string) (string, error) {
 				if stateErr != nil {
 					return "", stateErr
@@ -153,7 +184,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 				raw, stateErr = get(key)
 				return raw, stateErr
 			}
-			value, discard, err = preprocessPipelineWithJS(ctx, item, value, in.Value.Clock, in.Value.NS, read, staged.State, true, nil, e.scriptRuntime(item), cache)
+			value, discard, err = preprocessPipelineWithJSFrom(ctx, item, value, in.Value.Clock, in.Value.NS, read, staged.State, true, nil, e.scriptRuntime(item), cache, startIdx)
 			if stateErr != nil {
 				return stateErr
 			}
@@ -206,7 +237,10 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 				}
 			}
 		}
-		stateKey := fmt.Sprintf("item:%d", item.ID)
+		stateKey := plan.stateKeys[item.ID]
+		if stateKey == "" {
+			stateKey = "item:" + strconv.FormatInt(item.ID, 10)
+		}
 		stored, readErr := get(stateKey)
 		if readErr != nil {
 			return readErr
@@ -222,8 +256,10 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			remaining = maxMasterResultBytes - usedBytes
 		}
 		size := discoveryBytes
+		overBudget := false
 		switch {
 		case problem != "":
+			ensureStagedState()
 			if !ranPreprocessing {
 				resetPreprocessing(item, staged.State)
 			}
@@ -239,7 +275,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 					return err
 				}
 				staged.Outputs = append(staged.Outputs, o)
-				staged.State[stateKey] = ""
+				ensureStagedState()[stateKey] = ""
 			}
 			if !discard && item.Discovery == nil {
 				sample := store.Sample{ItemID: item.ID, Clock: in.Value.Clock, NS: in.Value.NS, Value: value, Type: item.ValueType}
@@ -255,11 +291,19 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 					size = remaining + 1
 				}
 				if size <= remaining {
-					if err := e.updateInventory(snap, h, item, value, &staged); err != nil {
-						return err
+					if item.InventoryLink != "" {
+						ensureStagedState()
+						if err := e.updateInventory(snap, h, item, value, &staged); err != nil {
+							return err
+						}
 					}
-					if err := e.accumulateTrend(ctx, item, sample, &staged, r.State); err != nil {
-						return err
+					if item.Trends != "0" && (sample.Type == "float" || sample.Type == "uint") {
+						if err := e.accumulateTrend(ctx, item, sample, &staged, r.State); err != nil {
+							return err
+						}
+						if staged.State != nil {
+							itemUpdates = staged.State
+						}
 					}
 					o, err := plan.sample(in, h, item, value)
 					if err != nil {
@@ -267,11 +311,14 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 					}
 					staged.History = append(staged.History, sample)
 					staged.Outputs = append(staged.Outputs, o)
+				} else {
+					overBudget = true
 				}
 			}
 		}
 		size += resultMetadataBytes(&staged)
-		if size > 0 && size > remaining {
+		if overBudget || (size > 0 && size > remaining) {
+			ensureStagedState()
 			clear(staged.State)
 			resetPreprocessing(item, staged.State)
 			staged.History, staged.Outputs, staged.Discoveries, candidate = nil, nil, nil, nil
@@ -281,9 +328,23 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			size = resultMetadataBytes(&staged)
 		}
 		usedBytes += size
-		maps.Copy(r.State, staged.State)
-		r.Outputs = append(r.Outputs, staged.Outputs...)
-		r.History = append(r.History, staged.History...)
+		if len(staged.State) > 0 {
+			maps.Copy(ensureState(), staged.State)
+		}
+		if len(staged.Outputs) > 0 {
+			if len(r.Outputs) == 0 {
+				r.Outputs = staged.Outputs
+			} else {
+				r.Outputs = append(r.Outputs, staged.Outputs...)
+			}
+		}
+		if len(staged.History) > 0 {
+			if len(r.History) == 0 {
+				r.History = staged.History
+			} else {
+				r.History = append(r.History, staged.History...)
+			}
+		}
 		if candidate != nil {
 			discoveryGraph = candidate
 			r.Discoveries = append(r.Discoveries, staged.Discoveries...)
@@ -292,6 +353,9 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			return nil
 		}
 		deps := plan.dependents[item.ID]
+		if len(deps) == 0 {
+			return nil
+		}
 		if cache == nil || value != cache.raw {
 			cache = nil
 			if len(deps) > 1 {
@@ -306,24 +370,25 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		return nil
 	}
 	if in.Kind == "calculated" {
-		r.State[fmt.Sprintf("calculated:queued:%d", it.ID)] = ""
+		ctx = context.WithValue(ctx, executionPlanKey{}, plan)
+		ensureState()[fmt.Sprintf("calculated:queued:%d", it.ID)] = ""
 		tree := plan.formulas[it.ID]
 		if tree == nil {
 			return r, fmt.Errorf("missing compiled calculated item")
 		}
 		var readErr error
 		evalCtx := context.WithValue(ctx, evaluationReadErrorKey{}, &readErr)
-		value := tree.eval(func(fn string, args []string) val {
+		value := tree.evalWithRegex(func(fn string, args []string) val {
 			if readErr != nil {
 				return val{}
 			}
 			return e.function(evalCtx, snap, h, in, &r, fn, args)
-		})
+		}, h.RegularExpressions)
 		if readErr != nil {
 			return r, readErr
 		}
 		problem, raw := "", ""
-		if !value.known || value.str || value.vector || math.IsNaN(value.n) || math.IsInf(value.n, 0) {
+		if !value.known || value.vector || (!value.str && (math.IsNaN(value.n) || math.IsInf(value.n, 0))) {
 			problem = "calculated expression cannot be evaluated"
 		} else {
 			raw = valueString(value)
@@ -333,7 +398,7 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 		}
 	}
 	if in.Kind == "internal" {
-		r.State[fmt.Sprintf("calculated:queued:%d", it.ID)] = ""
+		ensureState()[fmt.Sprintf("calculated:queued:%d", it.ID)] = ""
 	}
 	if in.Value.Value != nil {
 		problem := ""
@@ -344,65 +409,76 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 			return r, err
 		}
 	}
-	for _, index := range plan.affectedTriggers(&r, timer) {
-		tp := plan.triggers[index]
-		retired, err := e.Store.TriggerRetired(ctx, in, tp.stateHost, tp.trigger.ID)
-		if err != nil {
-			return r, err
-		}
-		if retired {
-			continue
-		}
-		owner := &snap.Hosts[tp.ownerHostIdx]
-		if len(tp.trendWindows) > 0 {
-			if !timer {
+	if affected := plan.affectedTriggers(&r, timer); len(affected) > 0 {
+		ctx = context.WithValue(ctx, executionPlanKey{}, plan)
+		ensureState()
+		for _, index := range affected {
+			tp := plan.triggers[index]
+			retired, err := e.Store.TriggerRetired(ctx, in, tp.stateHost, tp.trigger.ID)
+			if err != nil {
+				return r, err
+			}
+			if retired {
 				continue
 			}
-			var token strings.Builder
-			for _, window := range tp.trendWindows {
-				start, end, err := trendWindow(window, in.Value.Clock, owner.Timezone)
-				if err != nil {
-					token.WriteString("invalid;")
+			owner := &snap.Hosts[tp.ownerHostIdx]
+			var trendKey, trendToken string
+			if len(tp.trendWindows) > 0 {
+				if !timer {
 					continue
 				}
-				fmt.Fprintf(&token, "%d:%d;", start, end)
-			}
-			key := store.TrendEvaluationKey(tp.stateHost, tp.trigger, owner.Timezone)
-			previous, err := get(key)
-			if err != nil {
-				return r, err
-			}
-			if previous == token.String() {
-				continue
-			}
-			r.State[key] = token.String()
-		}
-		blocked := false
-		for _, dep := range tp.dependencies {
-			raw, err := get(dep)
-			if err != nil {
-				return r, err
-			}
-			var state triggerState
-			if raw != "" {
-				if err := json.Unmarshal([]byte(raw), &state); err != nil {
+				var token strings.Builder
+				for _, window := range tp.trendWindows {
+					start, end, err := trendWindow(window, in.Value.Clock, owner.Timezone)
+					if err != nil {
+						token.WriteString("invalid;")
+						continue
+					}
+					fmt.Fprintf(&token, "%d:%d;", start, end)
+				}
+				trendKey = store.TrendEvaluationKey(tp.stateHost, tp.trigger, owner.Timezone)
+				previous, err := get(trendKey)
+				if err != nil {
 					return r, err
 				}
+				trendToken = token.String()
+				if previous == trendToken {
+					continue
+				}
 			}
-			if state.Problem && !state.Unknown {
-				blocked = true
-				break
+			blocked := false
+			for _, dep := range tp.dependencies {
+				raw, err := get(dep)
+				if err != nil {
+					return r, err
+				}
+				var state triggerState
+				if raw != "" {
+					if err := json.Unmarshal([]byte(raw), &state); err != nil {
+						return r, err
+					}
+				}
+				if state.Problem && !state.Unknown {
+					blocked = true
+					break
+				}
 			}
-		}
-		if blocked {
-			continue
-		}
-		if err := e.trigger(ctx, snap, owner, tp, in, &r); err != nil {
-			return r, err
+			if blocked {
+				continue
+			}
+			if trendKey != "" {
+				r.State[trendKey] = trendToken
+			}
+			if err := e.trigger(ctx, snap, owner, tp, in, &r); err != nil {
+				return r, err
+			}
 		}
 	}
-	if err := e.correlate(ctx, snap, in, &r, plan); err != nil {
-		return r, err
+	if len(r.ProblemEvents) > 0 {
+		ensureState()
+		if err := e.correlate(ctx, snap, in, &r, plan); err != nil {
+			return r, err
+		}
 	}
 	retained := r.History[:0]
 	for _, sample := range r.History {
@@ -416,20 +492,31 @@ func (e *Engine) process(ctx context.Context, in *store.Input, snap *config.Snap
 
 // Merge item, unconditional and timer subscriptions in dependency evaluation order.
 func (p *executionPlan) affectedTriggers(r *store.Result, timer bool) []int {
-	indices := slices.Clone(p.always)
-	if timer {
+	if len(p.triggers) == 0 {
+		return nil
+	}
+	var indices []int
+	if len(p.always) > 0 {
+		indices = slices.Clone(p.always)
+	}
+	if timer && len(p.timed) > 0 {
 		indices = append(indices, p.timed...)
 	}
-	for key := range r.State {
-		if id, ok := strings.CutPrefix(key, "item:"); ok {
-			n, err := strconv.ParseInt(id, 10, 64)
-			if err == nil {
-				indices = append(indices, p.byItem[n]...)
+	if len(p.byItem) > 0 {
+		for key := range r.State {
+			if id, ok := strings.CutPrefix(key, "item:"); ok {
+				n, err := strconv.ParseInt(id, 10, 64)
+				if err == nil {
+					indices = append(indices, p.byItem[n]...)
+				}
 			}
 		}
+		for _, sample := range r.History {
+			indices = append(indices, p.byItem[sample.ItemID]...)
+		}
 	}
-	for _, sample := range r.History {
-		indices = append(indices, p.byItem[sample.ItemID]...)
+	if len(indices) <= 1 {
+		return indices
 	}
 	slices.Sort(indices)
 	return slices.Compact(indices)
@@ -441,17 +528,30 @@ func stable(parts ...string) string {
 func encode(category, name string, kvs point.KVs, ts int64) (store.Output, error) {
 	enc := point.GetEncoder(point.WithEncEncoding(point.Protobuf))
 	defer point.PutEncoder(enc)
-	opts := []point.Option{point.WithTimestamp(ts)}
+	var optBuf [1]point.Option
+	optBuf[0] = point.WithTimestamp(ts)
+	opts := optBuf[:]
 	if category == "object" {
-		opts = append(point.DefaultObjectOptions(), opts...)
+		opts = append(point.DefaultObjectOptions(), optBuf[0])
 	}
-	b, err := enc.Encode([]*point.Point{point.NewPoint(name, kvs, opts...)})
+	var pts [1]*point.Point
+	pts[0] = point.NewPoint(name, kvs, opts...)
+	b, err := enc.Encode(pts[:])
 	if err != nil {
 		return store.Output{}, err
 	}
 	var out []byte
-	for _, v := range b {
-		out = append(out, v...)
+	if len(b) == 1 {
+		out = slices.Clone(b[0])
+	} else {
+		total := 0
+		for _, v := range b {
+			total += len(v)
+		}
+		out = make([]byte, 0, total)
+		for _, v := range b {
+			out = append(out, v...)
+		}
 	}
 	return store.Output{Category: category, Payload: out}, nil
 }
@@ -549,7 +649,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 	if len(tp.functionSlots) != 0 {
 		call = memoizeExpressionCalls(call)
 	}
-	v := tree.eval(call)
+	v := tree.evalWithRegex(call, h.RegularExpressions)
 	if readErr != nil {
 		return readErr
 	}
@@ -565,7 +665,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		return nil
 	}
 	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.Recovery != "" && (t.RecoveryMode == "" || t.RecoveryMode == "RECOVERY_EXPRESSION") {
-		v = tp.recovery.eval(call)
+		v = tp.recovery.evalWithRegex(call, h.RegularExpressions)
 		if readErr != nil {
 			return readErr
 		}

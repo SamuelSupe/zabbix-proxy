@@ -4,8 +4,8 @@ import React,{useEffect,useState} from 'react';
 import {api,sameValue} from './api';
 import {Button,Field,Notice,TokenField} from './ui';
 
-export default function ZabbixServer({workspace,status,busy,onSave,onRefresh,onReview,onDirtyChange}){
- const [initial]=useState(()=>({enabled:Boolean(workspace.draft.document.zabbix_api),...(workspace.draft.document.zabbix_api||{url:'',token_file:'',hosts:[],interval:'60s'})}));
+export default function ZabbixServer({workspace,status,busy,onSave,onRefresh,onReview,onDirtyChange,onUnauthorized}){
+ const [initial]=useState(()=>{const src=workspace.draft.document.zabbix_api||{};return {enabled:Boolean(workspace.draft.document.zabbix_api),url:src.url||'',token_file:src.token_file||'',hosts:Array.isArray(src.hosts)?src.hosts:[],interval:src.interval||'60s',sync_correlations:Boolean(src.sync_correlations)};});
  const [value,setValue]=useState(initial),[token,setToken]=useState(''),[hostsText,setHostsText]=useState(initial.hosts.join('\n'));
  const [query,setQuery]=useState(''),[testing,setTesting]=useState(false),[result,setResult]=useState(null),[error,setError]=useFeedback();
  const dirty=!sameValue(initial,value)||(value.enabled&&token!=='');
@@ -17,7 +17,7 @@ export default function ZabbixServer({workspace,status,busy,onSave,onRefresh,onR
  async function test(){
   setTesting(true);setError('');
   try{const {enabled,...settings}=value;setResult(await api('zabbix-test','POST',{expected:workspace.draft.revision,zabbix:settings,content:token,query}));}
-  catch(err){setError(err.message);setResult(null);}finally{setTesting(false);}
+  catch(err){if(err.status===401)onUnauthorized?.();setError(err.message);setResult(null);}finally{setTesting(false);}
  }
  async function submit(event){
   event.preventDefault();setError('');
@@ -27,7 +27,7 @@ export default function ZabbixServer({workspace,status,busy,onSave,onRefresh,onR
  }
  const date=value=>value?new Date(value).toLocaleString(currentLanguage()):msg("尚无记录");
  return <>
-  {active&&<section className="dataway-current source-current"><div className="section-title"><div><strong>{configuration.last_error?msg("同步异常"):msg("同步已启用")}</strong><span className="muted-text">{msg(" · {0} 个主机 · {1}", active.hosts.length, active.url)}</span></div><Button type="button" disabled={busy||testing||dirty||workspace.draft.saved} title={dirty||workspace.draft.saved?msg("先处理当前更改，再同步"):undefined} onClick={onRefresh}>{msg("同步最新配置")}</Button></div>
+  {active&&<section className="dataway-current source-current"><div className="section-title"><div><strong>{configuration.last_error?msg("同步异常"):msg("同步已启用")}</strong><span className="muted-text">{msg(" · {0} 个主机 · {1}", (active.hosts||[]).length, active.url)}</span></div><Button type="button" disabled={busy||testing||dirty||workspace.draft.saved} title={dirty||workspace.draft.saved?msg("先处理当前更改，再同步"):undefined} onClick={onRefresh}>{msg("同步最新配置")}</Button></div>
    <details><summary>{msg("同步状态")}</summary><dl><dt>{msg("同步方式")}</dt><dd>{configuration.mode==='manual'?msg("检测到变更后，由你确认应用"):msg("通过检查的变更自动应用")}</dd><dt>{msg("最近检查")}</dt><dd>{date(configuration.last_validated)}</dd><dt>{msg("最近生效")}</dt><dd>{date(configuration.last_success)}</dd></dl></details>
   </section>}
   <form className="editor dataway-editor" onSubmit={submit} onInvalidCapture={event=>event.target.closest('details')?.setAttribute('open','')}>
