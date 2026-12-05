@@ -75,7 +75,7 @@ def metrics(batch, host, key):
 
 def numbers(batch, host, key):
     return [float(m[1]) for line in metrics(batch, host, key)
-            if (m := re.search(r'(?:[ ,])value(?:_uint|_float)?=([0-9.eE+-]+)[ui]?(?=[ ,])', line))]
+            if (m := re.fullmatch(re.escape(key) + r'(?:\.[^=]+)?=([0-9.eE+-]+)[ui]?', line.rsplit(" ", 2)[-2]))]
 
 def check_samples():
     samples = rows()

@@ -177,6 +177,27 @@ func TestNestedDiscoveryDurableRowsProjectionAndCascade(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Hosts[0].Allowed = []string{"127.0.0.1"}
+	c.Hosts[0].Macros = map[string]string{
+		"{$FILTER}": `^[abc]$`, `{$FILTER:"one"}`: `^drop$`,
+		"{$OVERRIDE}": `^a$`, `{$OVERRIDE:"one"}`: `^b$`,
+	}
+	nested := c.Hosts[0].Items[0].Discovery.Prototypes[0].Discovery
+	nested.Prototypes[0].Name = "table {#DB}/{#TABLE}"
+	nested.Filter = &config.DiscoveryFilter{
+		Conditions: []config.FilterCondition{{Macro: "{#TABLE}", Value: `{$FILTER:"{#DB}"}`}},
+	}
+	nested.Overrides = []config.DiscoveryOverride{{
+		Name: "poll faster", Step: "1",
+		Filter: &config.DiscoveryFilter{
+			Conditions: []config.FilterCondition{{Macro: "{#TABLE}", Value: `{$OVERRIDE:"{#DB}"}`}},
+		},
+		Operations: []config.OverrideOperation{{
+			Object: "ITEM_PROTOTYPE", Operator: "REGEXP", Value: "^table",
+			Period: &struct {
+				Value string `yaml:"delay" json:"delay"`
+			}{"2s"},
+		}},
+	}}
 	snap, err := c.Compile()
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +213,7 @@ func TestNestedDiscoveryDurableRowsProjectionAndCascade(t *testing.T) {
 	}
 	e := &Engine{Store: s}
 	defer func() { e.Close() }()
-	value := `[{"database":"one","tables":[{"name":"a"},{"name":"b","{#DB}":"shadow"}]},{"database":"two","tables":[{"name":"c"}]}]`
+	value := `[{"database":"one","tables":[{"name":"a"},{"name":"b","{#DB}":"shadow"},{"name":"drop"}]},{"database":"two","tables":[{"name":"c"}]}]`
 	if _, failed, err := s.Accept(ctx, snap, "h", "", []wire.Value{{Key: "databases", Value: &value, Clock: now}}); err != nil || failed != 0 {
 		t.Fatal(failed, err)
 	}
@@ -225,11 +246,17 @@ func TestNestedDiscoveryDurableRowsProjectionAndCascade(t *testing.T) {
 	keys := map[string]int64{}
 	for _, it := range current.Hosts[0].Items {
 		keys[it.Key] = it.ID
+		if it.Key == "table[one,a]" && it.Delay != "2s" || it.Key == "table[one,b]" && it.Delay == "2s" {
+			t.Fatalf("nested override did not use its literal user macro context: %s delay=%s", it.Key, it.Delay)
+		}
 	}
 	for _, key := range []string{"tables[one]", "tables[two]", "table[one,a]", "table[one,b]", "table[two,c]"} {
 		if keys[key] == 0 {
 			t.Fatal("missing nested item", key, keys)
 		}
+	}
+	if keys["table[one,drop]"] != 0 {
+		t.Fatal("nested filter expanded the LLD token inside its user macro context", keys)
 	}
 	next, err := c.Compile()
 	if err != nil {

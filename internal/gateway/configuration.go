@@ -249,6 +249,10 @@ func (g *Gateway) refresh(ctx context.Context) {
 			if synced := g.syncedFingerprint.Swap(nil); synced != nil && *synced != "" {
 				observed = *synced
 			}
+			if configured := interval(); configured != period {
+				period = configured
+				nextAPI = now.Add(period)
+			}
 			fingerprint := g.fingerprint(files, now)
 			localChanged := fingerprint != "" && fingerprint != observed
 			retryFailed := g.syncError.Load() && !now.Before(nextRetry)

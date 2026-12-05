@@ -76,7 +76,7 @@ XML 转换后的 YAML 行号不冒充原始 XML 行号；XML 通过原始结构�
 
 `regular_expressions` 配置全局正则组，本地同名组整体覆盖 API 的 `regexp.get` 结果；
 显式空字典清空 API 组。API 账号还需要读取全局正则的权限，读取失败会保留上次有效
-配置。组定义进入每个主机的计算上下文；变更会按宏上下文变化的方式重置相关发现图。
+配置。组定义进入每个主机的计算上下文；相关发现规则在下次发现时使用新定义。
 配置格式和已对照范围见 [兼容扩展报告](compatibility-extension-20261107.md)。
 
 报告隐藏宏值、凭据及检查项方括号参数；复杂变更值也会显示为 `<redacted>`。
@@ -118,9 +118,10 @@ zabbix-proxy reload-config \
 预览列出主机、检查项、Trigger 的新增、删除和字段变化，并单独列出要求重启的服务字段。
 候选有效但需要重启时，报告仍可为 ready，热加载会拒绝。
 
-预览和 WAL 应用共用同一套配置投影：按技术名称和原始 key 保持已有 ID，规则有效定义及
-主机宏上下文未变时，保留其动态检查项、Trigger、问题身份、历史和丢失计时。修改普通
-检查项或主机地址不会因此重建未受影响的发现实例。纯来源元数据变化也保留动态实例。
+预览和 WAL 应用共用同一套配置投影，按技术名称和原始 key 保持已有 ID。有效规则及原型
+仍存在时，配置发布保留对应的动态检查项、Trigger、问题身份、历史和丢失计时。规则定义
+或相关宏的修改随下一次实际发现应用。修改普通检查项、主机地址或纯来源元数据也保留
+未受影响的实例。
 
 `discovered_objects_retained`、`discovered_objects_reset` 给出保留/重置对象数；
 `discovery_changes` 逐规则解释原因：
@@ -128,8 +129,9 @@ zabbix-proxy reload-config \
 | action / reason | 含义 |
 | --- | --- |
 | retain / unchanged_rule | 规则及宏上下文不变，保留实例 |
-| reset / rule_changed | 规则有效定义改变，等待重新发现 |
-| reset / macro_context_changed | 主机的宏上下文改变，保守地重置该主机受管实例 |
+| retain / rule_changed | 规则有效定义改变，保留仍受管理的实例，等待重新发现 |
+| retain / macro_context_changed | 规则使用的宏上下文改变，保留仍受管理的实例，等待重新发现 |
+| partial / prototype_removed | 发布时移除已删除原型的实例，保留其余实例 |
 | reset / rule_removed | 原规则已不存在 |
 | reset / host_removed | 原主机已不存在 |
 

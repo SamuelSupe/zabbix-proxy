@@ -332,10 +332,15 @@ def load_and_failover(entry):
                     break
                 receipt = json.loads(line)
                 host = receipt['host']
-                kind = 'log' if receipt['path']=='/v1/write/logging' else 'metric'
-                value = re.search(r'load-id=(\d+)' if kind=='log' else r'\bvalue_uint=(\d+)', receipt['point'])
-                if host in items and value:
-                    observed[host,kind,int(value.group(1))] += 1
+                if receipt['path']=='/v1/write/logging':
+                    kind = 'log'
+                    match = re.search(r'load-id=(\d+)', receipt['point'])
+                    value = int(match.group(1)) if match else None
+                else:
+                    kind = 'metric'
+                    value = receipt.get('uint_fields',{}).get('sequence')
+                if host in items and value is not None:
+                    observed[host,kind,value] += 1
             return expected <= observed.keys()
         drain = time.monotonic()
         try:
@@ -358,7 +363,8 @@ try:
     docker('network','create','--subnet',args.subnet,network)
     certs = r'''
 set -eu
-openssl req -x509 -newkey rsa:2048 -nodes -keyout /test/ca.key -out /test/ca.crt -days 2 -subj /CN=zbx-ha-ca
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /test/ca.key -out /test/ca.crt -days 2 -subj /CN=zbx-ha-ca \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
 for id in a b c gateway client; do
   openssl req -newkey rsa:2048 -nodes -keyout /test/$id.key -out /test/$id.csr -subj /CN=$id
   printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$id" >/tmp/ext
@@ -526,24 +532,24 @@ done
             point = row['point']
             if row['host']=='sample':
                 if row['path']=='/v1/write/metric':
-                    match = re.search(r'\bvalue_uint=(\d+)[iu]?',point)
-                    if match:
-                        values[int(match.group(1))]+=1
+                    value = row.get('uint_fields',{}).get('sensor')
+                    if value is not None:
+                        values[value]+=1
                 if row['path']=='/v1/write/logging':
                     seen_log |= 'replicated log before failure' in point
                 if row['event_kind'] in ('trigger_problem','trigger_recovery'):
                     fault = re.search(r'df_fault_id=([^, ]+)',point)
                     if fault:
                         (problems if row['event_kind']=='trigger_problem' else recovered).add(fault.group(1))
-        certificate = any(r['host']=='sample-cert' and 'value_uint=71' in r['point'] for r in rows)
-        unaffected = all(any(r['host']=='other' and f'value_uint={n}' in r['point'] for r in rows) for n in (801,802,803))
+        certificate = any(r['host']=='sample-cert' and r.get('uint_fields',{}).get('sensor')==71 for r in rows)
+        unaffected = all(any(r['host']=='other' and r.get('uint_fields',{}).get('sensor')==n for r in rows) for n in (801,802,803))
         if all(values[n] for n in (0,5,25)) and seen_log and problems and problems==recovered and certificate and unaffected:
             assert 99 not in values,values
             return {'values':dict(values),'problem_recovery_pairs':len(problems),'log':seen_log}
 
     data = wait(delivered,65)
     wait(has_agent2,70)
-    assert any(r['host']=='delta' and r['item_key']=='counter' and 'value_uint=25' in r['point']
+    assert any(r['host']=='delta' and r['item_key']=='counter' and r.get('uint_fields',{}).get('counter')==25
         for r in receipts()), 'difference preprocessing lost its baseline after a transient standby outage'
     record('difference preprocessing retained its baseline after standby reconnect', delta=25)
     record('mock DataWay recovered every acknowledged sample and correlated problem/recovery', **data,

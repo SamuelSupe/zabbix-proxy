@@ -215,7 +215,8 @@ def protocol_boundaries():
 try:
     docker('network', 'create', '--subnet', args.subnet, name)
     docker('run', '--rm', '-v', str(run) + ':/test', 'zabbix-proxy-dev', 'sh', '-c', '''set -eu
-openssl req -x509 -newkey rsa:2048 -nodes -keyout /test/ca.key -out /test/ca.crt -days 2 -subj /CN=deep-ca
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /test/ca.key -out /test/ca.crt -days 2 -subj /CN=deep-ca \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
 for target in proxy agent wrong; do
 openssl req -newkey rsa:2048 -nodes -keyout /test/$target.key -out /test/$target.csr -subj /CN=$target
 openssl x509 -req -in /test/$target.csr -CA /test/ca.crt -CAkey /test/ca.key -CAcreateserial -out /test/$target.crt -days 2
@@ -308,7 +309,7 @@ UserParameter=deep.json,printf '%s' '{{"data":[{{"error":"application error"}}],
         a['container'] = launch(a['host'], a['image'], ['-f', '-c', '/test/' + a['host'] + '.conf'], a['binary'])
     print('RUNNING', run, flush=True)
     wait('per-item passive timeout overrides Agent 7.x Timeout=1', lambda: all(
-        any('value_uint=42u' in r['point'] for r in records(a['host'], 'deep.slow')) for a in agents), 35)
+        any(r.get('uint_fields',{}).get('deep.slow')==42 for r in records(a['host'], 'deep.slow')) for a in agents), 35)
     if args.custom_intervals:
         scheduled=[a for a in agents if a['host'].startswith('agent2-')]
         def clocks(a,key):return sorted({int(r['point'].rsplit(' ',1)[1])//1000000000 for r in records(a['host'],key) if r['path']=='/v1/write/metric'})

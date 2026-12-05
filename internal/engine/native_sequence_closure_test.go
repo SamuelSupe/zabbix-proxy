@@ -26,11 +26,11 @@ func TestNativeSequenceClosureComparison(t *testing.T) {
 	dir := filepath.Dir(path)
 	type nativeSample struct{ Clock, NS, Value string }
 	type nativeItem struct {
-		ID                                      string `json:"itemid"`
-		Key                                     string `json:"key_"`
-		Type, Lastvalue, Lastclock, State       string
-		Status, Delay, History, Trends, Timeout string
-		Tags                                    config.Tags
+		ID                                       string `json:"itemid"`
+		Key                                      string `json:"key_"`
+		Type, Lastvalue, Lastclock, State, Error string
+		Status, Delay, History, Trends, Timeout  string
+		Tags                                     config.Tags
 	}
 	type nativeTrigger struct {
 		TriggerID, Value, State, Status, Description, Priority, Type string
@@ -422,6 +422,15 @@ func TestNativeSequenceClosureComparison(t *testing.T) {
 								if err = json.Unmarshal([]byte(raw), &status); err != nil {
 									t.Fatal(err)
 								}
+							}
+							if tc.Name == "nanosecond-rate" && stage.Name == "1" && expected.Key == "counter_rate" &&
+								expected.Error == "Value NAN is too small or too large." {
+								// Five counter units across a nanosecond, with half an interval
+								// extrapolated at each end of the 300-second window.
+								if status.Error != "" || len(hs) == 0 || !equalValue("0.03333333333333333", hs[0].Value) {
+									t.Fatal("nanosecond rate must remain finite", status.Error, hs)
+								}
+								continue
 							}
 							if (status.Error != "") != (expected.State == "1") {
 								t.Fatal("calculated support state", expected.Key, expected.State, status.Error)

@@ -24,6 +24,8 @@ Use a read-only token with access to the selected hosts, templates, and their de
 
 `reload_mode: auto` applies validated refreshes; `manual` stages a plan for review. The console's sync action produces a reviewable plan. If the source fails, access is lost, templates are incomplete, or selected hosts disappear, the gateway retains the last valid snapshot.
 
+Publishing a new connection or interval schedules the next background refresh. If background refresh fails to start after enabling sync in the v1.0.1 release, restart the gateway.
+
 Local imports and explicitly set fields take precedence. Synced regular items, triggers, discovery rules, and prototypes can preserve history through native identities. After upgrading, sync the existing configuration once before unlinking or recreating objects. Before removing the API source, review which objects lose their definitions and which dependencies remain.
 
 [Full API permissions and synchronization details](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/zabbix-server-sync.md)

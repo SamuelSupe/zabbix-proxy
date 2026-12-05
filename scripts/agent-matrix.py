@@ -106,8 +106,9 @@ chmod 644 /test/agent.key /test/proxy.key
         time.sleep(2)
         f=run/'receipts.jsonl'
         if f.exists():
-            records=[json.loads(line) for line in f.read_text().splitlines()]
-            found={(v.get('host'),v.get('item_key')) for v in records if (v.get('path')=='/v1/write/metric' and 'value_uint=' in v.get('point','')) or v.get('event_kind')=='value'}
+            records=[json.loads(line) for line in f.read_text().splitlines(keepends=True) if line.endswith('\n')]
+            found={(v['host'],v['item_key']) for v in records
+                   if v['item_key'] in v.get('uint_fields',{}) or v['event_kind']=='value'}
             if expected<=found:break
     missing=sorted(expected-found)
     result={'gateway_sha256':hashlib.sha256((run/'zabbix-proxy').read_bytes()).hexdigest(),'images':images,'directional':args.directional,'expected':len(expected),'observed':len(expected&found),'missing':missing}

@@ -80,7 +80,7 @@ try:
   except RuntimeError as error:
    if 'preview is stale' not in str(error) or attempt==19:raise
    time.sleep(.25)
- wait(lambda:any(r['host']==fault_host and r['item_key']=='zabbix[host,agent,available]' and 'value_uint=1u' in r['point'] for r in rows()))
+ wait(lambda:any(r['host']==fault_host and r['item_key']=='zabbix[host,agent,available]' and r.get('uint_fields',{}).get('zabbix.host.agent.available')==1 for r in rows()))
  stopped=time.time();docker('stop',agents[fault_host]);problem=wait(lambda:events('trigger_problem'),30)[-1]
  docker('start',agents[fault_host]);recovery=wait(lambda:events('trigger_recovery'),30)[-1]
  def fault_id(row):return re.search(r'(?:^|,)df_fault_id=([^, ]+)',row['point']).group(1)

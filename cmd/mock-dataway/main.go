@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/GuanceCloud/cliutils/point"
 	"io"
 	"log"
 	"net/http"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/GuanceCloud/cliutils/point"
 )
 
 func main() {
@@ -84,6 +85,17 @@ func main() {
 		defer mu.Unlock()
 		for _, p := range pts {
 			record := map[string]any{"path": r.URL.Path, "point": p.LineProto(), "host": p.GetTag("host"), "item_key": p.GetTag("item_key"), "event_kind": p.GetTag("event_kind"), "received_at": time.Now().UTC(), "measurement": p.Name(), "service": p.GetTag("service")}
+			if r.URL.Path == "/v1/write/metric" {
+				fields := make(map[string]uint64)
+				for key, value := range p.InfluxFields() {
+					if number, ok := value.(uint64); ok {
+						fields[key] = number
+					}
+				}
+				if len(fields) > 0 {
+					record["uint_fields"] = fields
+				}
+			}
 			if e = json.NewEncoder(writer).Encode(record); e != nil {
 				http.Error(w, "receipt storage failed", 503)
 				return

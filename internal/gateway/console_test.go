@@ -438,9 +438,12 @@ func TestConsoleZabbixCredentialsSelectionPublicationAndLastGood(t *testing.T) {
 		case "host.get":
 			result = []any{map[string]any{"hostid": "1", "host": "h", "name": "Fixture host", "status": "0", "parentTemplates": []any{}}}
 		case "item.get":
-			result = []any{map[string]string{"itemid": "11", "hostid": "1", "key_": "k"}}
+			result = []any{
+				map[string]string{"itemid": "11", "hostid": "1", "key_": "k"},
+				map[string]string{"itemid": "12", "hostid": "1", "key_": "remote"},
+			}
 		case "configuration.export":
-			result = fmt.Sprintf(`{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","items":[{"key":"k","type":"ZABBIX_ACTIVE","value_type":"UNSIGNED","delay":"%ds"}]}]}}`, delay.Load())
+			result = fmt.Sprintf(`{"zabbix_export":{"version":"7.4","hosts":[{"host":"h","items":[{"key":"k","type":"ZABBIX_ACTIVE","value_type":"UNSIGNED","delay":"30s"},{"key":"remote","type":"ZABBIX_ACTIVE","value_type":"UNSIGNED","delay":"%ds"}]}]}}`, delay.Load())
 		case "correlation.get":
 			result = []any{map[string]any{"correlationid": "9", "name": "source rule", "status": "0", "filter": map[string]any{"evaltype": "1", "conditions": []any{map[string]string{"type": "1", "tag": "close"}}}, "operations": []any{map[string]string{"type": "1"}}}}
 		case "usermacro.get", "regexp.get":
@@ -454,7 +457,10 @@ func TestConsoleZabbixCredentialsSelectionPublicationAndLastGood(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "proxy.yaml")
-	os.WriteFile(path, []byte("reload_mode: manual\nconsole: {probe_urls: ["+upstream.URL+"/api_jsonrpc.php]}\ndataway: {url: http://localhost:9}\nhosts:\n  - host: h\n    allowed_ips: [127.0.0.1]\n    items:\n      - key: k\n        value_type: uint\n        delay: 15s\n"), 0600)
+	initial := []byte("reload_mode: manual\nconsole: {probe_urls: [" + upstream.URL + "/api_jsonrpc.php]}\ndataway: {url: http://localhost:9}\nhosts:\n  - host: h\n    allowed_ips: [127.0.0.1]\n    items:\n      - key: k\n        value_type: uint\n        delay: 15s\n")
+	if err := os.WriteFile(path, initial, 0600); err != nil {
+		t.Fatal(err)
+	}
 	c, err := config.Read(path)
 	if err != nil {
 		t.Fatal(err)
@@ -468,6 +474,22 @@ func TestConsoleZabbixCredentialsSelectionPublicationAndLastGood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		g.refresh(watchCtx)
+	}()
+	defer func() { cancelWatch(); <-watchDone }()
+	// Let the watcher process a local change while the API is disabled.
+	if err := os.WriteFile(path, []byte("unknown_test_option: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	waitConfiguration(t, func() bool { return g.ConfigurationStatus(ctx).UsingLastValid })
+	if err := os.WriteFile(path, initial, 0600); err != nil {
+		t.Fatal(err)
+	}
+	waitConfiguration(t, func() bool { return !g.ConfigurationStatus(ctx).UsingLastValid })
 	draft, err := g.consoleDraft()
 	if err != nil {
 		t.Fatal(err)
@@ -529,19 +551,15 @@ func TestConsoleZabbixCredentialsSelectionPublicationAndLastGood(t *testing.T) {
 	if snap.Hosts[0].Items[0].Delay != "15s" {
 		t.Fatal("API overwrote explicit local delay")
 	}
-	// A later API change is read without overriding local fields or moving the active revision.
+	// The interval starts after publication even though the watcher was already running.
 	delay.Store(60)
 	before := snap.Revision
-	if _, err = g.Stage(ctx, path); err != nil {
-		t.Fatal(err)
-	}
+	waitConfiguration(t, func() bool { return g.ConfigurationStatus(ctx).Pending })
 	if status := g.ConfigurationStatus(ctx); status.ActiveRevision != before || status.LastValidated == "" {
 		t.Fatal(status)
 	}
 	upstream.Close()
-	if _, err = g.Stage(ctx, path); err == nil {
-		t.Fatal("unavailable source accepted")
-	}
+	waitConfiguration(t, func() bool { return g.ConfigurationStatus(ctx).UsingLastValid })
 	if status := g.ConfigurationStatus(ctx); status.ActiveRevision != before || !status.UsingLastValid {
 		t.Fatal(status)
 	}

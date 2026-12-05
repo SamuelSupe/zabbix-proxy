@@ -10,7 +10,7 @@ description: Linux リリースの検証、systemd の設定、アップグレ�
 [GitHub のリリース](https://github.com/SamuelSupe/zabbix-proxy/releases)から対象のアーカイブと `SHA256SUMS` を取得します。バージョンには取得したものを指定し、展開前にアーカイブを検証してください。
 
 ```sh
-version=v1.0.1
+version=v1.0.2
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -59,11 +59,11 @@ Linux で `make dev-image` と `make image` を実行して `zabbix-proxy:dev` �
 
 ## アップグレードとロールバック
 
-1.0.1 は 1.0.0 で読み取れない集約履歴フレームを書き込む場合があります。ロールバックにはアップグレード前のコールドバックアップを使用してください。
+1.0.1 以降は 1.0.0 で読み取れない集約履歴フレームを書き込む場合があります。ロールバックにはアップグレード前のコールドバックアップを使用してください。
 
 1. 新しいアーカイブを検証し、現在のバージョンを記録してサービスを停止します。状態ディレクトリ全体、設定、インポート、外部認証情報、旧バイナリのコールドバックアップを取ります。
 2. 新しいバイナリを配置します。外部シークレットマクロを使用する場合は[状態の移行](../storage/#状態の暗号化)に従います。同期レプリカの両ノードは同じ保守時間帯に更新してください。
 3. サービスユーザーで `check-config` を実行します。サービスを起動し、準備状態、キュー、ワークスペースのデータを確認します。ユニットを変更した場合は `daemon-reload` を実行してください。
 4. ロールバック前に新しい状態を保全し、対応する旧バイナリと状態のバックアップを復元します。旧バイナリでは新しい WAL 形式を開けない場合があります。バックアップ後に受け付けたサンプルは新しい状態にしか存在しない可能性があります。
 
-コミット済みのソースで `make release VERSION=v1.0.1` を実行すると、両アーキテクチャのアーカイブとチェックサムを `dist/release/v1.0.1/` に生成します。[デプロイ用ファイル](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy)も参照してください。
+コミット済みのソースで `make release VERSION=v1.0.2` を実行すると、両アーキテクチャのアーカイブとチェックサムを `dist/release/v1.0.2/` に生成します。[デプロイ用ファイル](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy)も参照してください。

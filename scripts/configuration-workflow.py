@@ -47,6 +47,9 @@ def push(key,value,identity):
  assert response['response']=='success',response
 def sample(value,identity):push('k',value,identity)
 def active_checks():return agent({'request':'active checks','host':'h','version':'7.0.32'})['data']
+def received_uint(value):
+ return any(row.get('uint_fields',{}).get('k')==value for row in
+            map(json.loads,(run/'receipts.jsonl').read_text().splitlines()))
 def trigger_receipts(kind):
  return [json.loads(line) for line in (run/'receipts.jsonl').read_text().splitlines() if json.loads(line).get('event_kind')==kind]
 try:
@@ -62,7 +65,7 @@ try:
  (run/'compatibility-report.json').write_text(json.dumps(report,indent=2));evidence['report_and_origins']='passed'
  checks=agent({'request':'active checks','host':'h','version':'7.0.32'});assert len(checks['data'])==1
  sample('3',1)
- wait(lambda:(run/'receipts.jsonl').exists() and 'value_uint=6' in (run/'receipts.jsonl').read_text())
+ wait(lambda:received_uint(6))
  before=status()['revision'];publish('candidate.json',config(factor='4'))
  preview=cli('preview-config','candidate.json');assert preview['active_revision']==before and preview['changes']
  assert status()['revision']==before
@@ -73,7 +76,7 @@ try:
  (run/'preview.json').write_text(json.dumps(preview,indent=2));evidence['staging_preview_and_guarded_reload']='passed'
  stale=cli('reload-config','proxy.json',False,'-expected-hash',preview['plan_hash']);assert 'stale' in stale['error']
  evidence['stale_plan_rejected']='passed';sample('3',2)
- wait(lambda:'value_uint=12' in (run/'receipts.jsonl').read_text())
+ wait(lambda:received_uint(12))
  valid_revision=status()['revision'];publish('proxy.json',config(factor='5')|{'misspelled_option':True})
  wait(lambda:cli('status','proxy.json',True,'-state-dir','/test/state')['configuration']['using_last_valid'])
  active=cli('inspect-config','proxy.json',True,'-state-dir','/test/state','-active');assert active['active_revision']==valid_revision and active['view']=='active'
@@ -82,13 +85,13 @@ try:
  evidence['invalid_source_retains_active_config']='passed'
  publish('proxy.json',config(factor='5'));docker('kill','--signal','HUP',container)
  wait(lambda:status()['revision']>valid_revision);sample('3',4)
- wait(lambda:'value_uint=15' in (run/'receipts.jsonl').read_text());evidence['sighup']='passed'
+ wait(lambda:received_uint(15));evidence['sighup']='passed'
  # Restart into automatic mode, retaining the same WAL directory.
  publish('proxy.json',config(mode='auto',factor='5'));docker('restart',container);wait(status)
  port=int(docker('port',container,'10051/tcp').stdout.strip().split(':')[-1]);wait(lambda:agent({'request':'active checks','host':'h','version':'7.0.32'}))
  before=status()['revision'];publish('proxy.json',config(mode='auto',factor='6'))
  wait(lambda:status()['revision']>before);sample('3',5)
- wait(lambda:'value_uint=18' in (run/'receipts.jsonl').read_text());evidence['automatic_main_file_reload']='passed'
+ wait(lambda:received_uint(18));evidence['automatic_main_file_reload']='passed'
  before=status()['revision'];exported['zabbix_export']['templates'][0]['items'][0]['delay']='3s';publish('template.json',exported)
  wait(lambda:status()['revision']>before)
  checks=agent({'request':'active checks','host':'h','version':'7.0.32'});assert checks['data'][0]['delay']=='3s';evidence['automatic_import_reload']='passed'
@@ -111,14 +114,15 @@ try:
  sample('13',6);wait(lambda:status()['outbox']>0)
  baseline=status()['revision'];publish('proxy.json',config(mode='auto',factor='6'))
  wait(lambda:status()['revision']>baseline and status()['outbox']==0)
- wait(lambda:'value_uint=78' in (run/'receipts.jsonl').read_text())
+ wait(lambda:received_uint(78))
  evidence['destination_hot_reload_and_backlog_retry']='passed'
  for name in ['compatibility-report.json','preview.json','active-during-invalid-source.json']:
   assert 'mock-private-token' not in (run/name).read_text()
  evidence['report_credentials_redacted']='passed'
  # Keep an active discovery graph while modifying an unrelated ordinary item.
  lld=config(mode='auto',factor='6')
- lld['hosts'][0]['items']=[{'key':'discover','value_type':'text','discovery':{'lifetime':'60s','item_prototypes':[{'key':'row[{#N}]','value_type':'uint','delay':'2s'}],'trigger_prototypes':[{'id':'high','name':'High {#N}','expression':'last(//row[{#N}])>5','severity':2}]}}]
+ lld['macros']={'{$LIMIT}':'5'}
+ lld['hosts'][0]['items']=[{'key':'discover','value_type':'text','discovery':{'lifetime':'60s','item_prototypes':[{'key':'row[{#N}]','value_type':'uint','delay':'2s'}],'trigger_prototypes':[{'id':'high','name':'High {#N}','expression':'last(//row[{#N}])>{$LIMIT}','severity':2}]}}]
  publish('proxy.json',lld);wait(lambda:any(v['key']=='discover' for v in active_checks()))
  push('discover','[{"{#N}":"a"}]',100)
  wait(lambda:any(v['key']=='row[a]' for v in active_checks()))
@@ -144,9 +148,11 @@ try:
  publish('candidate.json',collision);blocked=cli('preview-config','candidate.json',False)
  assert blocked['report']['status']=='blocked' and not blocked['can_hot_reload'] and not blocked['plan_hash']
  assert any(d['code']=='discovery_collision' for d in blocked['report']['diagnostics'])
- macros=copy.deepcopy(changed);macros['macros']={'{$NEW}':'1'};publish('candidate.json',macros)
- reset=cli('preview-config','candidate.json');assert reset['discovered_objects_reset']==2 and reset['discovery_changes'][0]['reason']=='macro_context_changed'
- evidence['lld_collision_and_reset_preview']='passed'
+ macros=copy.deepcopy(changed);macros['macros']['{$LIMIT}']='9';publish('candidate.json',macros)
+ macro_preview=cli('preview-config','candidate.json')
+ assert macro_preview['discovered_objects_retained']==2 and macro_preview['discovered_objects_reset']==0,macro_preview
+ assert (macro_preview['discovery_changes'][0]['action'],macro_preview['discovery_changes'][0]['reason'])==('retain','macro_context_changed'),macro_preview
+ evidence['lld_collision_and_macro_change_preview']='passed'
  # Restoring a manual candidate is a no-op; a discovery revision invalidates a
  # previously staged plan, even when the source file itself did not change.
  manual=copy.deepcopy(changed);manual['reload_mode']='manual';publish('proxy.json',manual);docker('restart',container);wait(status)

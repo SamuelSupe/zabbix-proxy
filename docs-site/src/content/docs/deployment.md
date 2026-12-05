@@ -10,7 +10,7 @@ The release targets Debian 12 on `arm64` and `amd64`. It includes a dynamically 
 Download the matching archive and `SHA256SUMS` from [GitHub releases](https://github.com/SamuelSupe/zabbix-proxy/releases). Set the version to the one you downloaded. Verify the archive before extracting it.
 
 ```sh
-version=v1.0.1
+version=v1.0.2
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -59,11 +59,11 @@ Run `make dev-image` and `make image` on Linux to build `zabbix-proxy:dev`. The 
 
 ## Upgrade and roll back
 
-Version 1.0.1 can write packed history frames that 1.0.0 cannot read. Use the cold backup from before the upgrade if you roll back.
+Version 1.0.1 and later can write packed history frames that 1.0.0 cannot read. Use the cold backup from before the upgrade if you roll back.
 
 1. Verify the new archive, record the current version, and stop the service. Take a cold backup of the full state directory, configuration, imports, external credentials, and old binary.
 2. Install the new binary. Follow [state migration](../storage/#state-encryption) when using external secret macros. Upgrade both members of a synchronous pair in the same window.
 3. Run `check-config` as the service user. Start the service and verify readiness, queues, and workspace data. Run `daemon-reload` if the unit changed.
 4. Before rolling back, preserve the new state, then restore the matching old binary and state backup. Older binaries may reject the new WAL format. Samples acknowledged after the backup may exist only in the new state.
 
-Run `make release VERSION=v1.0.1` from committed source to produce both architecture archives and checksums in `dist/release/v1.0.1/`. See the [deployment files](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy).
+Run `make release VERSION=v1.0.2` from committed source to produce both architecture archives and checksums in `dist/release/v1.0.2/`. See the [deployment files](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy).

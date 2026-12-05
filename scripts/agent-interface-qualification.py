@@ -30,7 +30,8 @@ def rows():
  path=run/'receipts.jsonl'
  return [json.loads(line) for line in path.read_text().splitlines() if line.endswith('}')] if path.exists() else []
 def seen(start,key,value=None):
- return [r for r in rows()[start:] if r['item_key']==key and (value is None or 'value_uint='+str(value)+'u' in r['point'])]
+ field='zabbix.host.agent.available' if key=='zabbix[host,agent,available]' else key
+ return [r for r in rows()[start:] if r['item_key']==key and (value is None or r.get('uint_fields',{}).get(field)==value)]
 try:
  docker('network','create','--subnet',args.subnet,name)
  launch('dataway','zabbix-proxy-dev',['/test/mock-dataway','-output','/test/receipts.jsonl'])

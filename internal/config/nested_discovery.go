@@ -135,20 +135,6 @@ func expandHostPortLLD(original string, macros map[string]string, profile string
 	return net.JoinHostPort(name, port), nil
 }
 
-func freezeFilterLLD(f *DiscoveryFilter, expand func(string) (string, error)) error {
-	if f == nil {
-		return nil
-	}
-	for i := range f.Conditions {
-		v, err := expand(f.Conditions[i].Value)
-		if err != nil {
-			return err
-		}
-		f.Conditions[i].Value = v
-	}
-	return nil
-}
-
 func freezeNestedPrototypes(d *Discovery, macros map[string]string, profile string, seenCatalogs map[catalogIdentity]bool) error {
 	expand := func(v string) (string, error) { return ExpandLLD(v, macros, false, profile) }
 	for _, field := range []*string{&d.Lifetime, &d.EnabledLifetime} {
@@ -158,14 +144,10 @@ func freezeNestedPrototypes(d *Discovery, macros map[string]string, profile stri
 		}
 		*field = v
 	}
-	if err := freezeFilterLLD(d.Filter, expand); err != nil {
-		return err
-	}
+	// Rule and override filters resolve user macro contexts literally, including
+	// any LLD tokens inside them.
 	for i := range d.Overrides {
 		o := &d.Overrides[i]
-		if err := freezeFilterLLD(o.Filter, expand); err != nil {
-			return err
-		}
 		for j := range o.Operations {
 			op := &o.Operations[j]
 			v, err := expand(op.Value)

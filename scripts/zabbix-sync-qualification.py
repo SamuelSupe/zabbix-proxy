@@ -63,12 +63,13 @@ try:
   rpc('host.create',{'host':host,'groups':[{'groupid':group}],'templates':[{'templateid':template}],'interfaces':[{'type':1,'main':1,'useip':1,'ip':'127.0.0.1','dns':'','port':'10050'}]})
  for binary in ['zabbix-proxy','mock-dataway']:shutil.copy2(root/'bin'/binary,run/binary)
  (run/'console.token').write_text('server-sync-console-administrator-token');(run/'dataway.token').write_text('mock-token');(run/'upstream.token').write_text(auth);(run/'upstream.token').chmod(0o600)
- config={'reload_mode':'manual','listen':'0.0.0.0:10051','admin':'0.0.0.0:10052','state_dir':'/test/state','console':{'enabled':True,'token_file':'/test/console.token'},'dataway':{'url':'http://127.0.0.1:8080','token_file':'/test/dataway.token'},'hosts':[{'host':'synced-agent','allowed_ips':['127.0.0.1'],'items':[{'key':'local.value','value_type':'uint','delay':'15s'}]}]}
+ upstream_url='http://web:8080/api_jsonrpc.php'
+ config={'reload_mode':'manual','listen':'0.0.0.0:10051','admin':'0.0.0.0:10052','state_dir':'/test/state','console':{'enabled':True,'token_file':'/test/console.token','probe_urls':[upstream_url]},'dataway':{'url':'http://127.0.0.1:8080','token_file':'/test/dataway.token'},'hosts':[{'host':'synced-agent','allowed_ips':['127.0.0.1'],'items':[{'key':'local.value','value_type':'uint','delay':'15s'}]}]}
  (run/'proxy.json').write_text(json.dumps(config,indent=2))
  gateway=launch('gateway','zabbix-proxy-dev',ports=['127.0.0.1:'+str(a.console_port)+':10052'],extra=['-v',str(run)+':/test'],command=['sh','-c','/test/mock-dataway -output /test/receipts.jsonl & exec /test/zabbix-proxy run -config /test/proxy.json'])
  wait(lambda:urllib.request.urlopen(origin+'/readyz',timeout=3).status==200)
  console('session',{'token':'server-sync-console-administrator-token'},'POST')
- first=console('workspace');draft=first['draft'];settings={'url':'http://web:8080','hosts':['synced-agent'],'interval':'1s'}
+ first=console('workspace');draft=first['draft'];settings={'url':upstream_url,'hosts':['synced-agent'],'interval':'1s'}
  probe=console('zabbix-test',{'expected':draft['revision'],'zabbix':settings,'content':auth,'query':'synced'},'POST');assert probe['version']==version and [h['host'] for h in probe['hosts']]==['synced-agent']
  saved=console('zabbix',{'expected':draft['revision'],'zabbix':settings,'content':auth},'PUT')
  assert auth not in json.dumps(saved) and 'zabbix_api'not in console('status')['configuration']
@@ -94,7 +95,7 @@ try:
  # Keep a fresh disabled source so Chrome can exercise the complete onboarding form.
  if a.keep:
   draft=console('workspace')['draft'];saved=console('zabbix',{'expected':draft['revision'],'zabbix':None},'PUT');preview=console('preview',{'expected':saved['revision']},'POST');console('publish',{'expected':saved['revision'],'plan_hash':preview['plan_hash']},'POST')
- result={'result':'passed','version':version,'images':images,'binary_sha256':hashlib.sha256((run/'zabbix-proxy').read_bytes()).hexdigest(),'console':origin+'/console/#/zabbix','source_url':'http://web:8080','token_file':'/test/upstream.token','network':name,'containers':containers,'checks':['real API connection/search','private credential draft','recursive template import','explicit host scope','local field priority','source change preview','manual scheduled staging','explicit refresh and guarded publication','API outage keeps last good','automatic recovery','WAL process restart']}
+ result={'result':'passed','version':version,'images':images,'binary_sha256':hashlib.sha256((run/'zabbix-proxy').read_bytes()).hexdigest(),'console':origin+'/console/#/zabbix','source_url':upstream_url,'token_file':'/test/upstream.token','network':name,'containers':containers,'checks':['real API connection/search','private credential draft','recursive template import','explicit host scope','local field priority','source change preview','manual scheduled staging','explicit refresh and guarded publication','API outage keeps last good','automatic recovery','WAL process restart']}
  (run/'result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result,indent=2),flush=True);print('EVIDENCE',run,flush=True);success=True
 finally:
  for container in containers:

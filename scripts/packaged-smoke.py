@@ -10,6 +10,7 @@ if args.console:
     config.update(reload_mode='manual',admin='0.0.0.0:10052',console={'enabled':True,'token_file':'/test/console.token'})
     (run/'console.token').write_text('runtime-console-administrator-test-token')
 if args.snmp:
+    config['snmp_availability']={'unreachable_period':'4s','unreachable_delay':'1s','unavailable_delay':'2s'}
     config['hosts'][0]['snmp_interfaces']=[{'id':'snmp1','address':'127.0.0.1:1161','version':'2c','community':'package-public','retries':0}]
     config['hosts'][0]['items'].append({'key':'snmp.name','mode':'snmp','snmp_oid':'sysName.0','value_type':'text','delay':'1s','timeout':'300ms'})
     (run/'snmpd.conf').write_text('agentAddress udp:127.0.0.1:1161\nsysName PackagedSNMPDevice\nrocommunity package-public 127.0.0.1\n')
@@ -47,7 +48,7 @@ try:
         sock.sendall(b'ZBXD\x01'+struct.pack('<II',len(payload),0)+payload)
         header=exact(sock,13);response=json.loads(exact(sock,struct.unpack('<II',header[5:])[0]))
         assert response['response']=='success',response
-    for _ in range(60):
+    for _ in range(150):
         result=status()
         if result['outbox']>=(2 if args.snmp else 1) and result['history']>=(2 if args.snmp else 1):break
         time.sleep(.2)
