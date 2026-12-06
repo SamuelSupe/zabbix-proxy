@@ -25,7 +25,9 @@ func acceptWave4Value(t *testing.T, e *Engine, snap *config.Snapshot, key, value
 
 func runWave4UntilDrained(t *testing.T, e *Engine) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	// The large-value fixture writes 144 MiB after JSON escaping. Keep the
+	// watchdog tolerant of WAL I/O under the race detector.
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- e.Run(ctx) }()
