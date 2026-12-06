@@ -145,12 +145,12 @@ type Store struct {
 	snmpReceipts              map[string]int64
 	trendKeys                 map[int64][]trendKey
 	nonTrendState             map[string]struct{}
-	calcSchedules             map[int64]calcScheduleEntry
-	calcQueued                map[int64]struct{}
 	hostObjectSchedules       map[string]hostObjectScheduleEntry
 	hostObjectQueued          map[string]struct{}
 	triggerKeys               map[string]struct{}
-	retentionCache            *cachedRetention
+	openTriggerKeys           map[string]struct{}
+	activeTriggersSnap        *config.Snapshot
+	activeTriggersByKey       map[string]Problem
 	activeSnapshot            *config.Snapshot
 	identityGeneration        uint64
 	computationGeneration     uint64
@@ -481,7 +481,6 @@ func (s *Store) apply(t transaction, ref recordRef) {
 	if t.Snapshot != nil {
 		d.Snapshots[t.Snapshot.Revision] = t.snapshotRaw
 		s.activeSnapshot = t.Snapshot
-		s.retentionCache = nil
 		s.availabilityVersion++
 		previous := d.Revision
 		d.Revision = t.Snapshot.Revision

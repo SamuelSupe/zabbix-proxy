@@ -1,8 +1,8 @@
 package config
 
 import (
-	"container/heap"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -38,44 +38,16 @@ func overlay[T any](base, over T) T {
 			interfaces := value.Interface().([]AgentInterface)
 			if len(interfaces) == 0 {
 				dst.Field(i).Set(value)
-				break
+			} else {
+				dst.Field(i).Set(reflect.ValueOf(mergeNamed(dst.Field(i).Interface().([]AgentInterface), interfaces, func(a AgentInterface) string { return a.ID })))
 			}
-			merged := append([]AgentInterface(nil), dst.Field(i).Interface().([]AgentInterface)...)
-			for _, a := range interfaces {
-				found := false
-				for j, old := range merged {
-					if old.ID == a.ID {
-						merged[j] = overlay(old, a)
-						found = true
-						break
-					}
-				}
-				if !found {
-					merged = append(merged, a)
-				}
-			}
-			dst.Field(i).Set(reflect.ValueOf(merged))
 		case "SNMPInterfaces":
 			interfaces := value.Interface().([]SNMPInterface)
 			if len(interfaces) == 0 {
 				dst.Field(i).Set(value)
-				break
+			} else {
+				dst.Field(i).Set(reflect.ValueOf(mergeNamed(dst.Field(i).Interface().([]SNMPInterface), interfaces, func(s SNMPInterface) string { return s.ID })))
 			}
-			merged := append([]SNMPInterface(nil), dst.Field(i).Interface().([]SNMPInterface)...)
-			for _, s := range interfaces {
-				found := false
-				for j, old := range merged {
-					if old.ID == s.ID {
-						merged[j] = overlay(old, s)
-						found = true
-						break
-					}
-				}
-				if !found {
-					merged = append(merged, s)
-				}
-			}
-			dst.Field(i).Set(reflect.ValueOf(merged))
 		case "Items":
 			dst.Field(i).Set(reflect.ValueOf(mergeItems(dst.Field(i).Interface().([]Item), value.Interface().([]Item))))
 		case "Triggers":
@@ -180,60 +152,36 @@ func mergeItems(base, over []Item) []Item {
 
 // An ID-based overlay can rename a trigger. Keep the original first-match
 // order for name-based overlays even when several triggers share that name.
-type triggerPositions []int
-
-func (p triggerPositions) Len() int           { return len(p) }
-func (p triggerPositions) Less(i, j int) bool { return p[i] < p[j] }
-func (p triggerPositions) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
-func (p *triggerPositions) Push(v any)        { *p = append(*p, v.(int)) }
-func (p *triggerPositions) Pop() any {
-	list := *p
-	last := len(list) - 1
-	*p = list[:last]
-	return list[last]
-}
-
 type triggerIndex struct {
-	key        func(Trigger) string
-	first      map[string]int
-	duplicates map[string]*triggerPositions
+	key       func(Trigger) string
+	positions map[string][]int
 }
 
 func newTriggerIndex(key func(Trigger) string, capacity int) triggerIndex {
-	return triggerIndex{key, make(map[string]int, capacity), map[string]*triggerPositions{}}
+	return triggerIndex{key, make(map[string][]int, capacity)}
 }
 
 func (m triggerIndex) add(key string, position int) {
-	first := m.first[key]
-	if first == 0 {
-		m.first[key] = position
+	list := m.positions[key]
+	if n := len(list); n == 0 || position > list[n-1] {
+		m.positions[key] = append(list, position)
 		return
 	}
-	if position < first {
-		m.first[key], position = position, first
-	}
-	list := m.duplicates[key]
-	if list == nil {
-		list = new(triggerPositions)
-		m.duplicates[key] = list
-	}
-	heap.Push(list, position)
+	idx, _ := slices.BinarySearch(list, position)
+	m.positions[key] = slices.Insert(list, idx, position)
 }
 
 func (m triggerIndex) match(key string, out []Trigger) int {
-	if first := m.first[key]; first != 0 && m.key(out[first-1]) == key {
-		return first
-	}
-	// Old entries from renames are discarded once.
-	list := m.duplicates[key]
-	for list != nil && list.Len() > 0 {
-		position := heap.Pop(list).(int)
-		if m.key(out[position-1]) == key {
-			m.first[key] = position
-			return position
+	list := m.positions[key]
+	for len(list) > 0 {
+		pos := list[0]
+		if m.key(out[pos-1]) == key {
+			m.positions[key] = list
+			return pos
 		}
+		list = list[1:]
 	}
-	delete(m.first, key)
+	delete(m.positions, key)
 	return 0
 }
 

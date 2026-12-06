@@ -15,36 +15,13 @@ import (
 )
 
 func InventoryStateKey(host, field string, epoch int64) string {
-	h := sha256.New()
-	var zero [1]byte
-	h.Write([]byte(host))
-	h.Write(zero[:])
-	h.Write([]byte(field))
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	var buf [64]byte
-	out := append(buf[:0], "inventory:"...)
-	var hexBuf [32]byte
-	hex.Encode(hexBuf[:], sum[:16])
-	out = append(out, hexBuf[:]...)
-	out = append(out, ':')
-	out = strconv.AppendInt(out, epoch, 10)
-	return string(out)
+	sum := sha256.Sum256([]byte(host + "\x00" + field))
+	return fmt.Sprintf("inventory:%s:%d", hex.EncodeToString(sum[:16]), epoch)
 }
 
 func TrendEvaluationKey(host string, trigger config.Trigger, zone string) string {
-	h := sha256.New()
-	var zero [1]byte
-	h.Write([]byte(trigger.Expression))
-	h.Write(zero[:])
-	h.Write([]byte(trigger.Recovery))
-	h.Write(zero[:])
-	h.Write([]byte(zone))
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	var hexBuf [32]byte
-	hex.Encode(hexBuf[:], sum[:16])
-	return "trendeval:" + host + ":" + trigger.ID + ":" + string(hexBuf[:])
+	sum := sha256.Sum256([]byte(trigger.Expression + "\x00" + trigger.Recovery + "\x00" + zone))
+	return "trendeval:" + host + ":" + trigger.ID + ":" + hex.EncodeToString(sum[:16])
 }
 
 // Keep crash-recoverable retention decisions ahead of the snapshot drops
@@ -93,11 +70,6 @@ type retentionSummary struct {
 	active, activeRules, retained, protectedItems    map[int64]bool
 	protectedHosts, protectedState, preprocessEpochs map[string]bool
 	drops                                            []int64
-}
-
-type cachedRetention struct {
-	revision int64
-	summary  retentionSummary
 }
 
 func summarizeRetention(revisions map[int64]json.RawMessage, current *config.Snapshot, activeRevision int64, pinned map[int64]bool) (retentionSummary, error) {
@@ -183,31 +155,6 @@ func summarizeRetention(revisions map[int64]json.RawMessage, current *config.Sna
 func (s *Store) retentionView(ctx context.Context) (retentionSummary, int64, error) {
 	for {
 		revision := s.data.Revision
-		singleActive := len(s.data.Snapshots) == 1
-		if singleActive {
-			if _, ok := s.data.Snapshots[revision]; !ok {
-				singleActive = false
-			}
-		}
-		if singleActive {
-			for rev := range s.snapshotPins {
-				if rev != revision {
-					singleActive = false
-					break
-				}
-			}
-		}
-		if singleActive {
-			for rev := range s.queuedRevisions {
-				if rev != revision {
-					singleActive = false
-					break
-				}
-			}
-		}
-		if singleActive && s.retentionCache != nil && s.retentionCache.revision == revision {
-			return s.retentionCache.summary, revision, nil
-		}
 		pinned := map[int64]bool{revision: true}
 		for rev := range s.snapshotPins {
 			pinned[rev] = true
@@ -237,9 +184,6 @@ func (s *Store) retentionView(ctx context.Context) (retentionSummary, int64, err
 		}
 		if newPin {
 			continue
-		}
-		if err == nil && singleActive && len(summary.drops) == 0 {
-			s.retentionCache = &cachedRetention{revision: revision, summary: summary}
 		}
 		oldest := revision
 		for rev := range pinned {

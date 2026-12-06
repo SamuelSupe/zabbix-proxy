@@ -175,6 +175,8 @@ var errJSONPathWork = errors.New("JSONPath byte work limit exceeded")
 type filterVal struct {
 	val
 	composite     any
+	compositeMin  int
+	compositeMax  int
 	compositeSize int
 }
 
@@ -197,9 +199,16 @@ type constFilterSlot struct {
 	val   filterVal
 }
 
+type pendingComposite struct {
+	v  any
+	lo int
+}
+
 type jsonPathWork struct {
 	root           any
 	visited, bytes int
+	slack          int
+	pending        []pendingComposite
 	constInline    [8]constFilterSlot
 	constExtra     []constFilterSlot
 	constOwner     *jsonFilter
@@ -227,11 +236,30 @@ func (w *jsonPathWork) constSlot(idx int) *constFilterSlot {
 	return &w.constExtra[extraIdx]
 }
 
+func (w *jsonPathWork) refinePending() error {
+	for _, p := range w.pending {
+		exact := jsonSize(p.v, w.bytes+p.lo)
+		extra := exact - p.lo
+		if extra > w.bytes {
+			w.pending = nil
+			w.slack = 0
+			return errJSONPathWork
+		}
+		w.bytes -= extra
+	}
+	w.pending = w.pending[:0]
+	w.slack = 0
+	return nil
+}
+
 func (w *jsonPathWork) charge(size int) error {
 	if size > w.bytes {
 		return errJSONPathWork
 	}
 	w.bytes -= size
+	if w.slack > w.bytes {
+		return w.refinePending()
+	}
 	return nil
 }
 
@@ -290,18 +318,32 @@ func (w *jsonPathWork) scalar(v any) (filterVal, error) {
 	case nil:
 		return filterVal{val: val{known: true, jsonNull: true}}, nil
 	case map[string]any, []any:
-		sz := jsonSize(v, w.bytes)
-		if err := w.charge(sz); err != nil {
-			return filterVal{}, err
+		lo, hi, ok := jsonSizeBounds(v, w.bytes)
+		if !ok || lo > w.bytes {
+			return filterVal{}, errJSONPathWork
 		}
-		return filterVal{val: val{str: true, known: true}, composite: v, compositeSize: sz}, nil
+		w.bytes -= lo
+		if hi > lo {
+			w.slack += hi - lo
+			w.pending = append(w.pending, pendingComposite{v: v, lo: lo})
+			if w.slack > w.bytes {
+				if err := w.refinePending(); err != nil {
+					return filterVal{}, err
+				}
+			}
+		}
+		exact := 0
+		if lo == hi {
+			exact = lo
+		}
+		return filterVal{val: val{str: true, known: true}, composite: v, compositeMin: lo, compositeMax: hi, compositeSize: exact}, nil
 	case json.Number:
 		if err := w.charge(len(v)); err != nil {
 			return filterVal{}, err
 		}
 		n, err := v.Float64()
 		if err != nil {
-			return filterVal{}, nil
+			return filterVal{val: val{s: string(v), str: true, known: true}}, nil
 		}
 		return filterVal{val: num(n)}, nil
 	case int:
@@ -462,13 +504,35 @@ func (x *jsonFilter) evaluate(current any, work *jsonPathWork) (filterVal, error
 			}
 		} else {
 			if (x.op == "==" || x.op == "!=") && (a.composite != nil || b.composite != nil) {
-				lenA := a.compositeSize
+				minA, maxA := a.compositeMin, a.compositeMax
 				if a.composite == nil {
-					lenA = len(jsonFilterText(a.val))
+					n := len(jsonFilterText(a.val))
+					minA, maxA = n, n
+				}
+				minB, maxB := b.compositeMin, b.compositeMax
+				if b.composite == nil {
+					n := len(jsonFilterText(b.val))
+					minB, maxB = n, n
+				}
+				if maxA < minB || maxB < minA {
+					if err := work.charge(min(minA, minB)); err != nil {
+						return filterVal{}, err
+					}
+					return filterVal{val: boolean(x.op == "!=")}, nil
+				}
+				lenA := a.compositeSize
+				if a.composite != nil && lenA == 0 {
+					lenA = jsonSize(a.composite, maxPreprocessBytes)
+					a.compositeSize = lenA
+				} else if a.composite == nil {
+					lenA = minA
 				}
 				lenB := b.compositeSize
-				if b.composite == nil {
-					lenB = len(jsonFilterText(b.val))
+				if b.composite != nil && lenB == 0 {
+					lenB = jsonSize(b.composite, maxPreprocessBytes)
+					b.compositeSize = lenB
+				} else if b.composite == nil {
+					lenB = minB
 				}
 				if lenA != lenB {
 					if err := work.charge(min(lenA, lenB)); err != nil {
@@ -556,4 +620,135 @@ func jsonTruth(v filterVal) bool {
 		return n != 0 && !math.IsNaN(n)
 	}
 	return v.str && v.s != ""
+}
+
+// countArrayFast accelerates common flat scalar comparisons (with optional
+// constant && conjunct) inside array[?(...)].length() loops while preserving
+// exact visit limits, match limits, and lazy short-circuit error semantics.
+func (x *jsonFilter) countArrayFast(array []any, work *jsonPathWork, maxMatches int) (int, bool, error) {
+	pred := x
+	var constRight *jsonFilter
+	extraVisits := 0
+	if x.op == "&&" && x.right != nil && x.right.constant && x.left != nil {
+		pred = x.left
+		constRight = x.right
+		extraVisits = 1 // top-level && node
+	}
+	// Match `@ == <numLit>` or `@ != <numLit>` (or `@.field == <numLit>`).
+	if (pred.op != "==" && pred.op != "!=") || pred.left == nil || pred.right == nil {
+		return 0, false, nil
+	}
+	left, right := pred.left, pred.right
+	if right.op != "" || right.path != "" || !right.literal.known || right.literal.str || right.literal.jsonBool || right.literal.jsonNull || math.IsNaN(right.literal.n) {
+		return 0, false, nil
+	}
+	if left.path == "" || left.path[0] != '@' || len(left.steps) > 1 {
+		return 0, false, nil
+	}
+	field := ""
+	if len(left.steps) == 1 {
+		if len(left.steps[0].names) != 1 {
+			return 0, false, nil
+		}
+		field = left.steps[0].names[0]
+	}
+	target := right.literal.n
+	wantEq := pred.op == "=="
+	// Exact visit count per element for `pred`: 1 (op) + 1 (left) + len(steps) + 1 (right)
+	predVisits := extraVisits + 3 + len(left.steps)
+	work.resetConstants(x)
+	rightReady, rightTruth := false, true
+	count := 0
+	for _, elem := range array {
+		work.visited += predVisits
+		if work.visited > maxJSONPathVisits {
+			return 0, true, fmt.Errorf("JSONPath filter traversal limit exceeded")
+		}
+		val := elem
+		if field != "" {
+			m, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			val, ok = m[field]
+			if !ok {
+				continue
+			}
+		}
+		var n float64
+		var isNum bool
+		switch tv := val.(type) {
+		case int:
+			n, isNum = float64(tv), true
+		case json.Number:
+			if err := work.charge(len(tv)); err != nil {
+				return 0, true, err
+			}
+			if f, err := tv.Float64(); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
+				n, isNum = f, true
+			}
+		case string:
+			if tv != "" {
+				c := tv[0]
+				if (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == 'i' || c == 'I' || c == 'n' || c == 'N' {
+					if err := work.charge(len(tv)); err != nil {
+						return 0, true, err
+					}
+					if f, err := strconv.ParseFloat(tv, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
+						n, isNum = f, true
+					}
+				}
+			}
+		case nil:
+			if wantEq {
+				continue
+			}
+			// null != num is true
+			isNum = false
+		default:
+			// Fallback to general evaluator for unexpected/composite element types.
+			work.visited -= predVisits
+			ok, err := x.matches(elem, work)
+			if err != nil {
+				return 0, true, err
+			}
+			if ok {
+				count++
+				if count > maxMatches {
+					return 0, true, fmt.Errorf("JSONPath match limit exceeded")
+				}
+			}
+			continue
+		}
+		eq := isNum && (n == target || math.Abs(n-target) <= 0.000001)
+		if eq != wantEq {
+			continue
+		}
+		if constRight != nil {
+			if !rightReady {
+				rv, _, err := constRight.eval(elem, work)
+				if err != nil {
+					return 0, true, err
+				}
+				if err := work.charge(numericTextBytes(rv)); err != nil {
+					return 0, true, err
+				}
+				rightTruth = jsonTruth(rv)
+				rightReady = true
+			} else {
+				work.visited++
+				if work.visited > maxJSONPathVisits {
+					return 0, true, fmt.Errorf("JSONPath filter traversal limit exceeded")
+				}
+			}
+			if !rightTruth {
+				continue
+			}
+		}
+		count++
+		if count > maxMatches {
+			return 0, true, fmt.Errorf("JSONPath match limit exceeded")
+		}
+	}
+	return count, true, nil
 }

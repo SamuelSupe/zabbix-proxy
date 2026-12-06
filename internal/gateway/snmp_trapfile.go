@@ -364,32 +364,3 @@ func trapFilePeer(iface config.SNMPInterface, source string, peers *sync.Map) bo
 	}
 	return false
 }
-
-func matchingTrapItems(host config.Host, iface, message string) []config.Item {
-	var matched, fallback []config.Item
-	for _, item := range host.Items {
-		if item.Mode != "snmptrap" || !config.Active(item.Enabled) {
-			continue
-		}
-		selected, e := config.SNMPForItem(host, item)
-		if e != nil || selected.ID != iface {
-			continue
-		}
-		name, args, e := snmp.Parameters(item.Key)
-		if e != nil {
-			continue
-		}
-		if name == "snmptrap.fallback" {
-			fallback = append(fallback, item)
-		} else if len(args) == 1 {
-			ok, e := config.MatchRegularExpression(host.RegularExpressions, args[0], message, false)
-			if e == nil && ok {
-				matched = append(matched, item)
-			}
-		}
-	}
-	if len(matched) > 0 {
-		return matched
-	}
-	return fallback
-}

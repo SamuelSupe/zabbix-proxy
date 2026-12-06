@@ -134,26 +134,33 @@ func (e *Engine) trendSTL(ctx context.Context, h *config.Host, item *config.Item
 		return val{}
 	}
 	values, clocks := make([]float64, int(n)), make([]int64, int(n))
-	raw, err := e.stateValues(ctx, appendTrendKeys(make([]string, 0, n), item, start, end), r.State)
+	rows, err := e.trendValuesInRange(ctx, item.ID, item.ValueType, start, end, r.State)
 	if err != nil {
 		return val{}
 	}
 	last, first := math.NaN(), math.NaN()
+	ri := 0
 	for i := range values {
 		if i%128 == 0 && ctx.Err() != nil {
 			return val{}
 		}
 		clock := start + int64(i)*3600
 		clocks[i] = clock
-		value, err := aggregateTrends(item.ValueType, "trendavg", raw[i:i+1])
-		if err != nil {
-			return val{}
+		for ri < len(rows) && rows[ri].Hour < clock {
+			ri++
 		}
-		if value.known {
-			last = value.n
-			if math.IsNaN(first) {
-				first = last
+		if ri < len(rows) && rows[ri].Hour == clock {
+			value, err := aggregateTrendRows(item.ValueType, "trendavg", rows[ri:ri+1])
+			if err != nil {
+				return val{}
 			}
+			if value.known {
+				last = value.n
+				if math.IsNaN(first) {
+					first = last
+				}
+			}
+			ri++
 		}
 		values[i] = last
 	}

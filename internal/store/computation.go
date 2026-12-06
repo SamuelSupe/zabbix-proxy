@@ -283,3 +283,69 @@ func (b *ComputationBatch) TriggerStates(ctx context.Context, snap *config.Snaps
 	}
 	return states, nil
 }
+
+// OpenTriggerStates returns all committed and staged open trigger states.
+func (b *ComputationBatch) OpenTriggerStates(ctx context.Context) (map[string]string, error) {
+	states, err := b.store.OpenTriggerStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range b.tx.State {
+		if strings.HasPrefix(key, "trigger:") && !strings.HasPrefix(key, "trigger:retired:") {
+			if value == nil || triggerStateClosed(*value) {
+				delete(states, key)
+			} else {
+				states[key] = *value
+			}
+		}
+	}
+	return states, nil
+}
+
+// TrendValuesInRange returns committed + staged trend entries for itemID and kind
+// in [startHour, endHour), ordered by hour.
+func (b *ComputationBatch) TrendValuesInRange(ctx context.Context, itemID int64, kind string, startHour, endHour int64) ([]TrendValue, error) {
+	rows, err := b.store.TrendValuesInRange(ctx, itemID, kind, startHour, endHour)
+	if err != nil {
+		return nil, err
+	}
+	prefix := "trend:" + strconv.FormatInt(itemID, 10) + ":" + kind + ":"
+	var staged []TrendValue
+	var deleted map[int64]bool
+	for key, value := range b.tx.State {
+		stamp, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		hour, err := strconv.ParseInt(stamp, 10, 64)
+		if err != nil || hour < startHour || hour >= endHour {
+			continue
+		}
+		if value == nil || *value == "" {
+			if deleted == nil {
+				deleted = map[int64]bool{}
+			}
+			deleted[hour] = true
+		} else {
+			staged = append(staged, TrendValue{Hour: hour, Value: *value})
+		}
+	}
+	if len(staged) == 0 && len(deleted) == 0 {
+		return rows, nil
+	}
+	byHour := make(map[int64]string, len(rows)+len(staged))
+	for _, r := range rows {
+		if !deleted[r.Hour] {
+			byHour[r.Hour] = r.Value
+		}
+	}
+	for _, r := range staged {
+		byHour[r.Hour] = r.Value
+	}
+	out := make([]TrendValue, 0, len(byHour))
+	for h, v := range byHour {
+		out = append(out, TrendValue{Hour: h, Value: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Hour < out[j].Hour })
+	return out, nil
+}

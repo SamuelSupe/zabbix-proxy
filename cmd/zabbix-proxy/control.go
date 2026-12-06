@@ -36,6 +36,26 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 		ln.Close()
 		return nil, e
 	}
+	writeJSON := func(w http.ResponseWriter, status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		if status != 200 {
+			w.WriteHeader(status)
+		}
+		json.NewEncoder(w).Encode(v)
+	}
+	decodeStrict := func(w http.ResponseWriter, r *http.Request, limit int64, label string, dst any) bool {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(dst); err != nil {
+			http.Error(w, "invalid "+label, 400)
+			return false
+		}
+		if err := dec.Decode(new(any)); err != io.EOF {
+			http.Error(w, "trailing "+label, 400)
+			return false
+		}
+		return true
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Status(r.Context())
@@ -43,12 +63,11 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			http.Error(w, e.Error(), 503)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		response := map[string]any{"configuration": g.ConfigurationStatus(r.Context())}
 		for k, n := range v {
 			response[k] = n
 		}
-		json.NewEncoder(w).Encode(response)
+		writeJSON(w, 200, response)
 	})
 	mux.HandleFunc("GET /inspect-config", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := s.ActiveSnapshotView(r.Context())
@@ -56,8 +75,7 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			http.Error(w, "active configuration unavailable", 503)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(assessment.ActiveReport(snap))
+		writeJSON(w, 200, assessment.ActiveReport(snap))
 	})
 	mux.HandleFunc("POST /replay-failed", func(w http.ResponseWriter, r *http.Request) {
 		if e := s.Replay(r.Context()); e != nil {
@@ -72,27 +90,18 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			http.Error(w, err.Error(), 503)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(rows)
+		writeJSON(w, 200, rows)
 	})
 	mux.HandleFunc("POST /set-discovered-state", func(w http.ResponseWriter, r *http.Request) {
 		var request store.DiscoveredStateRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil {
-			http.Error(w, "invalid discovery state request", 400)
-			return
-		}
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			http.Error(w, "trailing discovery state request", 400)
+		if !decodeStrict(w, r, 65536, "discovery state request", &request) {
 			return
 		}
 		if err := s.SetDiscoveredState(r.Context(), request); err != nil {
 			http.Error(w, err.Error(), 422)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]bool{"updated": true})
+		writeJSON(w, 200, map[string]bool{"updated": true})
 	})
 	mux.HandleFunc("POST /close-problem", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -100,14 +109,7 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			TriggerID string `json:"trigger_id"`
 			Fault     string `json:"fault"`
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil {
-			http.Error(w, "invalid close request", 400)
-			return
-		}
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			http.Error(w, "trailing close request", 400)
+		if !decodeStrict(w, r, 65536, "close request", &request) {
 			return
 		}
 		id, err := s.QueueProblemClose(r.Context(), request.Host, store.ProblemClose{TriggerID: request.TriggerID, Fault: request.Fault})
@@ -115,8 +117,7 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			http.Error(w, err.Error(), 422)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]int64{"queued": id})
+		writeJSON(w, 200, map[string]int64{"queued": id})
 	})
 
 	for _, command := range []string{"preview-config", "reload-config"} {
@@ -126,14 +127,7 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 				Path     string `json:"path"`
 				Expected string `json:"expected_hash"`
 			}
-			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&request); err != nil {
-				http.Error(w, "invalid management request", 400)
-				return
-			}
-			if err := decoder.Decode(new(any)); err != io.EOF {
-				http.Error(w, "trailing management request", 400)
+			if !decodeStrict(w, r, 1<<20, "management request", &request) {
 				return
 			}
 			var result any
@@ -143,15 +137,15 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			} else {
 				result, err = g.Reload(r.Context(), request.Path, request.Expected)
 			}
-			w.Header().Set("Content-Type", "application/json")
+			status := 200
 			if err != nil {
 				if preview, ok := result.(assessment.Preview); ok {
 					preview.Error = err.Error()
 					result = preview
 				}
-				w.WriteHeader(422)
+				status = 422
 			}
-			json.NewEncoder(w).Encode(result)
+			writeJSON(w, status, result)
 		})
 	}
 	ctx, cancel := context.WithCancel(context.Background())

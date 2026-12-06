@@ -93,14 +93,15 @@ func (s *Store) PollAvailabilityIfChanged(ctx context.Context, revision int64, s
 	if revision == 0 {
 		revision = s.data.Revision
 	}
-	if seenVersion != 0 && seenVersion == s.availabilityVersion+1 {
+	expected := ((s.availabilityVersion + 1) << 32) | uint64(uint32(revision))
+	if seenVersion != 0 && seenVersion == expected {
 		if _, ok := s.data.Snapshots[revision]; ok {
 			s.mu.Unlock()
 			return nil, seenVersion, false, nil
 		}
 	}
 	result, err := s.pollAvailability(ctx, revision)
-	version := s.availabilityVersion + 1
+	version := ((s.availabilityVersion + 1) << 32) | uint64(uint32(revision))
 	s.mu.Unlock()
 	if err != nil {
 		return nil, seenVersion, false, err
@@ -149,9 +150,6 @@ func (s *Store) pollAvailability(ctx context.Context, revision int64) (map[strin
 // empty but valid Agent response still commits reachability without a sample.
 func (s *Store) AcceptPassive(ctx context.Context, snap *config.Snapshot, host string, item int64, values []wire.Value, reachable bool, clock int64) (int, int, error) {
 	return s.accept(ctx, snap, host, "", values, nil, "", &passiveObservation{item: item, reachable: reachable, clock: clock}, false)
-}
-func (s *Store) observePassive(t *transaction, h config.Host, a config.AgentInterface, epoch int64, policy config.AgentAvailability, o passiveObservation) error {
-	return s.observePassiveKey(t, h, a, epoch, passiveKey(h, a, epoch), policy, o)
 }
 
 func (s *Store) observePassiveKey(t *transaction, h config.Host, a config.AgentInterface, epoch int64, key string, policy config.AgentAvailability, o passiveObservation) error {

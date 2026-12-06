@@ -293,6 +293,8 @@ func projectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionIm
 			order = append(order, parent)
 			return c
 		}
+		oldItemProtos := map[int64]*itemPrototypeIndex{}
+		newItemProtos := map[int64]*itemPrototypeIndex{}
 		for _, it := range old.Items {
 			if it.DiscoveryParent == 0 {
 				continue
@@ -301,8 +303,12 @@ func projectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionIm
 			c.Items++
 			retain := c.Action == "retain"
 			if retain {
-				previous, nextRule := oldRules[it.DiscoveryParent], newRules[it.DiscoveryParent]
-				oldPrototype := ItemPrototype(previous, it)
+				oldIdx, ok := oldItemProtos[it.DiscoveryParent]
+				if !ok {
+					oldIdx = indexItemPrototypes(oldRules[it.DiscoveryParent])
+					oldItemProtos[it.DiscoveryParent] = oldIdx
+				}
+				oldPrototype := oldIdx.find(it)
 				if oldPrototype != nil {
 					if it.SourceID == "" {
 						it.SourceID = oldPrototype.SourceID
@@ -310,7 +316,12 @@ func projectConfiguration(current, candidate *Snapshot) (*Snapshot, ProjectionIm
 					if it.DiscoveryKey == "" {
 						it.DiscoveryKey = oldPrototype.Key
 					}
-					retain = ItemPrototypeExists(nextRule, *oldPrototype)
+					newIdx, ok := newItemProtos[it.DiscoveryParent]
+					if !ok {
+						newIdx = indexItemPrototypes(newRules[it.DiscoveryParent])
+						newItemProtos[it.DiscoveryParent] = newIdx
+					}
+					retain = newIdx.exists(*oldPrototype)
 				}
 			}
 			if retain && it.Discovery != nil {
@@ -548,10 +559,6 @@ func projectDiscoveredHosts(previous []Host, next *Snapshot) error {
 	oldRules := map[string]map[int64]*Item{}
 	protos := map[protoCacheKey]*protoPair{}
 	visiting := map[int64]bool{}
-	var lastOwner string
-	var lastOwnerRules, lastOldRules map[int64]*Item
-	var lastPK protoCacheKey
-	var lastPair *protoPair
 	var remaining []int
 	for len(pending) > 0 {
 		progress := false
@@ -564,37 +571,24 @@ func projectDiscoveredHosts(previous []Host, next *Snapshot) error {
 				continue
 			}
 			owner := &next.Hosts[ownerIndex]
-			var ownerRules, byID map[int64]*Item
-			if owner.Name == lastOwner && lastOwnerRules != nil {
-				ownerRules = lastOwnerRules
-				byID = lastOldRules
-			} else {
-				ownerRules = rules[owner.Name]
-				if ownerRules == nil {
-					ownerRules = map[int64]*Item{}
-					rules[owner.Name] = ownerRules
-					byID = map[int64]*Item{}
-					if oldIdx, hasOld := oldHosts[owner.Name]; hasOld {
-						oldOwner := &previous[oldIdx]
-						for i := range oldOwner.Items {
-							if oldOwner.Items[i].Discovery != nil {
-								byID[oldOwner.Items[i].ID] = &oldOwner.Items[i]
-							}
+			ownerRules := rules[owner.Name]
+			if ownerRules == nil {
+				ownerRules = map[int64]*Item{}
+				rules[owner.Name] = ownerRules
+				byID := map[int64]*Item{}
+				if oldIdx, hasOld := oldHosts[owner.Name]; hasOld {
+					for i := range previous[oldIdx].Items {
+						if previous[oldIdx].Items[i].Discovery != nil {
+							byID[previous[oldIdx].Items[i].ID] = &previous[oldIdx].Items[i]
 						}
 					}
-					oldRules[owner.Name] = byID
-				} else {
-					byID = oldRules[owner.Name]
 				}
-				lastOwner = owner.Name
-				lastOwnerRules = ownerRules
-				lastOldRules = byID
+				oldRules[owner.Name] = byID
 			}
+			byID := oldRules[owner.Name]
 			pk := protoCacheKey{owner.Name, child.DiscoveryParent, child.DiscoveryPrototype}
-			var pair *protoPair
-			if lastPair != nil && pk == lastPK {
-				pair = lastPair
-			} else {
+			pair := protos[pk]
+			if pair == nil {
 				oldRule := byID[child.DiscoveryParent]
 				newRule, cached := ownerRules[child.DiscoveryParent]
 				if !cached {
@@ -613,25 +607,20 @@ func projectDiscoveredHosts(previous []Host, next *Snapshot) error {
 					progress = true
 					continue
 				}
-				pair = protos[pk]
-				if pair == nil {
-					pair = &protoPair{}
-					for i := range oldRule.Discovery.Hosts {
-						if oldRule.Discovery.Hosts[i].ID == child.DiscoveryPrototype {
-							pair.before = &oldRule.Discovery.Hosts[i]
-							break
-						}
+				pair = &protoPair{}
+				for i := range oldRule.Discovery.Hosts {
+					if oldRule.Discovery.Hosts[i].ID == child.DiscoveryPrototype {
+						pair.before = &oldRule.Discovery.Hosts[i]
+						break
 					}
-					for i := range newRule.Discovery.Hosts {
-						if newRule.Discovery.Hosts[i].ID == child.DiscoveryPrototype {
-							pair.after = &newRule.Discovery.Hosts[i]
-							break
-						}
-					}
-					protos[pk] = pair
 				}
-				lastPK = pk
-				lastPair = pair
+				for i := range newRule.Discovery.Hosts {
+					if newRule.Discovery.Hosts[i].ID == child.DiscoveryPrototype {
+						pair.after = &newRule.Discovery.Hosts[i]
+						break
+					}
+				}
+				protos[pk] = pair
 			}
 			if pair.before == nil || pair.after == nil {
 				progress = true

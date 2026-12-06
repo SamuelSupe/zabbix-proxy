@@ -194,6 +194,67 @@ func (r *previewRedactor) review(p *Preview) {
 	p.Error = r.scrub(p.Error)
 }
 
+// RedactTemplateChanges scrubs sensitive macros and known secrets from unbound
+// template diff output before returning a console preview.
+func RedactTemplateChanges(changes []Change, before, after []config.Template, merged *config.Config) {
+	if len(changes) == 0 {
+		return
+	}
+	values := map[string]bool{}
+	if merged != nil {
+		for _, v := range collectConfigSecrets(merged, false) {
+			values[v] = true
+		}
+	}
+	for _, list := range [][]config.Template{before, after} {
+		for _, tpl := range list {
+			for k, v := range tpl.Macros {
+				if v != "" && config.SensitiveMacroName(k) {
+					values[v] = true
+				}
+			}
+		}
+	}
+	var scrub func(string) string
+	if len(values) > 0 {
+		scrub = secretReplacer(slices.Collect(maps.Keys(values)))
+	}
+	for i := range changes {
+		ch := &changes[i]
+		for j := range ch.Fields {
+			f := &ch.Fields[j]
+			if f.Field == "macros" {
+				f.Before = maskMacroMap(f.Before)
+				f.After = maskMacroMap(f.After)
+			}
+			if scrub != nil {
+				f.Before = scrubPreviewValue(f.Before, scrub)
+				f.After = scrubPreviewValue(f.After, scrub)
+			}
+		}
+		if scrub != nil {
+			ch.Host = scrub(ch.Host)
+			ch.Object = scrub(ch.Object)
+		}
+	}
+}
+
+func maskMacroMap(v any) any {
+	m, ok := v.(map[string]string)
+	if !ok || len(m) == 0 {
+		return v
+	}
+	out := make(map[string]string, len(m))
+	for k, val := range m {
+		if val != "" && config.SensitiveMacroName(k) {
+			out[k] = "<redacted>"
+		} else {
+			out[k] = val
+		}
+	}
+	return out
+}
+
 // Displayable fields can contain strings inside typed lists and records.
 func scrubPreviewValue(value any, scrub func(string) string) any {
 	if value == nil {

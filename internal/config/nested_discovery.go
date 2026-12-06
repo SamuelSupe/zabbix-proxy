@@ -76,6 +76,9 @@ func FreezeDiscoveryContext(d *Discovery, macros map[string]string, profile stri
 // The same substitutions freeze known ancestor macros into nested prototypes.
 func ExpandItemLLD(it *Item, macros map[string]string, profile string) error {
 	for _, field := range []*string{&it.PreviousKey, &it.Key, &it.Master, &it.Delay, &it.Timeout, &it.History, &it.Trends, &it.Formula, &it.SNMPOID, &it.LogTimeFormat, &it.Source, &it.Service, &it.SNMPInterface, &it.AgentInterface, &it.ICMPInterface, &it.Units, &it.Measurement, &it.Field} {
+		if strings.IndexByte(*field, '{') < 0 {
+			continue
+		}
 		v, err := ExpandLLD(*field, macros, false, profile)
 		if err != nil {
 			return err
@@ -84,12 +87,17 @@ func ExpandItemLLD(it *Item, macros map[string]string, profile string) error {
 	}
 	for i := range it.Preprocessing {
 		step := &it.Preprocessing[i]
-		v, err := ExpandLLD(step.ErrorValue, macros, false, profile)
-		if err != nil {
-			return err
+		if strings.IndexByte(step.ErrorValue, '{') >= 0 {
+			v, err := ExpandLLD(step.ErrorValue, macros, false, profile)
+			if err != nil {
+				return err
+			}
+			step.ErrorValue = v
 		}
-		step.ErrorValue = v
 		for j, p := range step.Params {
+			if strings.IndexByte(p, '{') < 0 {
+				continue
+			}
 			v, err := ExpandLLD(p, macros, j == 0 && (step.Type == "JSONPATH" || step.Type == "ERROR_FIELD_JSON"), profile)
 			if err != nil {
 				return err
@@ -97,11 +105,18 @@ func ExpandItemLLD(it *Item, macros map[string]string, profile string) error {
 			step.Params[j] = v
 		}
 	}
-	tags, err := it.Tags.Expand(func(v string) (string, error) { return ExpandLLD(v, macros, false, profile) })
-	if err != nil {
-		return err
+	if len(it.Tags) > 0 {
+		tags, err := it.Tags.Expand(func(v string) (string, error) {
+			if strings.IndexByte(v, '{') < 0 {
+				return v, nil
+			}
+			return ExpandLLD(v, macros, false, profile)
+		})
+		if err != nil {
+			return err
+		}
+		it.Tags = tags
 	}
-	it.Tags = tags
 	return nil
 }
 
@@ -155,56 +170,18 @@ func freezeNestedPrototypes(d *Discovery, macros map[string]string, profile stri
 				return err
 			}
 			op.Value = v
-			for _, target := range []*string{
-				func() *string {
-					if op.Status != nil {
-						return &op.Status.Value
+			rv := reflect.ValueOf(op).Elem()
+			for f := range rv.NumField() {
+				fv := rv.Field(f)
+				if fv.Kind() == reflect.Pointer && !fv.IsNil() && fv.Elem().Kind() == reflect.Struct {
+					sv := fv.Elem().Field(0)
+					if sv.Kind() == reflect.String {
+						v, err := expand(sv.String())
+						if err != nil {
+							return err
+						}
+						sv.SetString(v)
 					}
-					return nil
-				}(),
-				func() *string {
-					if op.Discover != nil {
-						return &op.Discover.Value
-					}
-					return nil
-				}(),
-				func() *string {
-					if op.Period != nil {
-						return &op.Period.Value
-					}
-					return nil
-				}(),
-				func() *string {
-					if op.History != nil {
-						return &op.History.Value
-					}
-					return nil
-				}(),
-				func() *string {
-					if op.Severity != nil {
-						return &op.Severity.Value
-					}
-					return nil
-				}(),
-				func() *string {
-					if op.Trends != nil {
-						return &op.Trends.Value
-					}
-					return nil
-				}(),
-				func() *string {
-					if op.Inventory != nil {
-						return &op.Inventory.Mode
-					}
-					return nil
-				}(),
-			} {
-				if target != nil {
-					v, err := expand(*target)
-					if err != nil {
-						return err
-					}
-					*target = v
 				}
 			}
 			for k := range op.Tags {

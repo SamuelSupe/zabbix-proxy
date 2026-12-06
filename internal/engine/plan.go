@@ -3,10 +3,12 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/snmp"
@@ -55,16 +57,24 @@ type executionPlan struct {
 }
 
 type planReferences struct {
-	foreach map[filterKey][]itemSelection
-	hosts   map[string]*config.Host
-	items   map[string]map[string]*config.Item
+	foreach        map[filterKey][]itemSelection
+	hosts          map[string]*config.Host
+	hostIdx        map[string]int
+	items          map[string]map[string]*config.Item
+	itemsByKeyBase map[string][]itemSelection
 }
 
 func indexReferences(s *config.Snapshot) planReferences {
-	refs := planReferences{foreach: make(map[filterKey][]itemSelection), hosts: make(map[string]*config.Host, len(s.Hosts)), items: make(map[string]map[string]*config.Item, len(s.Hosts))}
+	refs := planReferences{
+		foreach: make(map[filterKey][]itemSelection),
+		hosts:   make(map[string]*config.Host, len(s.Hosts)),
+		hostIdx: make(map[string]int, len(s.Hosts)),
+		items:   make(map[string]map[string]*config.Item, len(s.Hosts)),
+	}
 	for i := range s.Hosts {
 		h := &s.Hosts[i]
 		refs.hosts[h.Name] = h
+		refs.hostIdx[h.Name] = i
 		items := make(map[string]*config.Item, len(h.Items))
 		for j := range h.Items {
 			item := &h.Items[j]
@@ -76,11 +86,62 @@ func indexReferences(s *config.Snapshot) planReferences {
 	}
 	return refs
 }
+
+func (index *planReferences) selectForeach(s *config.Snapshot, filter itemFilter) []itemSelection {
+	if filter.host != "*" {
+		hi, ok := index.hostIdx[filter.host]
+		if !ok {
+			return []itemSelection{}
+		}
+		h := &s.Hosts[hi]
+		if !config.Active(h.Enabled) {
+			return []itemSelection{}
+		}
+		selected := []itemSelection{}
+		for ii := range h.Items {
+			it := &h.Items[ii]
+			if !it.HostObjectItem && filter.matchesPtr(h, it) {
+				selected = append(selected, itemSelection{hi, ii})
+			}
+		}
+		return selected
+	}
+	if index.itemsByKeyBase == nil {
+		index.itemsByKeyBase = make(map[string][]itemSelection)
+		for hi := range s.Hosts {
+			h := &s.Hosts[hi]
+			if !config.Active(h.Enabled) {
+				continue
+			}
+			for ii := range h.Items {
+				it := &h.Items[ii]
+				if !it.HostObjectItem && config.Active(it.Enabled) {
+					base := itemKeyBase(it.Key)
+					index.itemsByKeyBase[base] = append(index.itemsByKeyBase[base], itemSelection{hi, ii})
+				}
+			}
+		}
+	}
+	candidates := index.itemsByKeyBase[filter.key]
+	if len(candidates) == 0 {
+		return []itemSelection{}
+	}
+	selected := make([]itemSelection, 0, len(candidates))
+	for _, cand := range candidates {
+		h := &s.Hosts[cand.host]
+		it := &h.Items[cand.item]
+		if filter.matchesPtr(h, it) {
+			selected = append(selected, cand)
+		}
+	}
+	return selected
+}
 func triggerKey(host, id string) string { return host + "\x00" + id }
 func expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, allowMissing ...bool) (map[int64]bool, bool, error) {
-	return indexReferences(s).expressionRefs(x, host, s, calculated, allowMissing...)
+	refs := indexReferences(s)
+	return refs.expressionRefs(x, host, s, calculated, allowMissing...)
 }
-func (index planReferences) expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, allowMissing ...bool) (map[int64]bool, bool, error) {
+func (index *planReferences) expressionRefs(x *expr, host string, s *config.Snapshot, calculated bool, allowMissing ...bool) (map[int64]bool, bool, error) {
 	refs := map[int64]bool{}
 	timer := false
 	profile, zone := "", ""
@@ -121,7 +182,7 @@ func (index planReferences) expressionRefs(x *expr, host string, s *config.Snaps
 			key := filterKey{host, x.args[0]}
 			selected, ok := index.foreach[key]
 			if !ok {
-				selected = selectItems(s, filter)
+				selected = index.selectForeach(s, filter)
 				index.foreach[key] = selected
 			}
 			if x.op != "exists_foreach" && x.op != "item_count" {
@@ -307,6 +368,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 	edges := map[int64][]int64{}
 	allTriggers := map[string]*triggerPlan{}
 	var triggerKeys []string
+	protoCache := map[hostProtoValidationKey]bool{}
 	for hi, h := range s.Hosts {
 		if !config.Active(h.Enabled) {
 			continue
@@ -331,7 +393,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			items[it.ID] = store.CalculatedCheck{Host: h.Name, Item: it, Interval: interval, Timezone: h.Timezone, Location: location, Fingerprint: fp}
 		}
 		for _, it := range h.Items {
-			if e := validateItem(h, it); e != nil {
+			if e := validateItemWithCache(h, it, protoCache); e != nil {
 				return nil, e
 			}
 			if it.Mode == "dependent" {
@@ -624,7 +686,75 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 
 	return p, nil
 }
+type hostProtoValidationKey struct {
+	id, hostName, hostAddr, hostTransport, hostSemVer, hostTZ, protoTZ string
+	tls                                                                config.TLS
+	templatesPtr                                                       *config.Template
+	templatesLen                                                       int
+	itemsPtr                                                           *config.Item
+	itemsLen                                                           int
+	hostTplsPtr                                                        *string
+	hostTplsLen                                                        int
+	allowedPtr                                                         *string
+	allowedLen                                                         int
+	macrosPtr, hostMacrosPtr, regexPtr                                 unsafe.Pointer
+	macrosLen, hostMacrosLen                                           int
+	hostEnabledNil, hostEnabledVal                                     bool
+}
+
+func makeHostProtoValidationKey(p config.HostPrototype, regex map[string][]config.RegularExpression) (hostProtoValidationKey, bool) {
+	if len(p.Host.AgentInterfaces) != 0 || len(p.Host.SNMPInterfaces) != 0 ||
+		len(p.Host.Triggers) != 0 || len(p.Host.Tags) != 0 || len(p.Host.Groups) != 0 ||
+		len(p.Host.TLSAccept) != 0 || len(p.Host.Inventory) != 0 || p.Host.DiscoveryDefinition != nil ||
+		p.Host.PSKIdentity != "" || p.Host.PSKFile != "" || p.Host.Issuer != "" || p.Host.Subject != "" ||
+		p.Host.TLSConnect != "" || p.Host.InventoryMode != "" || p.Host.VisibleName != "" {
+		return hostProtoValidationKey{}, false
+	}
+	var mPtr, hmPtr, rPtr unsafe.Pointer
+	if len(p.Macros) > 0 {
+		mPtr = reflect.ValueOf(p.Macros).UnsafePointer()
+	}
+	if len(p.Host.Macros) > 0 {
+		hmPtr = reflect.ValueOf(p.Host.Macros).UnsafePointer()
+	}
+	if len(regex) > 0 {
+		rPtr = reflect.ValueOf(regex).UnsafePointer()
+	}
+	k := hostProtoValidationKey{
+		id:             p.ID,
+		hostName:       p.Host.Name,
+		hostAddr:       p.Host.Address,
+		hostTransport:  p.Host.Transport,
+		hostSemVer:     p.Host.SemanticsVersion,
+		hostTZ:         p.Host.Timezone,
+		protoTZ:        p.Timezone,
+		tls:            p.TLS,
+		templatesPtr:   unsafe.SliceData(p.Templates),
+		templatesLen:   len(p.Templates),
+		itemsPtr:       unsafe.SliceData(p.Host.Items),
+		itemsLen:       len(p.Host.Items),
+		hostTplsPtr:    unsafe.SliceData(p.Host.Templates),
+		hostTplsLen:    len(p.Host.Templates),
+		allowedPtr:     unsafe.SliceData(p.Host.Allowed),
+		allowedLen:     len(p.Host.Allowed),
+		macrosPtr:      mPtr,
+		hostMacrosPtr:  hmPtr,
+		regexPtr:       rPtr,
+		macrosLen:      len(p.Macros),
+		hostMacrosLen:  len(p.Host.Macros),
+		hostEnabledNil: p.Host.Enabled == nil,
+	}
+	if p.Host.Enabled != nil {
+		k.hostEnabledVal = *p.Host.Enabled
+	}
+	return k, true
+}
+
 func validateItem(h config.Host, it config.Item) error {
+	return validateItemWithCache(h, it, nil)
+}
+
+func validateItemWithCache(h config.Host, it config.Item, protoCache map[hostProtoValidationKey]bool) error {
 	if it.SemanticsVersion == "" {
 		it.SemanticsVersion = h.SemanticsVersion
 	}
@@ -745,6 +875,14 @@ func validateItem(h config.Host, it config.Item) error {
 			}
 		}
 		for _, prototype := range it.Discovery.Hosts {
+			var cacheKey hostProtoValidationKey
+			var cacheable bool
+			if protoCache != nil {
+				cacheKey, cacheable = makeHostProtoValidationKey(prototype, h.RegularExpressions)
+				if cacheable && protoCache[cacheKey] {
+					continue
+				}
+			}
 			catalog := config.Config{Templates: prototype.Templates, Macros: prototype.Macros, Timezone: prototype.Timezone, TLS: prototype.TLS, RegularExpressions: h.RegularExpressions}
 			expanded, err := catalog.ExpandHost(prototype.Host)
 			if err != nil {
@@ -754,25 +892,38 @@ func validateItem(h config.Host, it config.Item) error {
 				return err
 			}
 			for _, template := range prototype.Templates {
+				var discItems []config.Item
 				for _, item := range template.Items {
+					if item.Discovery != nil {
+						discItems = append(discItems, item)
+					} else if err := validateItemWithCache(expanded, item, protoCache); err != nil {
+						return fmt.Errorf("host prototype %s template %s: %w", prototype.Host.Name, template.Name, err)
+					}
+				}
+				if len(discItems) > 0 {
 					probe := expanded
-					probe.Items = []config.Item{item}
+					probe.Items = discItems
 					if err := catalog.PrepareHostPrototypes(&probe); err != nil {
 						return err
 					}
-					if err := validateItem(probe, probe.Items[0]); err != nil {
-						return fmt.Errorf("host prototype %s template %s: %w", prototype.Host.Name, template.Name, err)
+					for _, item := range probe.Items {
+						if err := validateItemWithCache(probe, item, protoCache); err != nil {
+							return fmt.Errorf("host prototype %s template %s: %w", prototype.Host.Name, template.Name, err)
+						}
 					}
 				}
 			}
 			for _, item := range expanded.Items {
-				if err := validateItem(expanded, item); err != nil {
+				if err := validateItemWithCache(expanded, item, protoCache); err != nil {
 					return err
 				}
 			}
+			if cacheable {
+				protoCache[cacheKey] = true
+			}
 		}
 		for _, proto := range it.Discovery.Prototypes {
-			if e := validateItem(h, proto); e != nil {
+			if e := validateItemWithCache(h, proto, protoCache); e != nil {
 				return e
 			}
 		}

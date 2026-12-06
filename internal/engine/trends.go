@@ -57,6 +57,28 @@ func formatHourlyTrend(t hourlyTrend) string {
 	return string(out)
 }
 
+func parseHourlyTrend(raw string, out *hourlyTrend) error {
+	if s, ok := strings.CutPrefix(raw, `{"Count":`); ok {
+		if cntStr, rest, ok := strings.Cut(s, `,"Type":"`); ok {
+			if cnt, err := strconv.ParseUint(cntStr, 10, 64); err == nil {
+				if typ, rest, ok := strings.Cut(rest, `","Sum":"`); ok {
+					if sum, rest, ok := strings.Cut(rest, `","Min":"`); ok {
+						if lo, rest, ok := strings.Cut(rest, `","Max":"`); ok {
+							if hi, ok := strings.CutSuffix(rest, `"}`); ok &&
+								!strings.ContainsAny(typ, `"\\`) && !strings.ContainsAny(sum, `"\\`) &&
+								!strings.ContainsAny(lo, `"\\`) && !strings.ContainsAny(hi, `"\\`) {
+								*out = hourlyTrend{Count: cnt, Type: typ, Sum: sum, Min: lo, Max: hi}
+								return nil
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return json.Unmarshal([]byte(raw), out)
+}
+
 func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample store.Sample, r *store.Result, pending map[string]string) error {
 	if item.Trends == "0" || sample.Type != "float" && sample.Type != "uint" {
 		return nil
@@ -72,7 +94,7 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 	}
 	var t hourlyTrend
 	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &t); err != nil {
+		if err := parseHourlyTrend(raw, &t); err != nil {
 			return err
 		}
 		if t.Type != sample.Type {
@@ -228,12 +250,17 @@ func (e *Engine) trend(ctx context.Context, h *config.Host, item *config.Item, i
 // An empty range is Unknown without an error. Seasonal functions may skip it;
 // corrupt or unrepresentable data must not be treated as a missing season.
 func (e *Engine) trendRange(ctx context.Context, item *config.Item, r *store.Result, fn string, start, end int64) (val, error) {
-	keys := appendTrendKeys(nil, item, start, end)
-	values, err := e.stateValues(ctx, keys, r.State)
+	rows, err := e.trendValuesInRange(ctx, item.ID, item.ValueType, start, end, r.State)
 	if err != nil {
 		return val{}, err
 	}
-	return aggregateTrends(item.ValueType, fn, values)
+	if len(rows) == 0 {
+		if fn == "trendcount" {
+			return unum(0), nil
+		}
+		return val{}, nil
+	}
+	return aggregateTrendRows(item.ValueType, fn, rows)
 }
 func appendTrendKeys(keys []string, item *config.Item, start, end int64) []string {
 	for hour := start; hour < end; hour += 3600 {
@@ -242,15 +269,32 @@ func appendTrendKeys(keys []string, item *config.Item, start, end int64) []strin
 	return keys
 }
 func aggregateTrends(kind, fn string, values []string) (val, error) {
+	return aggregateTrendSlice(kind, fn, len(values), func(i int) string { return values[i] })
+}
+func aggregateTrendRows(kind, fn string, rows []store.TrendValue) (val, error) {
+	return aggregateTrendSlice(kind, fn, len(rows), func(i int) string { return rows[i].Value })
+}
+func aggregateTrendSlice(kind, fn string, n int, at func(int) string) (val, error) {
 	count := uint64(0)
-	sum := new(big.Float).SetPrec(128)
+	var sumBig *big.Float
+	var weightedBig *big.Float
+	sumFloat := 0.0
+	useBig := false
 	minimum, maximum := math.Inf(1), math.Inf(-1)
-	for _, raw := range values {
+	promoteToBig := func() {
+		if !useBig {
+			useBig = true
+			sumBig = new(big.Float).SetPrec(128).SetFloat64(sumFloat)
+			weightedBig = new(big.Float).SetPrec(128)
+		}
+	}
+	for i := range n {
+		raw := at(i)
 		if raw == "" {
 			continue
 		}
 		var t hourlyTrend
-		if json.Unmarshal([]byte(raw), &t) != nil || t.Count == 0 || t.Type != kind {
+		if parseHourlyTrend(raw, &t) != nil || t.Count == 0 || t.Type != kind {
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
 		low, err := strconv.ParseFloat(t.Min, 64)
@@ -261,26 +305,48 @@ func aggregateTrends(kind, fn string, values []string) (val, error) {
 		if err != nil {
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
-		weighted := new(big.Float).SetPrec(128)
-		if t.Type == "uint" {
-			n, ok := new(big.Int).SetString(t.Sum, 10)
-			if !ok {
-				return val{}, fmt.Errorf("invalid or unrepresentable trend data")
-			}
-			n.Quo(n, new(big.Int).SetUint64(t.Count))
-			n.Mul(n, new(big.Int).SetUint64(t.Count))
-			weighted.SetInt(n)
-		} else {
-			weighted, _, err = big.ParseFloat(t.Sum, 10, 128, big.ToNearestEven)
-			if err != nil {
-				return val{}, fmt.Errorf("invalid or unrepresentable trend data")
-			}
-		}
 		if math.MaxUint64-count < t.Count {
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
+		if t.Type == "uint" {
+			if u, uerr := strconv.ParseUint(t.Sum, 10, 64); uerr == nil && !useBig {
+				q := (u / t.Count) * t.Count
+				if q <= (1<<53) && sumFloat <= 1e15 {
+					sumFloat += float64(q)
+				} else {
+					promoteToBig()
+					weightedBig.SetUint64(q)
+					sumBig.Add(sumBig, weightedBig)
+				}
+			} else {
+				promoteToBig()
+				bi, ok := new(big.Int).SetString(t.Sum, 10)
+				if !ok {
+					return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+				}
+				c := new(big.Int).SetUint64(t.Count)
+				bi.Quo(bi, c)
+				bi.Mul(bi, c)
+				weightedBig.SetInt(bi)
+				sumBig.Add(sumBig, weightedBig)
+			}
+		} else {
+			if !useBig {
+				if f, ferr := strconv.ParseFloat(t.Sum, 64); ferr == nil && math.Abs(f) < 1e150 && math.Abs(sumFloat) < 1e150 {
+					sumFloat += f
+				} else {
+					promoteToBig()
+				}
+			}
+			if useBig {
+				w, _, perr := big.ParseFloat(t.Sum, 10, 128, big.ToNearestEven)
+				if perr != nil {
+					return val{}, fmt.Errorf("invalid or unrepresentable trend data")
+				}
+				sumBig.Add(sumBig, w)
+			}
+		}
 		count += t.Count
-		sum.Add(sum, weighted)
 		minimum = math.Min(minimum, low)
 		maximum = math.Max(maximum, high)
 	}
@@ -292,8 +358,13 @@ func aggregateTrends(kind, fn string, values []string) (val, error) {
 	}
 	switch fn {
 	case "trendavg":
-		sum.Quo(sum, new(big.Float).SetPrec(128).SetUint64(count))
-		value, _ := sum.Float64()
+		var value float64
+		if !useBig {
+			value = sumFloat / float64(count)
+		} else {
+			sumBig.Quo(sumBig, new(big.Float).SetPrec(128).SetUint64(count))
+			value, _ = sumBig.Float64()
+		}
 		if result := num(value); result.known {
 			return result, nil
 		}
@@ -305,7 +376,12 @@ func aggregateTrends(kind, fn string, values []string) (val, error) {
 	case "trendmax":
 		return num(maximum), nil
 	case "trendsum":
-		value, _ := sum.Float64()
+		var value float64
+		if !useBig {
+			value = sumFloat
+		} else {
+			value, _ = sumBig.Float64()
+		}
 		if result := num(value); result.known {
 			return result, nil
 		}

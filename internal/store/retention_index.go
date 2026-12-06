@@ -2,8 +2,10 @@ package store
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -65,37 +67,7 @@ func (s *Store) indexState(key string, old string, value *string, rebuilding boo
 			s.availabilityVersion++
 		}
 	}
-	if rawID, ok := strings.CutPrefix(key, "calculated:schedule:"); ok {
-		if id, err := strconv.ParseInt(rawID, 10, 64); err == nil {
-			if value == nil || *value == "" {
-				delete(s.calcSchedules, id)
-			} else {
-				if s.calcSchedules == nil {
-					s.calcSchedules = make(map[int64]calcScheduleEntry)
-				}
-				var parsed struct {
-					Next        int64
-					Fingerprint string
-				}
-				if json.Unmarshal([]byte(*value), &parsed) != nil {
-					s.calcSchedules[id] = calcScheduleEntry{invalid: true}
-				} else {
-					s.calcSchedules[id] = calcScheduleEntry{next: parsed.Next, fingerprint: parsed.Fingerprint}
-				}
-			}
-		}
-	} else if rawID, ok := strings.CutPrefix(key, "calculated:queued:"); ok {
-		if id, err := strconv.ParseInt(rawID, 10, 64); err == nil {
-			if value == nil || *value == "" {
-				delete(s.calcQueued, id)
-			} else {
-				if s.calcQueued == nil {
-					s.calcQueued = make(map[int64]struct{})
-				}
-				s.calcQueued[id] = struct{}{}
-			}
-		}
-	} else if host, ok := strings.CutPrefix(key, "hostobject:schedule:"); ok {
+	if host, ok := strings.CutPrefix(key, "hostobject:schedule:"); ok {
 		if value == nil || *value == "" {
 			delete(s.hostObjectSchedules, host)
 		} else {
@@ -121,11 +93,20 @@ func (s *Store) indexState(key string, old string, value *string, rebuilding boo
 	} else if strings.HasPrefix(key, "trigger:") && !strings.HasPrefix(key, "trigger:retired:") {
 		if value == nil || *value == "" {
 			delete(s.triggerKeys, key)
+			delete(s.openTriggerKeys, key)
 		} else {
 			if s.triggerKeys == nil {
 				s.triggerKeys = make(map[string]struct{})
 			}
 			s.triggerKeys[key] = struct{}{}
+			if triggerStateClosed(*value) {
+				delete(s.openTriggerKeys, key)
+			} else {
+				if s.openTriggerKeys == nil {
+					s.openTriggerKeys = make(map[string]struct{})
+				}
+				s.openTriggerKeys[key] = struct{}{}
+			}
 		}
 	}
 	if strings.HasPrefix(key, "snmp:receipt:") {
@@ -217,4 +198,78 @@ func (s *Store) trimTrendPrefixes(state map[string]*string) {
 			s.trendKeys[id] = live
 		}
 	}
+}
+
+func triggerStateClosed(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	var st struct {
+		Problem bool
+		Fault   string
+		Faults  []string
+	}
+	if json.Unmarshal([]byte(raw), &st) != nil {
+		// Conservative: malformed trigger JSON stays in openTriggerKeys so
+		// Problems()/correlate surface decode errors identically to full scans.
+		return false
+	}
+	return !st.Problem && len(st.Faults) == 0
+}
+
+// OpenTriggerStates returns committed state JSON only for triggers that are
+// currently open (or have unparseable state), in O(OpenProblems) time.
+func (s *Store) OpenTriggerStates(ctx context.Context) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readyRead(ctx); err != nil {
+		return nil, err
+	}
+	if len(s.openTriggerKeys) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(s.openTriggerKeys))
+	for key := range s.openTriggerKeys {
+		if raw := s.data.State[key]; raw != "" {
+			out[key] = raw
+		}
+	}
+	return out, nil
+}
+
+// TrendValue represents one hourly trend bucket in ascending hour order.
+type TrendValue struct {
+	Hour  int64
+	Value string
+}
+
+// TrendValuesInRange returns committed trend buckets for itemID and kind
+// within [startHour, endHour) in O(log H + K) using the sorted trend index.
+func (s *Store) TrendValuesInRange(ctx context.Context, itemID int64, kind string, startHour, endHour int64) ([]TrendValue, error) {
+	if startHour >= endHour {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readyRead(ctx); err != nil {
+		return nil, err
+	}
+	rows := s.trendKeys[itemID]
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	pos := sort.Search(len(rows), func(i int) bool { return rows[i].hour >= startHour })
+	if pos >= len(rows) || rows[pos].hour >= endHour {
+		return nil, nil
+	}
+	prefix := "trend:" + strconv.FormatInt(itemID, 10) + ":" + kind + ":"
+	var out []TrendValue
+	for i := pos; i < len(rows) && rows[i].hour < endHour; i++ {
+		if strings.HasPrefix(rows[i].key, prefix) {
+			if raw := s.data.State[rows[i].key]; raw != "" {
+				out = append(out, TrendValue{Hour: rows[i].hour, Value: raw})
+			}
+		}
+	}
+	return out, nil
 }

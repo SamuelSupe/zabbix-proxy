@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"zabbix-proxy/internal/config"
 )
@@ -251,172 +250,53 @@ func (s *Store) appendLocal(t transaction) error {
 	return nil
 }
 
-// checkTransactionSizeBound avoids a redundant full JSON marshal on normal
-// commits while still enforcing exact maxRecord limits before preparing outputs.
 func checkTransactionSizeBound(t transaction) error {
-	var rawEst, coreEst int
-	for _, out := range t.Outputs {
-		base := 256 + 6*(len(out.Category)+len(out.Stream)+len(out.TriggerHost)+len(out.TriggerID))
-		rawEst += base + ((len(out.Payload)+2)/3)*4
-		coreEst += base + 240
+	p, err := marshalTransaction(t)
+	if err != nil {
+		return err
 	}
-	for _, sample := range t.History {
-		n := int(historySampleSize(sample))
-		rawEst += n
-		coreEst += n
+	if len(p) > maxRecord {
+		return ErrRecordTooLarge
 	}
-	for _, in := range t.Inputs {
-		n := 512 + 6*(len(in.Host)+len(in.Kind)+len(in.Value.Key)+len(in.Value.Host)+len(in.Value.Source))
-		if in.Value.Value != nil {
-			n += 6 * len(*in.Value.Value)
+	if len(t.Outputs) > 0 {
+		var encodedPayload int
+		for _, out := range t.Outputs {
+			encodedPayload += ((len(out.Payload) + 2) / 3) * 4
 		}
-		if in.Close != nil {
-			n += 64 + 6*(len(in.Close.TriggerID)+len(in.Close.Fault))
-		}
-		rawEst += n
-		coreEst += n
-	}
-	for k, v := range t.State {
-		n := 32 + 6*len(k)
-		if v != nil {
-			n += 6 * len(*v)
-		}
-		rawEst += n
-		coreEst += n
-	}
-	for k := range t.Identity {
-		n := 48 + 6*len(k)
-		rawEst += n
-		coreEst += n
-	}
-	for h, fields := range t.Hosts {
-		n := 32 + 6*len(h)
-		for fk := range fields {
-			n += 32 + 6*len(fk)
-		}
-		rawEst += n
-		coreEst += n
-	}
-	for _, u := range t.Updates {
-		n := 96 + 6*(len(u.Action)+len(u.Error))
-		rawEst += n
-		coreEst += n
-	}
-	for _, d := range t.Dedup {
-		n := 16 + 6*len(d)
-		rawEst += n
-		coreEst += n
-	}
-	addReceiptEst := func(r agentReceipt) {
-		n := 64 + 6*len(r.Session) + 24*len(r.IDs)
-		rawEst += n
-		coreEst += n
-	}
-	if t.Receipt != nil {
-		addReceiptEst(*t.Receipt)
-	}
-	for _, r := range t.Receipts {
-		addReceiptEst(r)
-	}
-	for _, s := range t.DropReceipts {
-		n := 16 + 6*len(s)
-		rawEst += n
-		coreEst += n
-	}
-	for _, ret := range t.Retention {
-		n := 64
-		if ret != nil {
-			n += 6 * (len(ret.History) + len(ret.Trends))
-		}
-		rawEst += n
-		coreEst += n
-	}
-	if t.snapshotRaw != nil {
-		rawEst += len(t.snapshotRaw) + 64
-		coreEst += len(t.snapshotRaw) + 64
-	}
-	extra := 1024 + 64*(len(t.Cursors)+len(t.Seen)+len(t.Prune)+len(t.Consume)+len(t.DropSnapshots)+len(t.DropCursors)+len(t.Relocations)*2)
-	rawEst += extra
-	coreEst += extra
-	if t.Snapshot != nil && t.snapshotRaw == nil || rawEst > maxRecord/2 || coreEst > maxRecord/2 {
-		p, err := marshalTransaction(t)
-		if err != nil {
-			return err
-		}
-		if len(p) > maxRecord {
+		if len(p)-encodedPayload+len(t.Outputs)*240 > maxRecord {
 			return ErrRecordTooLarge
-		}
-		if len(t.Outputs) > 0 {
-			var encodedPayload int
-			for _, out := range t.Outputs {
-				encodedPayload += ((len(out.Payload) + 2) / 3) * 4
-			}
-			if len(p)-encodedPayload+len(t.Outputs)*240 > maxRecord {
-				return ErrRecordTooLarge
-			}
 		}
 	}
 	return nil
 }
 func (s *Store) prepareOutputs(outputs []queuedOutput) ([]queuedOutput, error) {
 	var groups [len(outputCategories)][]queuedOutput
-	active := 0
 	for _, out := range outputs {
 		idx := categoryIndex(out.Category)
 		if idx < 0 || s.channels[out.Category] == nil {
 			return nil, fmt.Errorf("invalid output category %q", out.Category)
 		}
-		if len(groups[idx]) == 0 {
-			active++
-		}
 		groups[idx] = append(groups[idx], out)
 	}
 	var refs [len(outputCategories)]recordRef
-	var errs [len(outputCategories)]error
-	if active == 1 {
-		for idx, category := range outputCategories {
-			if len(groups[idx]) == 0 {
-				continue
-			}
-			ref, err := s.channels[category].appendRecord(transaction{Outputs: groups[idx]})
-			if err != nil {
-				return nil, err
-			}
-			ref.Channel = category
-			refs[idx] = ref
+	var tooLarge error
+	for idx, category := range outputCategories {
+		if len(groups[idx]) == 0 {
+			continue
 		}
-	} else {
-		var wg sync.WaitGroup
-		for idx, category := range outputCategories {
-			if len(groups[idx]) == 0 {
-				continue
-			}
-			wg.Add(1)
-			go func(idx int, category string) {
-				defer wg.Done()
-				ref, err := s.channels[category].appendRecord(transaction{Outputs: groups[idx]})
-				if err != nil {
-					errs[idx] = err
-					return
-				}
-				ref.Channel = category
-				refs[idx] = ref
-			}(idx, category)
-		}
-		wg.Wait()
-		var tooLarge error
-		for _, err := range errs {
-			if err == nil {
-				continue
-			}
+		ref, err := s.channels[category].appendRecord(transaction{Outputs: groups[idx]})
+		if err != nil {
 			if !errors.Is(err, ErrRecordTooLarge) {
 				return nil, err
 			}
 			tooLarge = err
+			continue
 		}
-		if tooLarge != nil {
-			return nil, tooLarge
-		}
+		ref.Channel = category
+		refs[idx] = ref
+	}
+	if tooLarge != nil {
+		return nil, tooLarge
 	}
 	var positions [len(outputCategories)]int
 	prepared := make([]queuedOutput, len(outputs))
@@ -466,6 +346,9 @@ func (s *Store) appendDelivery(ctx context.Context, updates []deliveryUpdate) er
 	for _, category := range outputCategories {
 		if len(groups[category]) == 0 {
 			continue
+		}
+		if err := s.ready(ctx); err != nil {
+			return err
 		}
 		t := transaction{Updates: groups[category]}
 		var ref recordRef

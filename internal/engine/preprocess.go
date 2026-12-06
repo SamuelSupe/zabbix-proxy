@@ -213,24 +213,28 @@ func preprocessPipelineWithJSFrom(ctx context.Context, it config.Item, value str
 			default:
 				var f float64
 				f, err = strconv.ParseFloat(value, 64)
-				if err == nil && !finiteFloat(f) {
-					err = fmt.Errorf("boolean conversion requires a finite number")
-				}
-				if f != 0 {
-					value = "1"
-				} else {
-					value = "0"
+				if err == nil {
+					if !finiteFloat(f) {
+						err = fmt.Errorf("boolean conversion requires a finite number")
+					} else if f != 0 {
+						value = "1"
+					} else {
+						value = "0"
+					}
 				}
 			}
 		case "OCTAL_TO_DECIMAL", "HEX_TO_DECIMAL":
 			base := 8
+			raw := value
 			if s.Type == "HEX_TO_DECIMAL" {
 				base = 16
-				value = strings.TrimPrefix(value, "0x")
+				raw = strings.TrimPrefix(strings.TrimPrefix(raw, "0x"), "0X")
 			}
 			var n uint64
-			n, err = strconv.ParseUint(value, base, 64)
-			value = strconv.FormatUint(n, 10)
+			n, err = strconv.ParseUint(raw, base, 64)
+			if err == nil {
+				value = strconv.FormatUint(n, 10)
+			}
 		case "REGEX", "VALIDATE_REGEX", "VALIDATE_NOT_REGEX", "ERROR_FIELD_REGEX":
 			var groups []string
 			groups, err = native.Regex(p(0), value)

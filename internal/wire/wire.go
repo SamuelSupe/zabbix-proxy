@@ -1,7 +1,6 @@
 package wire
 
 import (
-	"bufio"
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
@@ -9,22 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sync"
 )
-
-var (
-	payloadChunkPool = sync.Pool{New: func() any { return new([256 << 10]byte) }}
-	zlibReaderPool   sync.Pool
-	zlibWriterPool   sync.Pool
-	writeBufferPool  = sync.Pool{New: func() any { return new(bytes.Buffer) }}
-)
-
-type pooledZlibReader struct {
-	frame io.LimitedReader
-	extra [1]byte
-	br    *bufio.Reader
-	zr    io.ReadCloser
-}
 
 func Read(r io.Reader, max int) ([]byte, error) {
 	return ReadAdmitted(r, max, nil)
@@ -69,43 +53,22 @@ func ReadAdmitted(r io.Reader, max int, admit func(int64) bool) ([]byte, error) 
 		return readPayload(r, int(size))
 	}
 	// Bound the inflater's input to this frame, even if it reads ahead.
-	var pz *pooledZlibReader
-	var err error
-	if v := zlibReaderPool.Get(); v != nil {
-		pz = v.(*pooledZlibReader)
-		pz.frame = io.LimitedReader{R: r, N: int64(size)}
-		pz.br.Reset(&pz.frame)
-		err = pz.zr.(zlib.Resetter).Reset(pz.br, nil)
-		if err != nil {
-			pz.br.Reset(nil)
-			pz.frame.R = nil
-			zlibReaderPool.Put(pz)
-			return nil, err
-		}
-	} else {
-		pz = &pooledZlibReader{frame: io.LimitedReader{R: r, N: int64(size)}}
-		pz.br = bufio.NewReaderSize(&pz.frame, 4096)
-		zr, zerr := zlib.NewReader(pz.br)
-		if zerr != nil {
-			return nil, zerr
-		}
-		pz.zr = zr
-	}
-	defer func() {
-		pz.zr.Close()
-		pz.br.Reset(nil)
-		pz.frame.R = nil
-		zlibReaderPool.Put(pz)
-	}()
-	payload, err := readPayload(pz.zr, int(uncompressed))
+	frame := io.LimitedReader{R: r, N: int64(size)}
+	zr, err := zlib.NewReader(&frame)
 	if err != nil {
 		return nil, err
 	}
-	if n, err := io.ReadFull(pz.zr, pz.extra[:]); n != 0 || err != io.EOF {
+	defer zr.Close()
+	payload, err := readPayload(zr, int(uncompressed))
+	if err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(zr, extra[:]); n != 0 || err != io.EOF {
 		return nil, fmt.Errorf("invalid decompressed length or checksum")
 	}
-	if pz.frame.N > 0 {
-		if _, err := io.CopyN(io.Discard, &pz.frame, pz.frame.N); err != nil {
+	if frame.N > 0 {
+		if _, err := io.CopyN(io.Discard, &frame, frame.N); err != nil {
 			return nil, err
 		}
 	}
@@ -122,31 +85,22 @@ func readPayload(r io.Reader, size int) ([]byte, error) {
 		}
 		return first, nil
 	}
-	var chunkBuf [128]*[256 << 10]byte
-	var lenBuf [128]int
-	chunks := chunkBuf[:0]
-	lens := lenBuf[:0]
-	defer func() {
-		for _, c := range chunks {
-			payloadChunkPool.Put(c)
-		}
-	}()
+	var chunks [][]byte
 	nextSize := firstChunk
 	for remaining := size; remaining > 0; {
 		n := min(nextSize, remaining)
-		chunk := payloadChunkPool.Get().(*[256 << 10]byte)
-		chunks = append(chunks, chunk)
-		lens = append(lens, n)
-		if _, err := io.ReadFull(r, chunk[:n]); err != nil {
+		chunk := make([]byte, n)
+		if _, err := io.ReadFull(r, chunk); err != nil {
 			return nil, err
 		}
+		chunks = append(chunks, chunk)
 		remaining -= n
 		nextSize = min(2*nextSize, 256<<10)
 	}
 	payload := make([]byte, size)
 	offset := 0
-	for i, chunk := range chunks {
-		offset += copy(payload[offset:], chunk[:lens[i]])
+	for _, chunk := range chunks {
+		offset += copy(payload[offset:], chunk)
 	}
 	return payload, nil
 }
@@ -154,38 +108,13 @@ func Write(w io.Writer, b []byte, compressed bool) error {
 	if uint64(len(b)) > math.MaxUint32 {
 		return fmt.Errorf("frame payload exceeds 32-bit Zabbix header limit")
 	}
-	if !compressed && len(b) <= 4096 {
-		var frame [13 + 4096]byte
-		copy(frame[:], "ZBXD")
-		frame[4] = 1
-		binary.LittleEndian.PutUint32(frame[5:], uint32(len(b)))
-		copy(frame[13:], b)
-		return writeAll(w, frame[:13+len(b)])
-	}
 	var h [13]byte
 	copy(h[:], "ZBXD")
 	h[4] = 1
 	if compressed {
 		binary.LittleEndian.PutUint32(h[9:], uint32(len(b)))
-		buf := writeBufferPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		defer func() {
-			if buf.Cap() <= 256<<10 {
-				buf.Reset()
-				writeBufferPool.Put(buf)
-			}
-		}()
-		var z *zlib.Writer
-		if v := zlibWriterPool.Get(); v != nil {
-			z = v.(*zlib.Writer)
-			z.Reset(buf)
-		} else {
-			z = zlib.NewWriter(buf)
-		}
-		defer func() {
-			z.Reset(io.Discard)
-			zlibWriterPool.Put(z)
-		}()
+		var buf bytes.Buffer
+		z := zlib.NewWriter(&buf)
 		if _, e := z.Write(b); e != nil {
 			return e
 		}

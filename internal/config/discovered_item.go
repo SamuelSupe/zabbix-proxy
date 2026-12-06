@@ -48,6 +48,74 @@ func matchingItemPrototype(rule, prototype Item) *Item {
 	return nil
 }
 
+// itemPrototypeIndex indexes a discovery rule's item prototypes for O(1) lookup
+// during configuration projection (avoiding O(N_discovered * P_prototypes) scans).
+type itemPrototypeIndex struct {
+	bySource map[string][]*Item
+	byKey    map[string][]*Item
+}
+
+func indexItemPrototypes(rule Item) *itemPrototypeIndex {
+	if rule.Discovery == nil || len(rule.Discovery.Prototypes) == 0 {
+		return &itemPrototypeIndex{}
+	}
+	n := len(rule.Discovery.Prototypes)
+	idx := &itemPrototypeIndex{
+		bySource: make(map[string][]*Item, n),
+		byKey:    make(map[string][]*Item, n),
+	}
+	for i := range rule.Discovery.Prototypes {
+		p := &rule.Discovery.Prototypes[i]
+		if p.SourceID != "" {
+			idx.bySource[p.SourceID] = append(idx.bySource[p.SourceID], p)
+		}
+		idx.byKey[p.Key] = append(idx.byKey[p.Key], p)
+	}
+	return idx
+}
+
+func (idx *itemPrototypeIndex) find(item Item) *Item {
+	if idx == nil {
+		return nil
+	}
+	if item.SourceID != "" {
+		if ps := idx.bySource[item.SourceID]; len(ps) > 0 {
+			return ps[0]
+		}
+		return nil
+	}
+	if item.DiscoveryKey != "" {
+		if ps := idx.byKey[item.DiscoveryKey]; len(ps) > 0 {
+			return ps[0]
+		}
+	}
+	if ps := idx.byKey[item.Key]; len(ps) > 0 {
+		return ps[0]
+	}
+	return nil
+}
+
+func (idx *itemPrototypeIndex) exists(prototype Item) bool {
+	if idx == nil {
+		return false
+	}
+	priorID := nativeObjectID(prototype.APISourceID, prototype.SourceID, "item-prototype")
+	var candidates []*Item
+	if prototype.SourceID != "" {
+		candidates = idx.bySource[prototype.SourceID]
+	} else {
+		candidates = idx.byKey[prototype.Key]
+	}
+	for _, next := range candidates {
+		nextID := nativeObjectID(next.APISourceID, next.SourceID, "item-prototype")
+		if priorID != "" && nextID != "" && priorID != nextID {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // RediscoveredEnabled preserves instance status. The prototype supplies the
 // initial status, while rediscovery only reverses LLD's own lost-resource disable.
 func RediscoveredEnabled(previous *bool, disabledByDiscovery bool) *bool {

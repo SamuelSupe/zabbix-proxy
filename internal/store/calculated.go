@@ -20,12 +20,6 @@ type CalculatedCheck struct {
 	Fingerprint string
 }
 
-type calcScheduleEntry struct {
-	next        int64
-	fingerprint string
-	invalid     bool
-}
-
 func CalculatedFingerprint(formula, delay, timezone string) string {
 	sum := sha256.Sum256([]byte(formula + "\x00" + delay + "\x00" + timezone))
 	return hex.EncodeToString(sum[:])
@@ -51,43 +45,24 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 	}
 	// Resolve fingerprints, intervals, and cached locations outside s.mu only
 	// when the caller did not already precompute them on the check slice.
-	type preparedCheck struct {
-		fingerprint string
-		interval    *config.Interval
-		zone        *time.Location
-	}
-	var prepared []preparedCheck
 	for i := range checks {
 		check := &checks[i]
-		if check.Fingerprint == "" || check.Interval == nil || check.Location == nil {
-			prepared = make([]preparedCheck, len(checks))
-			break
+		if check.Fingerprint == "" {
+			check.Fingerprint = CalculatedFingerprint(check.Item.Formula, check.Item.Delay, check.Timezone)
 		}
-	}
-	if prepared != nil {
-		for i := range checks {
-			check := &checks[i]
-			it := &check.Item
-			fp := check.Fingerprint
-			if fp == "" {
-				fp = CalculatedFingerprint(it.Formula, it.Delay, check.Timezone)
+		if check.Interval == nil {
+			interval, err := config.ParseInterval(check.Item.Delay)
+			if err != nil {
+				return err
 			}
-			interval := check.Interval
-			if interval == nil {
-				var err error
-				interval, err = config.ParseInterval(it.Delay)
-				if err != nil {
-					return err
-				}
-			}
-			zone := check.Location
+			check.Interval = interval
+		}
+		if check.Location == nil {
+			zone, _ := config.LoadLocation(check.Timezone)
 			if zone == nil {
-				zone, _ = config.LoadLocation(check.Timezone)
-				if zone == nil {
-					zone = time.UTC
-				}
+				zone = time.UTC
 			}
-			prepared[i] = preparedCheck{fingerprint: fp, interval: interval, zone: zone}
+			check.Location = zone
 		}
 	}
 
@@ -115,35 +90,25 @@ func (s *Store) QueueCalculated(ctx context.Context, snap *config.Snapshot, chec
 			cursor = i
 			break
 		}
-		if _, queued := s.calcQueued[it.ID]; queued {
+		idStr := strconv.FormatInt(it.ID, 10)
+		queuedKey := "calculated:queued:" + idStr
+		if s.data.State[queuedKey] != "" {
 			continue
 		}
+		key := "calculated:schedule:" + idStr
 		var prev struct {
 			Next        int64
 			Fingerprint string
 		}
-		if cached, ok := s.calcSchedules[it.ID]; ok {
-			if cached.invalid {
-				raw := s.data.State["calculated:schedule:"+strconv.FormatInt(it.ID, 10)]
-				if e := json.Unmarshal([]byte(raw), &prev); e != nil {
-					return e
-				}
+		if raw := s.data.State[key]; raw != "" {
+			if e := json.Unmarshal([]byte(raw), &prev); e != nil {
+				return e
 			}
-			prev.Next = cached.next
-			prev.Fingerprint = cached.fingerprint
 		}
-		fingerprint := check.Fingerprint
-		interval := check.Interval
-		zone := check.Location
-		if prepared != nil {
-			prep := &prepared[i]
-			fingerprint, interval, zone = prep.fingerprint, prep.interval, prep.zone
-		}
+		fingerprint, interval, zone := check.Fingerprint, check.Interval, check.Location
 		if prev.Fingerprint == fingerprint && clock < prev.Next {
 			continue
 		}
-		queuedKey := "calculated:queued:" + strconv.FormatInt(it.ID, 10)
-		key := "calculated:schedule:" + strconv.FormatInt(it.ID, 10)
 		if prev.Fingerprint != fingerprint && interval.Custom() {
 			next := interval.Next(time.Unix(clock, 0).In(zone), uint64(it.ID))
 			prev.Next = next.Unix()

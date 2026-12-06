@@ -43,53 +43,14 @@ func snapshotSecrets(s *config.Snapshot) (map[string]bool, map[string]bool, bool
 		}
 		return sensitive
 	}
-	type scopedTemplate struct {
-		scope    string
-		template *config.Template
-	}
-	visited := map[scopedTemplate]bool{}
-	visitedDiscovery := map[*config.Discovery]bool{}
-	visitedHost := map[*config.Host]bool{}
-	var host func(config.Host) bool
-	var items func([]config.Item)
-	items = func(list []config.Item) {
-		for _, it := range list {
-			if d := it.Discovery; d != nil && !visitedDiscovery[d] {
-				visitedDiscovery[d] = true
-				items(d.Prototypes)
-				for i := range d.Hosts {
-					p := &d.Hosts[i]
-					host(p.Host)
-					addMacros(p.Host.Name, p.Macros)
-					for j := range p.Templates {
-						t := &p.Templates[j]
-						key := scopedTemplate{p.Host.Name, t}
-						if !visited[key] {
-							visited[key] = true
-							addMacros(p.Host.Name, t.Macros)
-							items(t.Items)
-						}
-					}
-				}
-			}
-		}
-	}
-	host = func(h config.Host) bool {
-		sensitive := addMacros(h.Name, h.Macros)
-		for _, iface := range h.SNMPInterfaces {
-			add(iface.Community)
-			add(iface.AuthPassphrase)
-			add(iface.PrivPassphrase)
-		}
-		items(h.Items)
-		if h.DiscoveryDefinition != nil && !visitedHost[h.DiscoveryDefinition] {
-			visitedHost[h.DiscoveryDefinition] = true
-			sensitive = host(*h.DiscoveryDefinition) || sensitive
-		}
-		return sensitive
-	}
 	for _, h := range s.Hosts {
-		sensitiveHosts[h.Name] = host(h)
+		sensitive := false
+		walkSecretHost(h, func(scope string, m map[string]string) {
+			if addMacros(scope, m) {
+				sensitive = true
+			}
+		}, add, func(string) {})
+		sensitiveHosts[h.Name] = sensitive
 	}
 	// Derived hosts can carry inherited credentials under a newly expanded
 	// hostname. Match their stored values against credentials already scoped
@@ -146,12 +107,21 @@ func redactActiveObjects(r *Report, s *config.Snapshot) {
 				markDerivedItem(derivedItems, h.Name, key, "item", it)
 			}
 		}
+		for _, tr := range h.Triggers {
+			if tr.DiscoveryParent != 0 {
+				tkey := tr.ID
+				if tkey == "" {
+					tkey = tr.Name
+				}
+				derivedItems[Hash([]string{"trigger", h.Name, tkey})[:24]] = true
+			}
+		}
 	}
 	if legacy || len(derivedHosts)+len(derivedItems)+len(redactedHosts) > 0 {
 		for i := range r.Objects {
 			o := &r.Objects[i]
 			if legacy || derivedHosts[o.Host] || derivedItems[o.Ref] {
-				if o.Kind == "trigger_prototype" {
+				if o.Kind == "trigger_prototype" || o.Kind == "trigger" {
 					o.Name = "<redacted>"
 				}
 				for _, field := range macroDisplayFields(o.Kind) {

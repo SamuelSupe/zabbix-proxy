@@ -712,13 +712,15 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		if n := state.trimFaults(0); n > 0 {
 			e.warnEviction(t.ID, n)
 		}
-		o, err := triggerOutput(h, t, id, state.Fault, true, in.Value.Clock*1e9+in.Value.NS, "")
-		if err != nil {
-			return err
-		}
-		r.Outputs = append(r.Outputs, o)
-		if len(s.Correlations) > 0 {
-			r.ProblemEvents = append(r.ProblemEvents, store.ProblemEvent{Host: h.Name, Trigger: t, Fault: id, Groups: tp.groups})
+		if len(state.Faults) > 0 {
+			o, err := triggerOutput(h, t, id, state.Fault, true, in.Value.Clock*1e9+in.Value.NS, "")
+			if err != nil {
+				return err
+			}
+			r.Outputs = append(r.Outputs, o)
+			if len(s.Correlations) > 0 {
+				r.ProblemEvents = append(r.ProblemEvents, store.ProblemEvent{Host: h.Name, Trigger: t, Fault: id, Groups: tp.groups})
+			}
 		}
 	} else {
 		var matched, remaining []string
@@ -737,7 +739,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		}
 		if len(matched) != 0 {
 			cost := faultSize(t.EventName, t.Tags) + jsonSize(t.Expression, maxFaultBytes) + jsonSize(h.Name, maxFaultBytes)
-			keep := min(maxOpenFaults, maxFaultBytes/cost)
+			keep := max(1, min(maxOpenFaults, maxFaultBytes/max(1, cost)))
 			if drop := len(matched) - keep; drop > 0 {
 				e.warnRetention(t.ID, "trigger recovery output limit reached", drop)
 				matched = matched[drop:]

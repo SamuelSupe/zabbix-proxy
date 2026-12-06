@@ -140,15 +140,11 @@ func strftime(t time.Time, format string) (string, error) {
 // JSONPath embeds macro values in quoted strings and requires escaping quotes
 // and backslashes after executing the macro function.
 func ExpandLLD(s string, macros map[string]string, jsonPath bool, profiles ...string) (string, error) {
-	first := strings.IndexByte(s, '{')
-	if first < 0 {
+	if strings.IndexByte(s, '{') < 0 {
 		if len(s) > maxMacroExpansionBytes {
 			return "", errMacroLimit
 		}
 		return s, nil
-	}
-	if expanded, ok, err := expandLLDFast(s, first, macros, jsonPath); ok || err != nil {
-		return expanded, err
 	}
 	var transform func(string) string
 	if jsonPath {
@@ -158,96 +154,5 @@ func ExpandLLD(s string, macros map[string]string, jsonPath bool, profiles ...st
 }
 
 func escapeJSONPathMacro(s string) string {
-	if strings.IndexByte(s, '\\') < 0 && strings.IndexByte(s, '"') < 0 {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s) + 4)
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' || s[i] == '"' {
-			b.WriteByte('\\')
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
-}
-
-func expandLLDFast(s string, first int, macros map[string]string, jsonPath bool) (string, bool, error) {
-	var stack [128]byte
-	out := stack[:0]
-	pos := 0
-	i := first
-	for {
-		if i-pos > maxMacroExpansionBytes-len(out) {
-			return "", true, errMacroLimit
-		}
-		out = append(out, s[pos:i]...)
-		if i+1 >= len(s) {
-			if len(out) == maxMacroExpansionBytes {
-				return "", true, errMacroLimit
-			}
-			out = append(out, '{')
-			return string(out), true, nil
-		}
-		next := s[i+1]
-		if next == '{' || next == '$' {
-			return "", false, nil
-		}
-		if next == '#' {
-			end := i + 2
-			for end < len(s) {
-				c := s[end]
-				if c == '}' {
-					break
-				}
-				if c == '{' || c == '"' {
-					return "", false, nil
-				}
-				end++
-			}
-			if end >= len(s) {
-				return "", false, nil
-			}
-			token := s[i : end+1]
-			if val, found := macros[token]; found {
-				if jsonPath {
-					val = escapeJSONPathMacro(val)
-				}
-				if len(val) > maxMacroExpansionBytes-len(out) {
-					return "", true, errMacroLimit
-				}
-				out = append(out, val...)
-			} else {
-				if len(token) > maxMacroExpansionBytes-len(out) {
-					return "", true, errMacroLimit
-				}
-				out = append(out, token...)
-			}
-			pos = end + 1
-		} else {
-			if next == 'I' || next == 'H' || next == 'E' || next == 'T' || next == 'F' {
-				rem := s[i:]
-				if strings.HasPrefix(rem, "{INVENTORY.") || strings.HasPrefix(rem, "{HOST.") ||
-					strings.HasPrefix(rem, "{ITEM.") || strings.HasPrefix(rem, "{EVENT.") ||
-					strings.HasPrefix(rem, "{TRIGGER.") || strings.HasPrefix(rem, "{FUNCTION.") ||
-					strings.HasPrefix(rem, "{TIME}") || strings.HasPrefix(rem, "{TIMESTAMP}") {
-					return "", false, nil
-				}
-			}
-			if len(out) == maxMacroExpansionBytes {
-				return "", true, errMacroLimit
-			}
-			out = append(out, '{')
-			pos = i + 1
-		}
-		rel := strings.IndexByte(s[pos:], '{')
-		if rel < 0 {
-			if len(s)-pos > maxMacroExpansionBytes-len(out) {
-				return "", true, errMacroLimit
-			}
-			out = append(out, s[pos:]...)
-			return string(out), true, nil
-		}
-		i = pos + rel
-	}
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s)
 }

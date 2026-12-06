@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"sort"
+	"strconv"
+	"strings"
 
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/store"
@@ -217,4 +220,87 @@ func (e *Engine) stateValues(ctx context.Context, keys []string, pending map[str
 		}
 	}
 	return values, nil
+}
+
+// openTriggerStates returns only open (or malformed) trigger states merged across
+// committed store state, staged computation batch, and pending r.State.
+func (e *Engine) openTriggerStates(ctx context.Context, pending map[string]string) (_ map[string]string, err error) {
+	defer func() { recordReadError(ctx, err) }()
+	var states map[string]string
+	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
+		states, err = batch.OpenTriggerStates(ctx)
+	} else {
+		states, err = e.Store.OpenTriggerStates(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for key, val := range pending {
+		if !strings.HasPrefix(key, "trigger:") || strings.HasPrefix(key, "trigger:retired:") {
+			continue
+		}
+		if closedTriggerState(val) {
+			delete(states, key)
+		} else {
+			if states == nil {
+				states = map[string]string{}
+			}
+			states[key] = val
+		}
+	}
+	return states, nil
+}
+
+// trendValuesInRange returns trend values in [startHour, endHour) in O(log H + K)
+// using the store's sorted trend index overlaid with staged and pending state.
+func (e *Engine) trendValuesInRange(ctx context.Context, itemID int64, kind string, startHour, endHour int64, pending map[string]string) (_ []store.TrendValue, err error) {
+	defer func() { recordReadError(ctx, err) }()
+	var rows []store.TrendValue
+	if batch, ok := ctx.Value(computationKey{}).(*store.ComputationBatch); ok {
+		rows, err = batch.TrendValuesInRange(ctx, itemID, kind, startHour, endHour)
+	} else {
+		rows, err = e.Store.TrendValuesInRange(ctx, itemID, kind, startHour, endHour)
+	}
+	if err != nil || len(pending) == 0 {
+		return rows, err
+	}
+	prefix := "trend:" + strconv.FormatInt(itemID, 10) + ":" + kind + ":"
+	var overlay []store.TrendValue
+	var deleted map[int64]bool
+	for key, val := range pending {
+		stamp, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		hour, perr := strconv.ParseInt(stamp, 10, 64)
+		if perr != nil || hour < startHour || hour >= endHour {
+			continue
+		}
+		if val == "" {
+			if deleted == nil {
+				deleted = map[int64]bool{}
+			}
+			deleted[hour] = true
+		} else {
+			overlay = append(overlay, store.TrendValue{Hour: hour, Value: val})
+		}
+	}
+	if len(overlay) == 0 && len(deleted) == 0 {
+		return rows, nil
+	}
+	byHour := make(map[int64]string, len(rows)+len(overlay))
+	for _, r := range rows {
+		if !deleted[r.Hour] {
+			byHour[r.Hour] = r.Value
+		}
+	}
+	for _, r := range overlay {
+		byHour[r.Hour] = r.Value
+	}
+	out := make([]store.TrendValue, 0, len(byHour))
+	for h, v := range byHour {
+		out = append(out, store.TrendValue{Hour: h, Value: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Hour < out[j].Hour })
+	return out, nil
 }

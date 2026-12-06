@@ -56,21 +56,37 @@ func (s *Store) Problems(ctx context.Context) ([]Problem, error) {
 		s.mu.Unlock()
 		return nil, err
 	}
-	if len(s.triggerKeys) == 0 {
+	if len(s.openTriggerKeys) == 0 {
 		s.mu.Unlock()
 		return []Problem{}, nil
+	}
+	if s.activeTriggersSnap != snap {
+		total := 0
+		for i := range snap.Hosts {
+			total += len(snap.Hosts[i].Triggers)
+		}
+		idx := make(map[string]Problem, total)
+		for i := range snap.Hosts {
+			h := &snap.Hosts[i]
+			identity := config.HostIdentity(*h)
+			for j := range h.Triggers {
+				tr := &h.Triggers[j]
+				idx["trigger:"+identity+":"+tr.ID] = Problem{Host: h.Name, TriggerID: tr.ID, Name: tr.Name, ManualClose: tr.ManualClose}
+			}
+		}
+		s.activeTriggersSnap = snap
+		s.activeTriggersByKey = idx
 	}
 	// Snapshot and state strings are immutable once published.
 	type row struct {
 		problem Problem
 		raw     string
 	}
-	var rows []row
-	for _, h := range snap.Hosts {
-		identity := config.HostIdentity(h)
-		for _, tr := range h.Triggers {
-			if raw := s.data.State["trigger:"+identity+":"+tr.ID]; raw != "" {
-				rows = append(rows, row{Problem{Host: h.Name, TriggerID: tr.ID, Name: tr.Name, ManualClose: tr.ManualClose}, raw})
+	rows := make([]row, 0, len(s.openTriggerKeys))
+	for key := range s.openTriggerKeys {
+		if p, ok := s.activeTriggersByKey[key]; ok {
+			if raw := s.data.State[key]; raw != "" {
+				rows = append(rows, row{p, raw})
 			}
 		}
 	}

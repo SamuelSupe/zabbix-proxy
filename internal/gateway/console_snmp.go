@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -210,40 +211,41 @@ func scrubConsoleError(err error, secrets []string) error {
 	return fmt.Errorf("%s", scrubbed)
 }
 
-func scrubConsoleItem(it *config.Item, secrets []string) {
-	it.Key = scrubConsoleText(it.Key, secrets)
-	it.OriginalKey = scrubConsoleText(it.OriginalKey, secrets)
-	it.Name = scrubConsoleText(it.Name, secrets)
-	it.Master = scrubConsoleText(it.Master, secrets)
-	it.Formula = scrubConsoleText(it.Formula, secrets)
-	it.SNMPOID = scrubConsoleText(it.SNMPOID, secrets)
-	for i := range it.Preprocessing {
-		it.Preprocessing[i].ErrorValue = scrubConsoleText(it.Preprocessing[i].ErrorValue, secrets)
-		for j := range it.Preprocessing[i].Params {
-			it.Preprocessing[i].Params[j] = scrubConsoleText(it.Preprocessing[i].Params[j], secrets)
-		}
+func scrubReflectValue(v reflect.Value, secrets []string) {
+	if !v.IsValid() {
+		return
 	}
-	for k, vals := range it.Tags {
-		for i := range vals {
-			vals[i] = scrubConsoleText(vals[i], secrets)
+	switch v.Kind() {
+	case reflect.String:
+		if v.CanSet() {
+			v.SetString(scrubConsoleText(v.String(), secrets))
 		}
-		it.Tags[k] = vals
-	}
-	for k, v := range it.DiscoveryMacros {
-		it.DiscoveryMacros[k] = scrubConsoleText(v, secrets)
-	}
-}
-
-func scrubConsoleTrigger(tr *config.Trigger, secrets []string) {
-	tr.Name = scrubConsoleText(tr.Name, secrets)
-	tr.EventName = scrubConsoleText(tr.EventName, secrets)
-	tr.Expression = scrubConsoleText(tr.Expression, secrets)
-	tr.Recovery = scrubConsoleText(tr.Recovery, secrets)
-	for k, vals := range tr.Tags {
-		for i := range vals {
-			vals[i] = scrubConsoleText(vals[i], secrets)
+	case reflect.Pointer:
+		if !v.IsNil() {
+			scrubReflectValue(v.Elem(), secrets)
 		}
-		tr.Tags[k] = vals
+	case reflect.Slice:
+		for i := range v.Len() {
+			scrubReflectValue(v.Index(i), secrets)
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				scrubReflectValue(v.Field(i), secrets)
+			}
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			return
+		}
+		for _, k := range v.MapKeys() {
+			elem := v.MapIndex(k)
+			if elem.Kind() == reflect.String {
+				v.SetMapIndex(k, reflect.ValueOf(scrubConsoleText(elem.String(), secrets)))
+			} else if elem.Kind() == reflect.Slice {
+				scrubReflectValue(elem, secrets)
+			}
+		}
 	}
 }
 
@@ -251,49 +253,7 @@ func scrubConsoleTestResults(results []engine.TestResult, secrets []string) {
 	if len(secrets) == 0 {
 		return
 	}
-	for i := range results {
-		results[i].Value = scrubConsoleText(results[i].Value, secrets)
-		results[i].Error = scrubConsoleText(results[i].Error, secrets)
-		for j := range results[i].Trace {
-			results[i].Trace[j].Value = scrubConsoleText(results[i].Trace[j].Value, secrets)
-			results[i].Trace[j].Error = scrubConsoleText(results[i].Trace[j].Error, secrets)
-		}
-		if d := results[i].Discovery; d != nil {
-			d.Host = scrubConsoleText(d.Host, secrets)
-			scrubConsoleItem(&d.Rule, secrets)
-			for j := range d.Errors {
-				d.Errors[j] = scrubConsoleText(d.Errors[j], secrets)
-			}
-			for j := range d.Items {
-				scrubConsoleItem(&d.Items[j], secrets)
-			}
-			for j := range d.Triggers {
-				scrubConsoleTrigger(&d.Triggers[j], secrets)
-			}
-			for j := range d.Nested {
-				d.Nested[j].Host = scrubConsoleText(d.Nested[j].Host, secrets)
-				d.Nested[j].Key = scrubConsoleText(d.Nested[j].Key, secrets)
-				d.Nested[j].Value = scrubConsoleText(d.Nested[j].Value, secrets)
-			}
-			for j := range d.Hosts {
-				h := &d.Hosts[j]
-				h.Name = scrubConsoleText(h.Name, secrets)
-				h.VisibleName = scrubConsoleText(h.VisibleName, secrets)
-				for k := range h.Items {
-					scrubConsoleItem(&h.Items[k], secrets)
-				}
-				for k := range h.Triggers {
-					scrubConsoleTrigger(&h.Triggers[k], secrets)
-				}
-				for k, v := range h.Macros {
-					h.Macros[k] = scrubConsoleText(v, secrets)
-				}
-				for k, v := range h.DiscoveryMacros {
-					h.DiscoveryMacros[k] = scrubConsoleText(v, secrets)
-				}
-			}
-		}
-	}
+	scrubReflectValue(reflect.ValueOf(results), secrets)
 }
 
 func isManagedConsoleSNMPSecret(baseDir, resolved string) bool {

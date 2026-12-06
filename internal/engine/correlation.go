@@ -266,8 +266,36 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 		return nil
 	}
 	var keys []string
+	var raw []string
+	var err error
 	if needsOld && plan.correlationNeedsOld {
-		keys = plan.correlationKeys
+		var openStates map[string]string
+		openStates, err = e.openTriggerStates(ctx, r.State)
+		if err != nil {
+			return err
+		}
+		// Keep deterministic plan order (or sort matching open keys) while
+		// touching only open triggers instead of all triggers in the snapshot.
+		if len(openStates) > 0 {
+			keys = make([]string, 0, len(openStates))
+			for key := range openStates {
+				if _, ok := plan.correlationTargets[key]; ok {
+					keys = append(keys, key)
+				}
+			}
+			// Preserve exact snapshot trigger order (host index, then trigger index).
+			sort.Slice(keys, func(i, j int) bool {
+				a, b := plan.correlationTargets[keys[i]], plan.correlationTargets[keys[j]]
+				if a.host != b.host {
+					return a.host < b.host
+				}
+				return a.trigger < b.trigger
+			})
+			raw = make([]string, len(keys))
+			for i, key := range keys {
+				raw[i] = openStates[key]
+			}
+		}
 	} else {
 		seenKeys := make(map[string]bool, len(r.ProblemEvents))
 		for ei, event := range r.ProblemEvents {
@@ -281,10 +309,11 @@ func (e *Engine) correlate(ctx context.Context, s *config.Snapshot, in *store.In
 				keys = append(keys, currentKey)
 			}
 		}
-	}
-	raw, err := e.stateValues(ctx, keys, r.State)
-	if err != nil {
-		return err
+		var err error
+		raw, err = e.stateValues(ctx, keys, r.State)
+		if err != nil {
+			return err
+		}
 	}
 	states := map[string]*triggerState{}
 	closed := map[string]map[string]bool{}

@@ -237,14 +237,7 @@ func (s *Store) nextInputs(ctx context.Context, limit int) ([]Input, error) {
 			id  int64
 			ref valueRef
 		}
-		var stackSel [maxComputationInputs]candidate
-		want := min(limit, len(s.inboxOrder)-s.inboxHead)
-		var selected []candidate
-		if want <= len(stackSel) {
-			selected = stackSel[:0]
-		} else {
-			selected = make([]candidate, 0, want)
-		}
+		selected := make([]candidate, 0, min(limit, len(s.inboxOrder)-s.inboxHead))
 		inputs, record := s.inputCache, s.inputRecord
 		last := record
 		bytes := 0

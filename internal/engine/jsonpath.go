@@ -421,124 +421,18 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 		// Fused count-only path when a trailing .length() immediately follows a
 		// non-recursive indefinite selector (e.g. $.items[?(@ == 1)].length()).
 		countOnly := !needName && indefinite && !sel.recursive && stepIdx+1 == len(steps)-1 && steps[stepIdx+1].function == "length"
-		if countOnly {
-			count := 0
-			for _, m := range matches {
-				object, isObject := m.value.(map[string]any)
-				array, _ := m.value.([]any)
-				iterate := sel.wildcard || sel.filter != nil
-				n := len(sel.names) + len(sel.indexes)
-				start, end := 0, len(array)
-				if sel.slice {
-					if sel.start != nil {
-						start = boundedIndex(*sel.start, len(array))
-					}
-					if sel.end != nil {
-						end = boundedIndex(*sel.end, len(array))
-					}
-					n = max(0, end-start)
-				}
-				if iterate {
-					n += len(object) + len(array)
-				}
-				work.visited += max(1, n)
-				if work.visited > maxJSONPathVisits {
-					return nil, false, fmt.Errorf("JSONPath traversal limit exceeded")
-				}
-				if sel.wildcard && len(object)+len(array) > maxJSONPathMatches-matched {
-					return nil, false, fmt.Errorf("JSONPath match limit exceeded")
-				}
-				inc := func() error {
-					matched++
-					if matched > maxJSONPathMatches {
-						return fmt.Errorf("JSONPath match limit exceeded")
-					}
-					count++
-					return nil
-				}
-				if sel.wildcard || sel.filter != nil {
-					if isObject {
-						keys := make([]string, 0, len(object))
-						for k := range object {
-							keys = append(keys, k)
-						}
-						sort.Strings(keys)
-						for _, k := range keys {
-							if sel.filter != nil {
-								ok, err := sel.filter.matches(object[k], &work)
-								if err != nil {
-									return nil, false, err
-								}
-								if !ok {
-									continue
-								}
-							}
-							if err := inc(); err != nil {
-								return nil, false, err
-							}
-						}
-					}
-					for _, v := range array {
-						if sel.filter != nil {
-							ok, err := sel.filter.matches(v, &work)
-							if err != nil {
-								return nil, false, err
-							}
-							if !ok {
-								continue
-							}
-						}
-						if err := inc(); err != nil {
-							return nil, false, err
-						}
-					}
-				} else if isObject {
-					for _, k := range sel.names {
-						if _, ok := object[k]; ok {
-							if err := inc(); err != nil {
-								return nil, false, err
-							}
-						}
-					}
-				} else if sel.slice {
-					for i := start; i < end; i++ {
-						if err := inc(); err != nil {
-							return nil, false, err
-						}
-					}
-				} else if len(array) > 0 {
-					indexes := sel.indexes
-					if len(indexes) > 1 && indexes[0] < 0 {
-						indexes = slices.Clone(indexes)
-						for i, k := range indexes {
-							if k < 0 {
-								indexes[i] += len(array)
-							}
-						}
-						slices.Sort(indexes)
-						indexes = slices.Compact(indexes)
-					}
-					for _, i := range indexes {
-						if len(sel.indexes) == 1 && i < 0 {
-							i += len(array)
-						}
-						if i >= 0 && i < len(array) {
-							if err := inc(); err != nil {
-								return nil, false, err
-							}
-						}
-					}
-				}
-			}
-			return count, true, nil
-		}
 		var next []jsonMatch
+		count := 0
 		appendMatch := func(child jsonMatch) error {
 			matched++
 			if matched > maxJSONPathMatches {
 				return fmt.Errorf("JSONPath match limit exceeded")
 			}
-			next = append(next, child)
+			if countOnly {
+				count++
+			} else {
+				next = append(next, child)
+			}
 			return nil
 		}
 		var apply func(any, int) error
@@ -595,6 +489,15 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 					}
 					if err := accept(jsonMatch{object[k], name}); err != nil {
 						return err
+					}
+				}
+				if countOnly && sel.filter != nil {
+					if n, handled, err := sel.filter.countArrayFast(array, &work, maxJSONPathMatches-matched); err != nil {
+						return err
+					} else if handled {
+						matched += n
+						count += n
+						return nil
 					}
 				}
 				for i, v := range array {
@@ -674,6 +577,9 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 				return nil, false, err
 			}
 		}
+		if countOnly {
+			return count, true, nil
+		}
 		matches = next
 	}
 	if len(matches) == 0 {
@@ -750,7 +656,14 @@ func jsonText(v any) (string, error) {
 	if jsonSize(v, maxPreprocessBytes) > maxPreprocessBytes {
 		return "", fmt.Errorf("JSONPath output exceeds 32 MiB")
 	}
-	return marshalJSONText(v)
+	text, err := marshalJSONText(v)
+	if err != nil {
+		return "", err
+	}
+	if len(text) > maxPreprocessBytes {
+		return "", fmt.Errorf("JSONPath output exceeds 32 MiB")
+	}
+	return text, nil
 }
 
 func marshalJSONText(v any) (string, error) {

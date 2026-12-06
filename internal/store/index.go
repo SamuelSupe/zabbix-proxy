@@ -276,12 +276,10 @@ func (s *Store) rebuildIndexes() {
 	s.rebuildAgentSessions()
 	s.snmpReceipts = nil
 	s.nonTrendState = nil
-	s.calcSchedules = nil
-	s.calcQueued = nil
 	s.hostObjectSchedules = nil
 	s.hostObjectQueued = nil
 	s.triggerKeys = nil
-	s.retentionCache = nil
+	s.openTriggerKeys = nil
 	s.trendKeys = make(map[int64][]trendKey)
 	for k, v := range s.data.State {
 		s.indexState(k, "", &v, true)

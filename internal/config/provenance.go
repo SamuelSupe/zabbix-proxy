@@ -121,76 +121,72 @@ func capture(n *yaml.Node, strict bool, target any) (*Metadata, error) {
 	}
 	return m, nil
 }
+func unmarshalMeta[P any](n *yaml.Node, strict bool, dst *P, meta **Metadata) error {
+	m, e := capture(n, strict, dst)
+	*meta = m
+	return e
+}
 func (c *Config) UnmarshalYAML(n *yaml.Node) error {
 	type plain Config
 	var p plain
-	m, e := capture(n, true, &p)
+	e := unmarshalMeta(n, true, &p, &p.Meta)
 	*c = Config(p)
-	c.Meta = m
 	return e
 }
 func (h *Host) UnmarshalYAML(n *yaml.Node) error {
 	type plain Host
 	var p plain
-	m, e := capture(n, true, &p)
+	e := unmarshalMeta(n, true, &p, &p.Meta)
 	*h = Host(p)
-	h.Meta = m
 	return e
 }
 func (t *Template) UnmarshalYAML(n *yaml.Node) error {
 	type plain Template
 	var p plain
-	m, e := capture(n, true, &p)
+	e := unmarshalMeta(n, true, &p, &p.Meta)
 	*t = Template(p)
-	t.Meta = m
 	return e
 }
 func (i *Item) UnmarshalYAML(n *yaml.Node) error {
 	type plain Item
 	var p plain
-	m, e := capture(n, true, &p)
+	e := unmarshalMeta(n, true, &p, &p.Meta)
 	*i = Item(p)
-	i.Meta = m
 	return e
 }
 func (t *Trigger) UnmarshalYAML(n *yaml.Node) error {
 	type plain Trigger
 	var p plain
-	m, e := capture(n, true, &p)
+	e := unmarshalMeta(n, true, &p, &p.Meta)
 	*t = Trigger(p)
-	t.Meta = m
 	return e
 }
 func (d *Discovery) UnmarshalYAML(n *yaml.Node) error {
 	type plain Discovery
 	var p plain
-	m, e := capture(n, true, &p)
+	e := unmarshalMeta(n, true, &p, &p.Meta)
 	*d = Discovery(p)
-	d.Meta = m
 	return e
 }
 func (h *exportHost) UnmarshalYAML(n *yaml.Node) error {
 	type plain exportHost
 	var p plain
-	m, e := capture(n, false, &p)
+	e := unmarshalMeta(n, false, &p, &p.Meta)
 	*h = exportHost(p)
-	h.Meta = m
 	return e
 }
 func (i *exportItem) UnmarshalYAML(n *yaml.Node) error {
 	type plain exportItem
 	var p plain
-	m, e := capture(n, false, &p)
+	e := unmarshalMeta(n, false, &p, &p.Meta)
 	*i = exportItem(p)
-	i.Meta = m
 	return e
 }
 func (t *exportTrigger) UnmarshalYAML(n *yaml.Node) error {
 	type plain exportTrigger
 	var p plain
-	m, e := capture(n, false, &p)
+	e := unmarshalMeta(n, false, &p, &p.Meta)
 	*t = exportTrigger(p)
-	t.Meta = m
 	return e
 }
 

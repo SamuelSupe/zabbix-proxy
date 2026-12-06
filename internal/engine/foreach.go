@@ -108,7 +108,7 @@ func (f *itemFilter) compileCondition(condition string) error {
 	return nil
 }
 
-func (f itemFilter) test(x *expr, h config.Host, it config.Item) bool {
+func (f itemFilter) test(x *expr, h *config.Host, it *config.Item) bool {
 	switch x.op {
 	case "and":
 		return f.test(x.left, h, it) && f.test(x.right, h, it)
@@ -138,8 +138,23 @@ func hasFilterTag(tags config.Tags, p filterPredicate) bool {
 	}
 	return !p.withValue || tags.Has(p.name, p.value)
 }
+
+func itemKeyBase(key string) string {
+	if i := strings.IndexByte(key, '['); i >= 0 {
+		return key[:i]
+	}
+	return key
+}
+
 func (f itemFilter) matches(h config.Host, it config.Item) bool {
+	return f.matchesPtr(&h, &it)
+}
+
+func (f itemFilter) matchesPtr(h *config.Host, it *config.Item) bool {
 	if !config.Active(h.Enabled) || !config.Active(it.Enabled) || f.host != "*" && h.Name != f.host {
+		return false
+	}
+	if f.key != "*" && itemKeyBase(it.Key) != f.key {
 		return false
 	}
 	key, params, err := snmp.Parameters(it.Key)
@@ -311,9 +326,14 @@ type filterKey struct{ host, reference string }
 
 func selectItems(s *config.Snapshot, filter itemFilter) []itemSelection {
 	selected := []itemSelection{}
-	for hi, h := range s.Hosts {
-		for ii, it := range h.Items {
-			if !it.HostObjectItem && filter.matches(h, it) {
+	for hi := range s.Hosts {
+		h := &s.Hosts[hi]
+		if !config.Active(h.Enabled) || filter.host != "*" && h.Name != filter.host {
+			continue
+		}
+		for ii := range h.Items {
+			it := &h.Items[ii]
+			if !it.HostObjectItem && filter.matchesPtr(h, it) {
 				selected = append(selected, itemSelection{hi, ii})
 			}
 		}

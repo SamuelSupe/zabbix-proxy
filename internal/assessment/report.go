@@ -290,6 +290,58 @@ func capabilities() []Capability {
 		{"other_collectors", "out_of_scope", "Additional simple checks, Server-Proxy protocol, notifications and remote command actions are excluded.", "See the Agent, SNMP and ICMP capability entries."},
 	}
 }
+func walkSecretHost(root config.Host, onMacros func(scope string, m map[string]string), onValue, onFile func(string)) {
+	type scopedTemplate struct {
+		scope    string
+		template *config.Template
+	}
+	visited := map[scopedTemplate]bool{}
+	visitedDiscovery := map[*config.Discovery]bool{}
+	visitedHost := map[*config.Host]bool{}
+	var walkItems func([]config.Item)
+	var walkHost func(config.Host)
+	walkItems = func(list []config.Item) {
+		for _, it := range list {
+			if d := it.Discovery; d != nil && !visitedDiscovery[d] {
+				visitedDiscovery[d] = true
+				walkItems(d.Prototypes)
+				for i := range d.Hosts {
+					p := &d.Hosts[i]
+					walkHost(p.Host)
+					onMacros(p.Host.Name, p.Macros)
+					for j := range p.Templates {
+						t := &p.Templates[j]
+						key := scopedTemplate{p.Host.Name, t}
+						if !visited[key] {
+							visited[key] = true
+							onMacros(p.Host.Name, t.Macros)
+							walkItems(t.Items)
+						}
+					}
+				}
+			}
+		}
+	}
+	walkHost = func(h config.Host) {
+		onMacros(h.Name, h.Macros)
+		onFile(h.PSKFile)
+		for _, s := range h.SNMPInterfaces {
+			onValue(s.Community)
+			onValue(s.AuthPassphrase)
+			onValue(s.PrivPassphrase)
+			onFile(s.CommunityFile)
+			onFile(s.AuthPassphraseFile)
+			onFile(s.PrivPassphraseFile)
+		}
+		walkItems(h.Items)
+		if h.DiscoveryDefinition != nil && !visitedHost[h.DiscoveryDefinition] {
+			visitedHost[h.DiscoveryDefinition] = true
+			walkHost(*h.DiscoveryDefinition)
+		}
+	}
+	walkHost(root)
+}
+
 func collectConfigSecrets(c *config.Config, includeFiles bool) []string {
 	if c == nil {
 		return nil
@@ -300,7 +352,7 @@ func collectConfigSecrets(c *config.Config, includeFiles bool) []string {
 			secrets = append(secrets, v)
 		}
 	}
-	addMacros := func(m map[string]string) {
+	addMacros := func(_ string, m map[string]string) {
 		for name, v := range m {
 			if v != "" && config.SensitiveMacroName(name) {
 				secrets = append(secrets, v)
@@ -319,56 +371,12 @@ func collectConfigSecrets(c *config.Config, includeFiles bool) []string {
 			}
 		}
 	}
-	visitedDiscovery := map[*config.Discovery]bool{}
-	visitedHost := map[*config.Host]bool{}
-	visitedTemplate := map[*config.Template]bool{}
-	var collectHost func(config.Host)
-	var collectItems func([]config.Item)
-	collectItems = func(items []config.Item) {
-		for _, it := range items {
-			if d := it.Discovery; d != nil && !visitedDiscovery[d] {
-				visitedDiscovery[d] = true
-				collectItems(d.Prototypes)
-				for i := range d.Hosts {
-					hp := &d.Hosts[i]
-					addMacros(hp.Macros)
-					collectHost(hp.Host)
-					for j := range hp.Templates {
-						tpl := &hp.Templates[j]
-						if !visitedTemplate[tpl] {
-							visitedTemplate[tpl] = true
-							addMacros(tpl.Macros)
-							collectItems(tpl.Items)
-						}
-					}
-				}
-			}
-		}
-	}
-	collectHost = func(h config.Host) {
-		addMacros(h.Macros)
-		addFile(h.PSKFile)
-		for _, s := range h.SNMPInterfaces {
-			addValue(s.Community)
-			addValue(s.AuthPassphrase)
-			addValue(s.PrivPassphrase)
-			addFile(s.CommunityFile)
-			addFile(s.AuthPassphraseFile)
-			addFile(s.PrivPassphraseFile)
-		}
-		collectItems(h.Items)
-		if h.DiscoveryDefinition != nil && !visitedHost[h.DiscoveryDefinition] {
-			visitedHost[h.DiscoveryDefinition] = true
-			collectHost(*h.DiscoveryDefinition)
-		}
-	}
-	addMacros(c.Macros)
+	addMacros("", c.Macros)
 	for _, h := range c.Hosts {
-		collectHost(h)
+		walkSecretHost(h, addMacros, addValue, addFile)
 	}
 	for _, t := range c.Templates {
-		addMacros(t.Macros)
-		collectItems(t.Items)
+		walkSecretHost(config.Host{Macros: t.Macros, Items: t.Items}, addMacros, addValue, addFile)
 	}
 	addFile(c.Dataway.TokenFile)
 	addFile(c.Console.TokenFile)

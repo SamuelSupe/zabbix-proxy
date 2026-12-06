@@ -39,7 +39,6 @@ type destination struct {
 const batchProbeRounds = 32
 
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
-var gzipBuffers = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) }}
 
 func New(s *store.Store, c config.Dataway) *Sender {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -327,7 +326,7 @@ type deliveryResponse struct {
 func (s *Sender) deliverBatches(ctx context.Context, target *destination, category string, batches []store.Batch) []deliveryResponse {
 	token, tokenErr := target.readToken()
 	send := func(batch *store.Batch) deliveryResponse {
-		var body *bytes.Buffer
+		var body []byte
 		err := tokenErr
 		if err == nil {
 			body, err = gzipBody(batch.Payload)
@@ -356,16 +355,11 @@ func (s *Sender) Send(ctx context.Context, category string, payload []byte) (int
 	return s.send(ctx, c, token, category, payload)
 }
 
-func gzipBody(payload []byte) (*bytes.Buffer, error) {
-	body := gzipBuffers.Get().(*bytes.Buffer)
-	body.Reset()
-	if want := min(max(len(payload)/4, 4096), 2<<20); body.Cap() < want {
-		body.Grow(want)
-	}
+func gzipBody(payload []byte) ([]byte, error) {
+	var body bytes.Buffer
 	writer := gzipWriters.Get().(*gzip.Writer)
-	writer.Reset(body)
+	writer.Reset(&body)
 	defer func() {
-		// The HTTP request owns body. The idle compressor must release it.
 		writer.Reset(io.Discard)
 		gzipWriters.Put(writer)
 	}()
@@ -375,14 +369,7 @@ func gzipBody(payload []byte) (*bytes.Buffer, error) {
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}
-	return body, nil
-}
-
-func releaseGzipBuffer(body *bytes.Buffer) {
-	if body != nil && body.Cap() <= 2<<20 {
-		body.Reset()
-		gzipBuffers.Put(body)
-	}
+	return body.Bytes(), nil
 }
 
 func sanitizeTransportError(err error, token string) string {
@@ -408,57 +395,22 @@ func (s *Sender) send(ctx context.Context, c config.Dataway, token, category str
 	return s.sendCompressed(ctx, c, token, category, body)
 }
 
-type pooledBodyReader struct {
-	mu     sync.Mutex
-	reader *bytes.Reader
-	buf    *bytes.Buffer
-	closed bool
-}
-
-func (r *pooledBodyReader) Read(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || r.reader == nil {
-		return 0, io.ErrClosedPipe
-	}
-	return r.reader.Read(p)
-}
-
-func (r *pooledBodyReader) Close() error {
-	r.mu.Lock()
-	if !r.closed {
-		r.closed = true
-		r.reader = nil
-		buf := r.buf
-		r.buf = nil
-		r.mu.Unlock()
-		releaseGzipBuffer(buf)
-		return nil
-	}
-	r.mu.Unlock()
-	return nil
-}
-
-func (s *Sender) sendCompressed(ctx context.Context, c config.Dataway, token, category string, body *bytes.Buffer) (int, time.Duration, error) {
+func (s *Sender) sendCompressed(ctx context.Context, c config.Dataway, token, category string, body []byte) (int, time.Duration, error) {
 	if category != "metric" && category != "keyevent" && category != "logging" && category != "object" {
-		releaseGzipBuffer(body)
 		return 0, 0, fmt.Errorf("invalid category")
 	}
 	u, e := url.Parse(strings.TrimRight(c.URL, "/") + "/v1/write/" + category)
 	if e != nil {
-		releaseGzipBuffer(body)
 		return 0, 0, fmt.Errorf("invalid DataWay URL")
 	}
 	q := u.Query()
 	q.Set("token", token)
 	u.RawQuery = q.Encode()
-	bodyReader := &pooledBodyReader{reader: bytes.NewReader(body.Bytes()), buf: body}
-	req, e := http.NewRequestWithContext(ctx, "POST", u.String(), bodyReader)
+	req, e := http.NewRequestWithContext(ctx, "POST", u.String(), bytes.NewReader(body))
 	if e != nil {
-		_ = bodyReader.Close()
 		return 0, 0, fmt.Errorf("invalid DataWay request")
 	}
-	req.ContentLength = int64(body.Len())
+	req.ContentLength = int64(len(body))
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("Content-Type", "application/protobuf; proto=com.guance.Point")
 	req.Header.Set("User-Agent", "zabbix-proxy/1.0")

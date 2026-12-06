@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -292,12 +293,11 @@ func ReconcileDiscoveredHosts(hosts, fresh []Host) ([]DiscoveredHostUpdate, []er
 			}
 		}
 	}
-	var slabs mergeSlabs
 	for i := range fresh {
 		if !active[i] {
 			continue
 		}
-		merged, err := mergeDiscoveredHost(hosts, indices[i], fresh[i], renames, &slabs, fresh)
+		merged, err := mergeDiscoveredHost(hosts, indices[i], fresh[i], renames)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -307,24 +307,7 @@ func ReconcileDiscoveredHosts(hosts, fresh []Host) ([]DiscoveredHostUpdate, []er
 	return result, errs
 }
 
-type mergeSlabs struct {
-	items []Item
-	bools []bool
-}
-
-func ReconcileDiscoveredHost(hosts []Host, fresh Host) (int, *Host, error) {
-	updates, errs := ReconcileDiscoveredHosts(hosts, []Host{fresh})
-	var err error
-	if len(errs) > 0 {
-		err = errs[0]
-	}
-	if len(updates) == 0 {
-		return -1, nil, err
-	}
-	return updates[0].Index, &updates[0].Host, err
-}
-
-func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string]string, slabs *mergeSlabs, batch []Host) (Host, error) {
+func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string]string) (Host, error) {
 	if found < 0 {
 		return fresh, nil
 	}
@@ -333,29 +316,8 @@ func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string
 	fresh.Enabled = RediscoveredEnabled(old.Enabled, old.DiscoveryDisabled)
 	fresh.DiscoveryDisabled = false
 	if len(renames) == 0 && old.DiscoveryIdentity != "" && unchangedDiscoveredHost(old, fresh) {
-		if fresh.Enabled != nil {
-			if slabs.bools == nil {
-				slabs.bools = make([]bool, 0, len(batch))
-			}
-			idx := len(slabs.bools)
-			slabs.bools = append(slabs.bools, *fresh.Enabled)
-			fresh.Enabled = &slabs.bools[idx]
-		}
-		if len(fresh.Items) > 0 {
-			if slabs.items == nil {
-				total := 0
-				for i := range batch {
-					total += len(batch[i].Items)
-				}
-				slabs.items = make([]Item, 0, total)
-			}
-			start := len(slabs.items)
-			slabs.items = append(slabs.items, fresh.Items...)
-			end := len(slabs.items)
-			fresh.Items = slabs.items[start:end:end]
-		} else if fresh.Items != nil {
-			fresh.Items = []Item{}
-		}
+		fresh.Enabled = clonePtr(fresh.Enabled)
+		fresh.Items = slices.Clone(fresh.Items)
 		j := 0
 		for i := range old.Items {
 			if !old.Items[i].HostObjectItem {
@@ -381,7 +343,7 @@ func mergeDiscoveredHost(hosts []Host, found int, fresh Host, renames map[string
 // Hosts with materialized descendants still require projection to reconcile
 // those descendants, including checkpoints missing prototype identities.
 func unchangedDiscoveredHost(old, fresh Host) bool {
-	if !equalTriggerSliceExact(old.Triggers, fresh.Triggers) {
+	if !reflect.DeepEqual(old.Triggers, fresh.Triggers) {
 		return false
 	}
 	for i := range old.Triggers {
@@ -409,268 +371,29 @@ func unchangedDiscoveredHost(old, fresh Host) bool {
 	return j == len(fresh.Items)
 }
 
-func equalBoolPtrExact(a, b *bool) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalIntPtrExact(a, b *int) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalStringSliceExact(a, b []string) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func equalStringMapExact(a, b map[string]string) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
-		}
-	}
-	return true
-}
-
-func equalIntMapExact(a, b map[string]int) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
-		}
-	}
-	return true
-}
-
-func equalTagsExact(a, b Tags) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		bv, ok := b[k]
-		if !ok || !equalStringSliceExact(v, bv) {
-			return false
-		}
-	}
-	return true
-}
-
 func equalTriggerExact(a, b *Trigger) bool {
-	if a.SourceID != b.SourceID || a.APISourceID != b.APISourceID || a.AutoID != b.AutoID ||
-		a.CorrelationMode != b.CorrelationMode || a.CorrelationTag != b.CorrelationTag ||
-		a.ManualClose != b.ManualClose || a.EventMode != b.EventMode ||
-		a.DiscoveryPrototype != b.DiscoveryPrototype || a.DiscoveryParent != b.DiscoveryParent ||
-		a.DiscoveryDisabled != b.DiscoveryDisabled || a.RecoveryMode != b.RecoveryMode ||
-		a.ID != b.ID || a.Name != b.Name || a.EventName != b.EventName ||
-		a.Expression != b.Expression || a.Recovery != b.Recovery || a.Severity != b.Severity {
-		return false
-	}
-	if !equalBoolPtrExact(a.ManualEnabled, b.ManualEnabled) || !equalBoolPtrExact(a.Discover, b.Discover) ||
-		!equalBoolPtrExact(a.Enabled, b.Enabled) || !equalTagsExact(a.Tags, b.Tags) ||
-		!equalStringSliceExact(a.Dependencies, b.Dependencies) {
-		return false
-	}
-	if a.Meta != b.Meta && !reflect.DeepEqual(a.Meta, b.Meta) {
-		return false
-	}
-	return true
-}
-
-func equalTriggerSliceExact(a, b []Trigger) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !equalTriggerExact(&a[i], &b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func equalStepsExact(a, b []Step) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Type != b[i].Type || a[i].OnFail != b[i].OnFail || a[i].ErrorValue != b[i].ErrorValue ||
-			!equalStringSliceExact(a[i].Params, b[i].Params) {
-			return false
-		}
-	}
-	return true
-}
-
-func equalValueMapExact(a, b *ValueMap) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil || a.Name != b.Name || (a.Mappings == nil) != (b.Mappings == nil) || len(a.Mappings) != len(b.Mappings) {
-		return false
-	}
-	for i := range a.Mappings {
-		if a.Mappings[i] != b.Mappings[i] {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(a, b)
 }
 
 func equalItemExactIgnoreID(a, b *Item) bool {
-	if a.PreviousKey != b.PreviousKey || a.InventoryLink != b.InventoryLink || a.Units != b.Units ||
-		a.HostObjectItem != b.HostObjectItem || a.Source != b.Source || a.Service != b.Service ||
-		a.PreprocessingEpoch != b.PreprocessingEpoch || a.LogTimeFormat != b.LogTimeFormat ||
-		a.SNMPOID != b.SNMPOID || a.ICMPInterface != b.ICMPInterface || a.AgentInterface != b.AgentInterface ||
-		a.SNMPInterface != b.SNMPInterface || a.SemanticsVersion != b.SemanticsVersion ||
-		a.DiscoveryKey != b.DiscoveryKey || a.DiscoveryParent != b.DiscoveryParent ||
-		a.DiscoverySeen != b.DiscoverySeen || a.DiscoveryDisabled != b.DiscoveryDisabled ||
-		a.SourceID != b.SourceID || a.APISourceID != b.APISourceID || a.Key != b.Key ||
-		a.OriginalKey != b.OriginalKey || a.Name != b.Name || a.Mode != b.Mode ||
-		a.ValueType != b.ValueType || a.Delay != b.Delay || a.Timeout != b.Timeout ||
-		a.History != b.History || a.Trends != b.Trends || a.Master != b.Master ||
-		a.Measurement != b.Measurement || a.Formula != b.Formula || a.Field != b.Field {
-		return false
-	}
-	if !equalBoolPtrExact(a.ManualEnabled, b.ManualEnabled) || !equalBoolPtrExact(a.Enabled, b.Enabled) ||
-		!equalBoolPtrExact(a.Discover, b.Discover) || !equalValueMapExact(a.ValueMap, b.ValueMap) ||
-		!equalStringMapExact(a.DiscoveryMacros, b.DiscoveryMacros) || !equalTagsExact(a.Tags, b.Tags) ||
-		!equalStepsExact(a.Preprocessing, b.Preprocessing) {
-		return false
-	}
-	if a.Meta != b.Meta && !reflect.DeepEqual(a.Meta, b.Meta) {
-		return false
-	}
-	if a.Discovery != b.Discovery && !reflect.DeepEqual(a.Discovery, b.Discovery) {
-		return false
-	}
-	return true
+	ac, bc := *a, *b
+	ac.ID, bc.ID = 0, 0
+	return reflect.DeepEqual(ac, bc)
 }
 
 func equalAgentInterfacesExact(a, b []AgentInterface) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].ID != b[i].ID || a[i].Address != b[i].Address || a[i].IP != b[i].IP || a[i].DNS != b[i].DNS ||
-			!equalBoolPtrExact(a[i].UseIP, b[i].UseIP) || !equalBoolPtrExact(a[i].Main, b[i].Main) {
-			return false
-		}
-		if a[i].Meta != b[i].Meta && !reflect.DeepEqual(a[i].Meta, b[i].Meta) {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(a, b)
 }
 
 func equalSNMPInterfacesExact(a, b []SNMPInterface) bool {
-	if (a == nil) != (b == nil) || len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		x, y := &a[i], &b[i]
-		if x.ID != y.ID || x.Address != y.Address || x.IP != y.IP || x.DNS != y.DNS ||
-			x.Version != y.Version || x.Community != y.Community || x.CommunityFile != y.CommunityFile ||
-			x.SecurityName != y.SecurityName || x.SecurityLevel != y.SecurityLevel ||
-			x.AuthProtocol != y.AuthProtocol || x.AuthPassphrase != y.AuthPassphrase ||
-			x.AuthPassphraseFile != y.AuthPassphraseFile || x.PrivProtocol != y.PrivProtocol ||
-			x.PrivPassphrase != y.PrivPassphrase || x.PrivPassphraseFile != y.PrivPassphraseFile ||
-			x.ContextName != y.ContextName || x.MaxRepetitions != y.MaxRepetitions ||
-			x.Transport != y.Transport ||
-			!equalBoolPtrExact(x.UseIP, y.UseIP) || !equalBoolPtrExact(x.Main, y.Main) ||
-			!equalBoolPtrExact(x.Combined, y.Combined) || !equalIntPtrExact(x.Retries, y.Retries) ||
-			!equalStringSliceExact(x.TrapSources, y.TrapSources) {
-			return false
-		}
-		if x.Meta != y.Meta && !reflect.DeepEqual(x.Meta, y.Meta) {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(a, b)
 }
 
-func equalHostMetadataExact(a, b *Host, depth int) bool {
-	if a.APISourceID != b.APISourceID || a.APISelectionName != b.APISelectionName ||
-		a.PreviousName != b.PreviousName || a.SourceID != b.SourceID ||
-		a.StateIdentity != b.StateIdentity || a.DiscoveryIdentity != b.DiscoveryIdentity ||
-		a.DiscoveryOwner != b.DiscoveryOwner || a.DiscoveryParent != b.DiscoveryParent ||
-		a.DiscoveryPrototype != b.DiscoveryPrototype || a.DiscoveryDisabled != b.DiscoveryDisabled ||
-		a.InventoryMode != b.InventoryMode || a.Timezone != b.Timezone ||
-		a.SemanticsVersion != b.SemanticsVersion || a.Name != b.Name || a.VisibleName != b.VisibleName ||
-		a.Address != b.Address || a.TLSConnect != b.TLSConnect || a.Transport != b.Transport ||
-		a.PSKIdentity != b.PSKIdentity || a.PSKFile != b.PSKFile || a.Issuer != b.Issuer || a.Subject != b.Subject {
-		return false
-	}
-	if !equalBoolPtrExact(a.Enabled, b.Enabled) ||
-		!equalStringSliceExact(a.DeclaredMacroKeys, b.DeclaredMacroKeys) ||
-		!equalIntMapExact(a.MacroPriority, b.MacroPriority) ||
-		!equalStringMapExact(a.DiscoveryMacros, b.DiscoveryMacros) ||
-		!equalStringMapExact(a.Inventory, b.Inventory) ||
-		!equalStringSliceExact(a.Groups, b.Groups) ||
-		!equalAgentInterfacesExact(a.AgentInterfaces, b.AgentInterfaces) ||
-		!equalSNMPInterfacesExact(a.SNMPInterfaces, b.SNMPInterfaces) ||
-		!equalStringSliceExact(a.TLSAccept, b.TLSAccept) ||
-		!equalStringSliceExact(a.Allowed, b.Allowed) ||
-		!equalStringMapExact(a.Macros, b.Macros) ||
-		!equalTagsExact(a.Tags, b.Tags) ||
-		!equalStringSliceExact(a.Templates, b.Templates) {
-		return false
-	}
-	if len(a.apiItems) != 0 || len(b.apiItems) != 0 || (a.apiItems == nil) != (b.apiItems == nil) {
-		if !reflect.DeepEqual(a.apiItems, b.apiItems) {
-			return false
-		}
-	}
-	if len(a.apiTriggers) != 0 || len(b.apiTriggers) != 0 || (a.apiTriggers == nil) != (b.apiTriggers == nil) {
-		if !reflect.DeepEqual(a.apiTriggers, b.apiTriggers) {
-			return false
-		}
-	}
-	if a.RegularExpressions != nil || b.RegularExpressions != nil {
-		if !reflect.DeepEqual(a.RegularExpressions, b.RegularExpressions) {
-			return false
-		}
-	}
-	if a.Meta != b.Meta && !reflect.DeepEqual(a.Meta, b.Meta) {
-		return false
-	}
-	if a.DiscoveryDefinition != b.DiscoveryDefinition {
-		if a.DiscoveryDefinition == nil || b.DiscoveryDefinition == nil {
-			return false
-		}
-		if depth >= 2 {
-			return reflect.DeepEqual(a.DiscoveryDefinition, b.DiscoveryDefinition)
-		}
-		if !equalHostMetadataExact(a.DiscoveryDefinition, b.DiscoveryDefinition, depth+1) ||
-			!equalTriggerSliceExact(a.DiscoveryDefinition.Triggers, b.DiscoveryDefinition.Triggers) ||
-			len(a.DiscoveryDefinition.Items) != len(b.DiscoveryDefinition.Items) ||
-			(a.DiscoveryDefinition.Items == nil) != (b.DiscoveryDefinition.Items == nil) {
-			return false
-		}
-		for i := range a.DiscoveryDefinition.Items {
-			if a.DiscoveryDefinition.Items[i].ID != b.DiscoveryDefinition.Items[i].ID ||
-				!equalItemExactIgnoreID(&a.DiscoveryDefinition.Items[i], &b.DiscoveryDefinition.Items[i]) {
-				return false
-			}
-		}
-	}
-	return true
+func equalHostMetadataExact(a, b *Host, _ int) bool {
+	ac, bc := *a, *b
+	ac.Items, bc.Items = nil, nil
+	ac.Triggers, bc.Triggers = nil, nil
+	return reflect.DeepEqual(ac, bc)
 }
 
 // Rebind only expression host references, never collected keys, row data or
