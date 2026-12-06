@@ -61,7 +61,9 @@ try:
  assert all(row['path']=='/v1/write/logging' and row['measurement']=='zabbix_agent' and row['service']=='zabbix_agent' for row in receipts() if row['item_key'] in ['snmptrap[qualification-alert]','snmptrap.fallback'] and not row['event_kind'])
  before=len(receipts())
  docker('stop',device)
- wait(lambda:any(row['item_key']=='uptime' and row['event_kind']=='unsupported' for row in receipts()[before:]))
+ polled_keys={'uptime','system.walk','device.discovery','device.name[0]'}
+ failed_keys=wait(lambda:{row['item_key'] for row in receipts()[before:]
+                          if row['item_key'] in polled_keys and row['event_kind']=='unsupported'})
  wait(lambda:any(row.get('uint_fields',{}).get('zabbix.host.snmp.available')==0 for row in receipts()[before:]))
  docker('restart',gateway);wait(lambda:urllib.request.urlopen(base+'/readyz').status==200)
  before=len(receipts())
@@ -69,7 +71,8 @@ try:
  before=len(receipts())
  docker('start',device)
  wait(lambda:any(row.get('uint_fields',{}).get('zabbix.host.snmp.available')==1 for row in receipts()[before:]))
- wait(lambda:any(row['item_key']=='uptime' and row['event_kind']=='recovered' for row in receipts()[before:]))
+ wait(lambda:any(row['item_key'] in failed_keys and row['event_kind']=='recovered' for row in receipts()[before:]))
+ wait(lambda:any('uptime' in row.get('uint_fields',{}) for row in receipts()[before:]))
  # A credential edit remains a draft; probe reads the draft, live collection keeps using the old snapshot.
  workspace=api('workspace');draft=workspace['draft'];document=draft['document'];iface=document['hosts'][0]['snmp_interfaces'][0]
  iface.update(version='3',security_name='fixture',security_level='authPriv',auth_protocol='SHA256',priv_protocol='AES128',auth_passphrase='authentication-secret',priv_passphrase='privacy-secret')

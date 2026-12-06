@@ -10,7 +10,7 @@ description: 校验 Linux 发布包、配置 systemd，并规划升级和回退�
 从 [GitHub 发布页](https://github.com/SamuelSupe/zabbix-proxy/releases) 下载对应版本的归档和 `SHA256SUMS`，将下例的版本号替换为实际下载版本。先校验，再解压。
 
 ```sh
-version=v1.0.2
+version=v1.0.3
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -66,4 +66,4 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 3. 用服务账号执行 `check-config`，启动服务，核对就绪、队列和工作空间数据。systemd 单元有变更时执行 `daemon-reload`。
 4. 回退前保全新版本状态，再还原相匹配的旧二进制和状态备份。单独更换二进制会遇到 WAL 格式不兼容；备份后确认的样本可能仅存在于新状态。
 
-从已提交的源代码运行 `make release VERSION=v1.0.2` 可构建双架构归档与校验和，输出目录为 `dist/release/v1.0.2/`。源码安装单元见 [deploy 目录](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy)。
+从已提交的源代码运行 `make release VERSION=v1.0.3` 可构建双架构归档与校验和，输出目录为 `dist/release/v1.0.3/`。源码安装单元见 [deploy 目录](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy)。

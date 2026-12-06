@@ -10,7 +10,7 @@ description: Linux リリースの検証、systemd の設定、アップグレ�
 [GitHub のリリース](https://github.com/SamuelSupe/zabbix-proxy/releases)から対象のアーカイブと `SHA256SUMS` を取得します。バージョンには取得したものを指定し、展開前にアーカイブを検証してください。
 
 ```sh
-version=v1.0.2
+version=v1.0.3
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -66,4 +66,4 @@ Linux で `make dev-image` と `make image` を実行して `zabbix-proxy:dev` �
 3. サービスユーザーで `check-config` を実行します。サービスを起動し、準備状態、キュー、ワークスペースのデータを確認します。ユニットを変更した場合は `daemon-reload` を実行してください。
 4. ロールバック前に新しい状態を保全し、対応する旧バイナリと状態のバックアップを復元します。旧バイナリでは新しい WAL 形式を開けない場合があります。バックアップ後に受け付けたサンプルは新しい状態にしか存在しない可能性があります。
 
-コミット済みのソースで `make release VERSION=v1.0.2` を実行すると、両アーキテクチャのアーカイブとチェックサムを `dist/release/v1.0.2/` に生成します。[デプロイ用ファイル](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy)も参照してください。
+コミット済みのソースで `make release VERSION=v1.0.3` を実行すると、両アーキテクチャのアーカイブとチェックサムを `dist/release/v1.0.3/` に生成します。[デプロイ用ファイル](https://github.com/SamuelSupe/zabbix-proxy/tree/main/deploy)も参照してください。
