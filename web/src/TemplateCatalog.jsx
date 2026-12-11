@@ -1,99 +1,271 @@
-import useFeedback from './useFeedback.js';
-import {diagnostic, msg} from './i18n.js';
-import React,{useRef,useState,useEffect,useId} from 'react';
-import catalog from '../../templates/catalog.json';
-import {Field} from './ui';
-const files=import.meta.glob('../../templates/{official,compat}/**/*.yaml',{query:'?raw',import:'default'});
-const cache=new Map();
-const opts={credentials:'omit',referrerPolicy:'no-referrer'};
-async function templates(rev,signal){
- if(cache.has(rev))return cache.get(rev);
- const root='https://api.github.com/repos/zabbix/zabbix/git/trees/';
- async function tree(path){const r=await fetch(root+path,{...opts,signal});if(!r.ok)throw Error(String(r.status));const data=await r.json();if(data.truncated)throw Error("目录不完整");return data.tree}
- const folder=(await tree(rev)).find(x=>x.type==='tree'&&x.path==='templates');
- if(!folder)throw Error("未找到模板目录");
- const rows=(await tree(folder.sha+'?recursive=1')).filter(x=>x.type==='blob'&&/\/template_[^/]+\.yaml$/.test(x.path)&&x.size<=4*1024*1024).map(x=>({name:x.path.replace(/\/template_[^/]+\.yaml$/,''),github:'https://raw.githubusercontent.com/zabbix/zabbix/'+rev+'/templates/'+x.path}));
- cache.set(rev,rows);return rows
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { parse } from 'yaml';
+import { api } from './api';
+import { Button, Field } from './ui';
+import { ValueForm, fieldLabel } from './ResourceForm';
+import legacyCatalog from '../../templates/catalog.json';
+import baseline from '../../templates/compat/5/linux.yaml?raw';
+
+const compatPath = 'templates/os/linux/linux.yaml';
+const compatibility = { paths: [compatPath], branch: 'Agent 5.x 兼容模板', state: '内置副本' };
+function matches(path, query) {
+  const name = path.toLowerCase();
+  return query
+    .toLowerCase()
+    .trim()
+    .split(/\s+/)
+    .every((word) => {
+      let pos = 0;
+      for (const ch of word) {
+        pos = name.indexOf(ch, pos);
+        if (pos < 0) return false;
+        pos++;
+      }
+      return true;
+    });
 }
-// Probe the same API and raw-content origins the market actually uses.
-export function useMarketAvailable(enabled){
- const [available,setAvailable]=useState(false);
- useEffect(()=>{
-  setAvailable(false);if(!enabled)return;
-  let controller;
-  async function check(){
-   controller?.abort();const current=new AbortController();controller=current;
-   const signal=AbortSignal.any([current.signal,AbortSignal.timeout(8000)]);
-   const github=catalog.find(e=>e.github&&e.agentMajor==='7').github;
-   try{
-    const responses=await Promise.all([
-     fetch('https://api.github.com/repos/zabbix/zabbix/git/trees/'+github.split('/')[5],{...opts,signal,method:'HEAD',cache:'no-store'}),
-     fetch(github,{...opts,signal,method:'HEAD',cache:'no-store'})
-    ]);
-    if(!current.signal.aborted)setAvailable(responses.every(r=>r.ok));
-   }catch{if(!current.signal.aborted)setAvailable(false)}
+function Preview({ document, raw }) {
+  const [tab, setTab] = useState('概览'),
+    [showYaml, setShowYaml] = useState(false),
+    [index, setIndex] = useState(0);
+  const root = document.zabbix_export || document,
+    templates = root.templates || [],
+    template = templates[index] || {};
+  const sections = {
+    概览: {
+      ...Object.fromEntries(
+        Object.entries(root).filter(([k, v]) => k !== 'templates' && (!v || typeof v !== 'object')),
+      ),
+      ...Object.fromEntries(Object.entries(template).filter(([, v]) => !v || typeof v !== 'object')),
+    },
+  };
+  for (const [k, v] of Object.entries(root))
+    if (k !== 'templates' && v && typeof v === 'object') sections['导出 · ' + fieldLabel(k)] = v;
+  for (const [k, v] of Object.entries(template)) if (v && typeof v === 'object') sections[fieldLabel(k)] = v;
+  const current = Object.hasOwn(sections, tab) ? tab : '概览';
+  return (
+    <section className="template-preview">
+      <div className="section-title">
+        <h3>模板预览</h3>
+        <Button type="button" onClick={() => setShowYaml((x) => !x)}>
+          {showYaml ? '查看表单' : '查看 YAML'}
+        </Button>
+      </div>
+      {showYaml ? (
+        <pre className="yaml-preview">{raw}</pre>
+      ) : (
+        <>
+          {templates.length > 1 && (
+            <Field label="模板定义">
+              <select
+                value={index}
+                onChange={(e) => {
+                  setIndex(+e.target.value);
+                  setTab('概览');
+                }}
+              >
+                {templates.map((v, i) => (
+                  <option key={i} value={i}>
+                    {v.name || v.template}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
+          <div className="preview-tabs" role="tablist">
+            {Object.keys(sections).map((k) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={current === k}
+                key={k}
+                onClick={() => setTab(k)}
+              >
+                {k}
+              </button>
+            ))}
+          </div>
+          <div role="tabpanel">
+            <ValueForm key={current + index} label={current} value={sections[current]} readOnly />
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+export default function TemplateCatalog({ onLoad, onError }) {
+  const [catalog, setCatalog] = useState({}),
+    [version, setVersion] = useState('7'),
+    [folder, setFolder] = useState('templates/'),
+    [query, setQuery] = useState(''),
+    [selected, setSelected] = useState(''),
+    [preview, setPreview] = useState(null),
+    [error, setError] = useState(''),
+    [loading, setLoading] = useState(false);
+  const request = useRef(null);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let timer;
+    async function poll() {
+      try {
+        setCatalog(await api('market', 'GET', undefined, { signal: ctrl.signal }));
+        setError('');
+      } catch (e) {
+        if (!ctrl.signal.aborted) setError(e.message);
+      } finally {
+        if (!ctrl.signal.aborted) timer = setTimeout(poll, 15000);
+      }
+    }
+    poll();
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+      request.current?.abort();
+    };
+  }, []);
+  const info = version === '5' ? compatibility : catalog[version];
+  const entries = useMemo(() => {
+    const dirs = new Set(),
+      files = [];
+    for (const path of info?.paths || []) {
+      if (!path.startsWith(folder) || !matches(path, query)) continue;
+      const rest = path.slice(folder.length),
+        slash = rest.indexOf('/');
+      if (query.trim() || slash < 0) files.push(path);
+      else dirs.add(folder + rest.slice(0, slash + 1));
+    }
+    return { dirs: [...dirs].sort(), files };
+  }, [info, folder, query]);
+  function reset() {
+    request.current?.abort();
+    setSelected('');
+    setPreview(null);
+    setLoading(false);
+    onLoad('');
+    onError('');
   }
-  function offline(){controller?.abort();setAvailable(false)}
-  check();window.addEventListener('online',check);window.addEventListener('offline',offline);
-  return ()=>{controller?.abort();window.removeEventListener('online',check);window.removeEventListener('offline',offline)}
- },[enabled]);
- return enabled&&available
-}
-export default function TemplateCatalog({onLoad,onError}){
- const [major,setMajor]=useState('7'),[query,setQuery]=useState(''),[remote,setRemote]=useState([]),[notice,setNotice]=useFeedback(),[selected,setSelected]=useState(''),[progress,setProgress]=useFeedback();
- const active=useRef(null), listId=useId();
- const [open,setOpen]=useState(false),[cursor,setCursor]=useState(-1);
- useEffect(()=>{if(open&&cursor>=0)document.getElementById(listId+'-'+cursor)?.scrollIntoView({block:'nearest'})},[open,cursor,listId]);
- useEffect(()=>()=>active.current?.abort(),[]);
- const local=catalog.filter(e=>e.agentMajor===major);
- const rev=local.find(e=>e.github)?.github.split('/')[5];
- useEffect(()=>{
-  const ctrl=new AbortController();setRemote([]);
-  if(!rev){setNotice("此版本提供内置基础模板");return}
-  setNotice("正在读取 GitHub 官方目录…");
-  templates(rev,AbortSignal.any([ctrl.signal,AbortSignal.timeout(12000)])).then(rows=>{
-   if(!ctrl.signal.aborted){setRemote(rows);setNotice("GitHub 官方目录已加载")}
-  }).catch(()=>{if(!ctrl.signal.aborted)setNotice("GitHub 目录不可用，可继续使用内置模板")});
-  return ()=>ctrl.abort()
- },[rev]);
- const known=new Set(local.map(e=>e.github));
- const rows=[...local,...remote.filter(e=>!known.has(e.github))].filter(e=>(selected?'':query).toLowerCase().trim().split(/\s+/).every(word=>(e.name+' '+(e.github||e.path)).toLowerCase().includes(word)));
- function reset(){active.current?.abort();setSelected('');setProgress('');onLoad('');onError('')}
- async function choose(id){
-  reset();setSelected(id);const entry=rows.find(e=>(e.github||e.path)===id);if(!entry)return;setQuery(entry.name);setOpen(false);setCursor(-1);
-  const ctrl=new AbortController();active.current=ctrl;setProgress("正在读取模板…");
-  try{
-   let content,source='GitHub';
-   if(entry.github)try{
-    const res=await fetch(entry.github,{...opts,signal:AbortSignal.any([ctrl.signal,AbortSignal.timeout(12000)])});
-    if(!res.ok)throw Error('HTTP '+res.status);content=await res.text();
-   }catch(e){if(ctrl.signal.aborted||!entry.path)throw e}
-   if(!content){source="内置副本";content=await files['../../templates/'+entry.path]()}
-   if(!ctrl.signal.aborted){
-    const name=entry.path?entry.name:null;
-    onLoad(name?content.replaceAll(name,name+' (Agent '+major+'.x)'):content);
-    setProgress(()=>msg("已从{0}读取，请核对后导入", msg(source)))
-   }
-  }catch(e){if(!ctrl.signal.aborted){setProgress('');onError(()=>msg("读取失败：{0}", diagnostic(e.message)))}}
- }
- return <fieldset><legend>{msg("按 Agent 版本选择模板")}</legend>
- <Field label={msg("Agent 大版本")}><select value={major} onChange={e=>{reset();setRemote([]);setMajor(e.target.value);setQuery('');setOpen(false);setCursor(-1)}}>{['5','6','7'].map(v=><option key={v}>{v}</option>)}</select></Field>
- <div className="field template-picker">
- <label htmlFor={listId+'-input'}>{msg("模板")}</label>
- <input id={listId+'-input'} role="combobox" autoComplete="off" aria-autocomplete="list" aria-expanded={open} aria-controls={listId}
- aria-activedescendant={open&&rows[cursor]?listId+'-'+cursor:undefined} placeholder={msg("选择或搜索模板")} value={query}
- onFocus={e=>{setOpen(true);e.target.select()}} onClick={()=>setOpen(true)} onBlur={()=>setOpen(false)}
- onChange={e=>{reset();setQuery(e.target.value);setOpen(true);setCursor(-1)}}
- onKeyDown={e=>{
-  if(e.nativeEvent.isComposing)return;
-  if(e.key==='Escape'&&open){e.preventDefault();e.stopPropagation();setOpen(false)}
-  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();setOpen(true);setCursor(i=>rows.length?(i<0?(e.key==='ArrowDown'?0:rows.length-1):(i+(e.key==='ArrowDown'?1:-1)+rows.length)%rows.length):-1)}
-  if(e.key==='Enter'&&open){e.preventDefault();const row=rows[cursor<0?0:cursor];if(row)choose(row.github||row.path)}
- }}/>
- {open&&<div className="template-options" id={listId} role="listbox" aria-label={msg("模板")}>
- {rows.map((row,i)=><div key={row.github||row.path} id={listId+'-'+i} role="option" aria-selected={selected===(row.github||row.path)} className={cursor===i?'highlight':''}
- onMouseDown={e=>e.preventDefault()} onClick={()=>choose(row.github||row.path)}>{row.name}{row.path?msg(" · 内置"):''}</div>)}
- {!rows.length&&<small>{msg("没有匹配的模板")}</small>}</div>}
- </div>
- <p role="status">{progress||notice}</p></fieldset>
+  async function choose(path) {
+    reset();
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    setLoading(true);
+    setSelected(path);
+    try {
+      const raw =
+        version === '5'
+          ? baseline
+          : (
+              await api('market-file?' + new URLSearchParams({ version, path }), 'GET', undefined, {
+                signal: ctrl.signal,
+              })
+            ).content;
+      const document = parse(raw, { maxAliasCount: 100 });
+      if (!document || typeof document !== 'object') throw Error('无法解析为模板表单');
+      if (!ctrl.signal.aborted) {
+        const legacy = legacyCatalog.find(entry =>
+          entry.agentMajor === version && (version === '5' || entry.github?.endsWith('/' + path)));
+        const alias = legacy ? legacy.name + ' (Agent ' + version + '.x)' : '';
+        setPreview({ raw, document, alias });
+        if (document.zabbix_export) onLoad(legacy ? raw.replaceAll(legacy.name,alias) : raw);
+        else onError('该文件是模板目录中的附属配置，仅供查看。');
+      }
+    } catch (e) {
+      if (!ctrl.signal.aborted) onError(e.message);
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
+    }
+  }
+  return (
+    <div className="market">
+      <div className="market-filters">
+        <Field label="模板版本">
+          <select
+            value={version}
+            onChange={(e) => {
+              reset();
+              setVersion(e.target.value);
+              setFolder('templates/');
+              setQuery('');
+            }}
+          >
+            {[
+              ['current', '上游主分支'],
+              ['7', '7.0'],
+              ['6', '6.0'],
+              ['5', '5.x 兼容'],
+            ].map(([v, label]) => (
+              <option value={v} key={v}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="搜索当前目录及子目录">
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="模板名称或路径"
+          />
+        </Field>
+      </div>
+      <nav className="market-path" aria-label="模板目录">
+        {folder
+          .split('/')
+          .filter(Boolean)
+          .map((p, i, parts) => (
+            <button
+              type="button"
+              key={i}
+              onClick={() => {
+                reset();
+                setFolder(parts.slice(0, i + 1).join('/') + '/');
+              }}
+            >
+              {p} /
+            </button>
+          ))}
+      </nav>
+      <div className="market-files">
+        {entries.dirs.map((d) => (
+          <button
+            type="button"
+            key={d}
+            onClick={() => {
+              reset();
+              setFolder(d);
+            }}
+          >
+            ▸ {d.slice(folder.length)}
+          </button>
+        ))}
+        {entries.files.map((p) => (
+          <button type="button" key={p} aria-pressed={selected === p} onClick={() => choose(p)}>
+            {p.slice(folder.length)}
+          </button>
+        ))}
+        {!entries.dirs.length && !entries.files.length && (
+          <small>{info ? '没有匹配的模板' : '正在读取目录…'}</small>
+        )}
+      </div>
+      <p className="market-sync" role="status">
+        {error ||
+          [
+            info?.state,
+            info?.branch,
+            info?.revision?.slice(0, 9),
+            info && info.paths.length + ' 份文件',
+            info?.checked &&
+              !info.checked.startsWith('0001') &&
+              '最近检查 ' + new Date(info.checked).toLocaleString(),
+            info?.error,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+      </p>
+      {loading && <p>正在解析模板…</p>}
+      {preview?.alias && <p>导入名称：{preview.alias}</p>}
+      {preview && <Preview key={selected} {...preview} />}
+    </div>
+  );
 }

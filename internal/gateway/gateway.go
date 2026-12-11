@@ -19,15 +19,24 @@ import (
 	"sync/atomic"
 	"time"
 
+	"path/filepath"
 	"zabbix-proxy/internal/config"
 	"zabbix-proxy/internal/dataway"
 	"zabbix-proxy/internal/engine"
+	"zabbix-proxy/internal/market"
 	"zabbix-proxy/internal/native"
 	"zabbix-proxy/internal/store"
 	"zabbix-proxy/internal/wire"
 )
 
+var ErrConsoleRestart = errors.New("console requested restart")
+
 type Gateway struct {
+	history dashboardHistory
+	catalog *market.Catalog
+	restart chan struct{}
+	ops     operations
+
 	Config                *config.Config
 	Store                 *store.Store
 	current               atomic.Pointer[config.Snapshot]
@@ -189,20 +198,36 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer g.sender.CloseIdleConnections()
+	settings, err := g.loadOperations()
+	if err != nil {
+		return err
+	}
+	g.ops.active = settings
+	g.ops.standalone = acceptAgents
+	g.ops.report.Store(settings.Report)
+	g.ops.reportLogs.Store(acceptAgents && settings.ReportLogs)
 	var listener net.Listener
 	if acceptAgents {
 		var err error
-		listener, err = net.Listen("tcp", g.Config.Listen)
+		listener, err = net.Listen("tcp", settings.Agent)
 		if err != nil {
 			return err
 		}
 		defer listener.Close()
 	}
-	admin, e := net.Listen("tcp", g.Config.Admin)
+	admin, e := net.Listen("tcp", settings.Admin)
 	if e != nil {
 		return e
 	}
 	defer admin.Close()
+	var stream net.Listener
+	if settings.Stream != "" {
+		stream, e = net.Listen("tcp", settings.Stream)
+		if e != nil {
+			return e
+		}
+		defer stream.Close()
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -214,26 +239,36 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 		w.Write([]byte("ready\n"))
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		status, e := g.Store.Status(r.Context())
-		if e != nil {
+		metrics, err := g.collectMetrics(r.Context())
+		if err != nil {
 			http.Error(w, "storage unavailable", 503)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		for k, v := range status {
-			fmt.Fprintf(w, "zabbix_proxy_%s %d\n", k, v)
+		for k, v := range metrics {
+			kind := "gauge"
+			if strings.HasSuffix(k, "_total") {
+				kind = "counter"
+			}
+			fmt.Fprintf(w, "# TYPE zabbix_proxy_%s %s\nzabbix_proxy_%s %d\n", k, kind, k, v)
 		}
-		n := 0
-		if g.syncError.Load() {
-			n = 1
-		}
-		fmt.Fprintf(w, "zabbix_proxy_config_sync_error %d\n", n)
 	})
+	if g.Config.Console.Enabled {
+		g.catalog, err = market.New(filepath.Join(g.Config.StateDir, "template-market"))
+		if err != nil {
+			return err
+		}
+		if acceptAgents {
+			g.restart = make(chan struct{}, 1)
+		}
+	}
 	g.mountConsole(mux)
 	var adminMu sync.Mutex
 	var adminHandlers sync.WaitGroup
 	adminClosing := false
+	adminSlots := make(chan struct{}, settings.HTTPWorkers)
 	server := &http.Server{
+		ConnState:   g.ops.admin.connectionLimit(settings.HTTPWorkers),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			adminMu.Lock()
@@ -245,7 +280,7 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 			adminHandlers.Add(1)
 			adminMu.Unlock()
 			defer adminHandlers.Done()
-			mux.ServeHTTP(w, r)
+			g.serveBounded(&g.ops.admin, adminSlots, mux, w, r)
 		}),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second,
 	}
@@ -263,10 +298,29 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 			}
 		}()
 	}
+	if g.catalog != nil {
+		start(func() error { g.catalog.Run(ctx); return nil })
+		start(func() error { g.sampleDashboard(ctx); return nil })
+	}
 	start(func() error { return server.Serve(admin) })
+	if stream != nil {
+		streamServer := &http.Server{ConnState: g.ops.stream.connectionLimit(settings.HTTPWorkers), BaseContext: func(net.Listener) context.Context { return ctx }, Handler: g.streamHandler(settings), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+		start(func() error { return streamServer.Serve(stream) })
+		start(func() error {
+			<-ctx.Done()
+			deadline, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			if err := streamServer.Shutdown(deadline); err != nil {
+				streamServer.Close()
+			}
+			return nil
+		})
+	}
+	start(func() error { g.reportMetrics(ctx); return nil })
+	start(func() error { g.reportRuleObjects(ctx); return nil })
 	eng := &engine.Engine{Store: g.Store}
 	start(func() error { return eng.Run(ctx) })
-	for _, cat := range []string{"metric", "logging", "keyevent", "object"} {
+	for _, cat := range []string{"metric", "logging", "keyevent", "object", "prometheus", "zabbix_server"} {
 		cat := cat
 		start(func() error { return g.sender.Run(ctx, cat) })
 	}
@@ -348,8 +402,8 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 		}
 	})
 	if listener != nil {
-		slots := make(chan struct{}, g.Config.Workers)
-		readers := make(chan struct{}, agentReaderLimit(g.Config.Workers))
+		slots := make(chan struct{}, settings.AgentWorkers)
+		readers := make(chan struct{}, agentReaderLimit(settings.AgentWorkers))
 		var frameBytes atomic.Int64
 		start(func() error {
 			var delay time.Duration
@@ -362,9 +416,12 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 					return e
 				}
 				delay = 0
+				g.ops.agent.total.Add(1)
 				select {
 				case readers <- struct{}{}:
 					wg.Go(func() {
+						g.ops.agent.active.Add(1)
+						defer g.ops.agent.active.Add(-1)
 						reading := true
 						defer func() {
 							if reading {
@@ -380,11 +437,13 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 								reading = false
 								return true
 							default:
+								g.ops.agent.rejected.Add(1)
 								return false
 							}
 						})
 					})
 				default:
+					g.ops.agent.rejected.Add(1)
 					conn.Close()
 				}
 			}
@@ -393,6 +452,8 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	var result error
 	select {
 	case <-ctx.Done():
+	case <-g.restart:
+		result = ErrConsoleRestart
 	case result = <-errs:
 	}
 	cancel()

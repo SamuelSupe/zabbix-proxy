@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -29,6 +30,19 @@ func itemNativeID(it Item) string {
 		return nativeObjectID(it.APISourceID, it.SourceID, "discovery")
 	}
 	return nativeObjectID(it.APISourceID, it.SourceID, "item")
+}
+
+// StreamItemID returns the source server ID, never a proxy-assigned item ID.
+func StreamItemID(it Item) uint64 {
+	scope := strings.Split(itemNativeID(it), ":")
+	if len(scope) != 4 || scope[0] != "api" || scope[2] != "item" {
+		return 0
+	}
+	id, err := strconv.ParseUint(scope[3], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 func bindAPIItemIDs(ctx context.Context, base *Config, client *apiClient, hostIDs map[string]string, effective []Host, endpoint string) error {

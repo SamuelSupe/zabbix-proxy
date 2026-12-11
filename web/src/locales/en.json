@@ -694,5 +694,20 @@
   "上下文名称": "Context name",
   "最大重复次数": "Max repetitions",
   "团体名": "Community",
-  "停用": "Off"
+  "停用": "Off",
+  "转发目标配置": "Forwarding destinations",
+  "转发指标、监控规则定义、规则事件、日志和对象数据。规则定义以对象形式上报。": "Forwards metrics, rule definitions, events, logs and objects. Rule definitions are reported as objects.",
+  "仅转发数值指标，保留标签，使用 Prometheus Remote Write。": "Forwards numeric metrics and their labels using Prometheus Remote Write.",
+  "仅转发数值指标，使用 Zabbix Sender。接收端需为对应主机配置同名 Trapper 检查项。": "Forwards numeric metrics using Zabbix Sender. Configure matching trapper items on each destination host.",
+  "Dataway 地址": "Dataway URL",
+  "Remote Write 写入地址": "Remote Write URL",
+  "发送 Dataway 测试数据": "Send Dataway test data",
+  "Zabbix Server 地址与端口": "Zabbix Server host and port",
+  "Bearer Token（可选）": "Bearer token (optional)",
+  "原样发送主机、item key、数值和时间戳。HTTP Stream 只有 itemid 时，需要同步来源 Server 的检查项以取得原始 key。": "Sends the original host, item key, value and timestamp. For HTTP Stream records with only an item ID, sync items from the source server to resolve the original key.",
+  "保存并生效": "Save and apply",
+  "转发目标已保存并生效。": "Forwarding destinations saved and applied.",
+  "同一条指标会发送到每个已启用的目标。": "Each enabled destination receives a copy of every metric.",
+  "全部关闭后，新数据停止转发。": "With all destinations disabled, new data is not forwarded.",
+  "更换地址或凭据后，该渠道尚未确认的积压数据也会发往新目标。": "Changing the address or credentials also redirects this destination’s unacknowledged backlog."
 }

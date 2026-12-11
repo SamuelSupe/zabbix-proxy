@@ -29,7 +29,7 @@ type journalWriter struct {
 	maxRecordBytes               int
 }
 
-var outputCategories = [...]string{"metric", "logging", "keyevent", "object"}
+var outputCategories = [...]string{"metric", "logging", "keyevent", "object", "prometheus", "zabbix_server"}
 
 func (s *Store) recoverChannels() error {
 	s.channels = map[string]*journalWriter{}
@@ -199,6 +199,34 @@ func (s *Store) append(ctx context.Context, t transaction) error {
 			if err := s.ready(ctx); err != nil {
 				return err
 			}
+		}
+	}
+	// Record each destination in the original transaction. Replays and replicas
+	// consume those rows verbatim, even when routing changes later.
+	if snap := s.activeSnapshot; len(t.Outputs) > 0 && snap != nil && snap.Dataway != nil {
+		d := snap.Dataway
+		if d.Disabled || d.Prometheus.Enabled || d.ZabbixServer.Enabled {
+			routed := make([]queuedOutput, 0, len(t.Outputs))
+			for _, row := range t.Outputs {
+				if row.Category == "zabbix_server" {
+					if d.ZabbixServer.Enabled {
+						routed = append(routed, row)
+					}
+					continue
+				}
+				if !d.Disabled {
+					routed = append(routed, row)
+				}
+				if row.Category != "metric" {
+					continue
+				}
+				if d.Prometheus.Enabled {
+					row.Category = "prometheus"
+					routed = append(routed, row)
+				}
+			}
+			s.assignOutputIDs(routed)
+			t.Outputs = routed
 		}
 	}
 	if s.replica != nil {

@@ -44,7 +44,7 @@ for arch in arm64 amd64; do
     cp -R "$source/docs" "$source/docs-site" "$source/deploy" "$source/examples" "$source/templates" "$package/"
     cp "$source/README.md" "$source/LICENSE" "$source/THIRD_PARTY.md" "$package/"
     mkdir "$package/web"
-    cp "$source/web/LICENSE.react" "$source/web/package-lock.json" "$package/web/"
+    cp "$source/web/LICENSE.yaml" "$source/web/LICENSE.react" "$source/web/package-lock.json" "$package/web/"
     COPYFILE_DISABLE=1 tar --format=ustar -czf "$stage/$name.tar.gz" -C "$stage" "$name"
 done
 

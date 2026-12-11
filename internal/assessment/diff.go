@@ -366,12 +366,12 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 			}
 			after := candidate.Local.Dataway
 			if before != after {
-				p.DatawayChange = &DatawayChange{Before: before, After: after, Retarget: before.URL != after.URL || before.TokenFile != after.TokenFile}
+				p.DatawayChange = &DatawayChange{Before: before, After: after, Retarget: before.URL != after.URL || before.TokenFile != after.TokenFile || before.Prometheus.URL != "" && before.Prometheus.URL != after.Prometheus.URL || before.Prometheus.TokenFile != after.Prometheus.TokenFile || before.ZabbixServer.Address != "" && before.ZabbixServer.Address != after.ZabbixServer.Address}
 				change := Change{Ref: Hash([]string{"service", "", "dataway"})[:24], Kind: "service", Object: "dataway", Action: "update"}
 				for _, field := range []struct {
 					name          string
 					before, after any
-				}{{"url", before.URL, after.URL}, {"token_file", before.TokenFile, after.TokenFile}, {"batch", before.Batch, after.Batch}} {
+				}{{"url", before.URL, after.URL}, {"token_file", before.TokenFile, after.TokenFile}, {"batch", before.Batch, after.Batch}, {"disabled", before.Disabled, after.Disabled}, {"prometheus", before.Prometheus, after.Prometheus}, {"zabbix_server", before.ZabbixServer, after.ZabbixServer}} {
 					if Hash(field.before) != Hash(field.after) {
 						change.Fields = append(change.Fields, FieldChange{field.name, field.before, field.after})
 					}

@@ -53,8 +53,9 @@ export const titles={
  discovery: "发现规则",
  triggers: "触发器",
  correlations: "事件关联",
- publish: "配置更改",
- dataway: "目标 DataWay",
+ dashboard:"仪表板",
+ publish: "配置",
+ dataway: "转发目标配置",
  zabbix:'Zabbix Server'
 };
 export const hasSNMP=host=>Boolean(host?.snmp_interfaces?.length);
@@ -126,7 +127,7 @@ export const stepNames={
 export const scopedPages=['items','discovery','triggers'];
 export function parseRoute(hash=''){
  const [path,query='']=hash.replace(/^#\/?/,'').split('?');
- const page=Object.hasOwn(titles,path)?path:'hosts';
+ const page=Object.hasOwn(titles,path)?path:(path?'hosts':'dashboard');
  const params=new URLSearchParams(query),template=scopedPages.includes(page)?params.get('template')||'':'';
  return {page,template,host:scopedPages.includes(page)&&!template?params.get('host')||'':''};
 }

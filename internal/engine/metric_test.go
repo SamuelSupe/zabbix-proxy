@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -127,4 +128,66 @@ func TestMetricIdentitySurvivesDataWayTagLimits(t *testing.T) {
 			t.Fatalf("metric lost its identity or numeric field: %s", p.LineProto())
 		}
 	}
+}
+
+func TestZabbixGetsOriginalObservationBeforeMappedOutputs(t *testing.T) {
+	ctx := t.Context()
+	key := "vfs.fs.size[/,free]"
+	e, original, _ := semanticEngine(t, config.Host{Items: []config.Item{
+		{Key: key, ValueType: "float", Measurement: "remapped", Field: "bytes", Preprocessing: []config.Step{{Type: "MULTIPLIER", Params: []string{"8"}}}},
+		{Key: "derived", Mode: "dependent", Master: key, ValueType: "float"},
+	}})
+	snap := *original
+	targets := *snap.Dataway
+	targets.ZabbixServer.Enabled = true
+	snap.Dataway = &targets
+	if err := e.Store.Apply(ctx, &snap); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	for _, item := range snap.Hosts[0].Items {
+		if item.Key == key {
+			id = item.ID
+		}
+	}
+	raw := "1.2500e+01"
+	sample := wire.Value{ID: 17, ItemID: id, Value: &raw, Clock: 1700000000, NS: 123456789}
+	for i := 0; i < 2; i++ {
+		n, f, err := e.Store.AcceptAgent(ctx, &snap, "h", "session", []wire.Value{sample})
+		if n != 1 || f != 0 || err != nil {
+			t.Fatal(n, f, err)
+		}
+	}
+	checkRaw := func() {
+		t.Helper()
+		batch, err := e.Store.Batch(ctx, "zabbix_server", 20)
+		if err != nil || len(batch.IDs) != 1 {
+			t.Fatal("unexpected raw batch", batch.IDs, err)
+		}
+		var got wire.SenderValue
+		err = json.Unmarshal(batch.Payload, &got)
+		want := wire.SenderValue{Host: "h", Key: key, Value: raw, Clock: sample.Clock, NS: sample.NS}
+		if err != nil || got != want {
+			t.Fatalf("got %+v, want %+v: %v", got, want, err)
+		}
+	}
+	checkRaw()
+	drainSemantic(t, e)
+	checkRaw()
+	batch, err := e.Store.Batch(ctx, "metric", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := point.GetDecoder(point.WithDecEncoding(point.Protobuf))
+	defer point.PutDecoder(dec)
+	pts, err := dec.Decode(batch.Payload)
+	if err != nil || len(pts) != 2 {
+		t.Fatal("expected mapped and dependent metrics", err)
+	}
+	for _, p := range pts {
+		if p.Name() == "remapped" && p.Get("bytes") == float64(100) {
+			return
+		}
+	}
+	t.Fatal("mapped destination did not receive the processed value")
 }

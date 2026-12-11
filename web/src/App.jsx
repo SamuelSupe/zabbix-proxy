@@ -2,9 +2,11 @@ import useFeedback from './useFeedback.js';
 import {currentLanguage, diagnostic, msg, selectLanguage} from './i18n.js';
 import LanguagePicker from './LanguagePicker';
 import React,{useEffect,useMemo,useRef,useState} from 'react';
-import {api,pretty,titles,rowsFor,putObject,removeObject,scopedPages,filterRows,ownerPage,triggerIdentity,defaultScopedObject} from './api';
+import {api,titles,rowsFor,putObject,removeObject,scopedPages,filterRows,ownerPage,triggerIdentity,defaultScopedObject} from './api';
 import {Brand,Icon,Button,Modal,Notice,Field} from './ui';
-import TemplateCatalog,{useMarketAvailable} from './TemplateCatalog';
+const TemplateCatalog=React.lazy(()=>import('./TemplateCatalog'));
+import Dashboard from './Dashboard';
+import ResourceForm from './ResourceForm';
 import Lists from './Lists';
 import Dataway from './Dataway';
 import ZabbixServer from './ZabbixServer';
@@ -52,7 +54,7 @@ export default function App(){
  }
  function ask(message,confirmLabel=msg("放弃修改"),cancelLabel=msg("继续编辑")){if(confirmation)return Promise.resolve(false);return new Promise(resolve=>setConfirmation({message,resolve,confirmLabel,cancelLabel}));}
  function answer(choice){confirmation.resolve(choice);setConfirmation(null);}
- const modalDirty=['raw','import'].includes(modal?.kind)&&text!==modal.original;
+ const modalDirty=modal?.kind==='import'&&text!==modal.original;
  const [route,moveRoute]=useConsoleRoute({dirty:editorDirty||modalDirty,confirm:ask,onLeave:(next,previous)=>{
   setFormVersion(version=>version+1);
   setEditing(null);setEditorDirty(false);modalSeqRef.current++;setModal(null);setMobileOpen(false);setSelected(window.history.state?.selected||'');setError('');setMessage('');
@@ -120,8 +122,12 @@ export default function App(){
    setMessage(()=>msg("已保存，应用更改后生效。{0}", cleared.length?msg("已清除不再匹配的{0}筛选，以显示此对象。", cleared.map(key=>msg(key)).join(msg("、"))):''));
   });
  }
- async function saveDestination(value,content){
-  return action(async()=>{await api('dataway','PUT',{expected:workspace.draft.revision,dataway:value,content});await load();setFormVersion(v=>v+1);setEditorDirty(false);setReviewReturn('dataway');setReviewSaved(true);});
+ async function saveDestination(value,content,prometheus_token,retarget){
+  if(retarget && !await ask(msg('更换地址或凭据后，该渠道尚未确认的积压数据也会发往新目标。'),msg('保存并生效'),msg('继续编辑')))return;
+  return action(async()=>{
+   await api('targets','PUT',{expected:workspace.draft.revision,dataway:value,content,prometheus_token,confirm_dataway:retarget});
+   await load();setFormVersion(v=>v+1);setEditorDirty(false);
+  },'转发目标已保存并生效。');
  }
  async function saveZabbix(value,content){
   return action(async()=>{await api('zabbix','PUT',{expected:workspace.draft.revision,zabbix:value,content});await load();setFormVersion(v=>v+1);setEditorDirty(false);setReviewReturn('zabbix');setReviewSaved(true);});
@@ -164,8 +170,9 @@ export default function App(){
    if(seq===previewSeqRef.current)setPreview(next);
   },null,keepFeedback);
  }
- async function publish(confirmDataway=false){
-  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway});await load();setReviewReturn('');if(result.error)setError(result.error);},"更改已应用。");
+ async function publish(confirmDataway=false,restart=false){
+  if(restart&&!await ask("写入配置并重启 Proxy？采集将短暂中断。","重启应用","取消"))return;
+  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway,restart});if(restart){setMessage("已写入 YAML，Proxy 正在重启。");setPreview(null);setTimeout(()=>load().catch(()=>setMessage("请使用生效的管理地址刷新页面。")),5000);return}await load();setReviewReturn('');if(result.error)setError(result.error);},restart?null:"更改已应用。");
  }
  async function discard(){
   if(!await ask(msg("放弃尚未应用的更改？已生效配置不受影响。"),msg("放弃更改"),msg("保留更改")))return;
@@ -177,7 +184,7 @@ export default function App(){
  }
  function openText(kind){
   modalSeqRef.current++;
-  const content=kind==='raw'?pretty(workspace.draft.document):'';
+  const content='';
   setText(content);setModalError('');setModal({kind,original:content});
  }
  async function closeModal(){
@@ -187,12 +194,11 @@ export default function App(){
  async function submitModal(){
   setModalError('');setBusyCount(count=>count+1);
   try{
-   if(modal.kind==='raw'){await saveDocument(JSON.parse(text));modalSeqRef.current++;setModal(null);setMessage("配置已保存，应用更改后生效。");}
-   else if(['import','market'].includes(modal.kind)){await api('import','POST',{expected:workspace.draft.revision,content:text});await load();modalSeqRef.current++;setModal(null);setMessage("配置已导入，应用更改后生效。本地显式字段保持优先。");}
+   if(['import','market'].includes(modal.kind)){await api('import','POST',{expected:workspace.draft.revision,content:text});await load();modalSeqRef.current++;setModal(null);setMessage("配置已导入，应用更改后生效。本地显式字段保持优先。");}
   }catch(err){if(err.status===401){clearSession();return;}setModalError(err.message);}finally{setBusyCount(count=>Math.max(0,count-1));}
  }
- const marketAvailable=useMarketAvailable(!!auth&&page==='templates');
- const allRows=useMemo(()=>workspace&&!['publish','dataway','zabbix','correlations'].includes(page)?rowsFor(workspace,page,templateScope):[],[workspace,page,templateScope]);
+ const marketAvailable=page==='templates';
+ const allRows=useMemo(()=>workspace&&!['dashboard','publish','dataway','zabbix','correlations'].includes(page)?rowsFor(workspace,page,templateScope):[],[workspace,page,templateScope]);
  const filtered=useMemo(()=>filterRows(allRows,{host:scopedPages.includes(page)?hostScope:'',state:statusFilter,source:sourceFilter,query:search}),[allRows,page,hostScope,statusFilter,sourceFilter,search,language]);
  if(auth===false)return <Login onLogin={load} picker={picker}/>;
  if(!workspace)return <div className="loading"><Brand/>{picker}<p>{error||msg("正在读取配置…")}</p><Button onClick={()=>action(load)}>{msg("重新加载")}</Button></div>;
@@ -217,27 +223,27 @@ export default function App(){
     <span className="breadcrumb-section">{['publish','dataway','zabbix'].includes(page)?msg("管理"):msg("数据采集")}</span>
     {contextHost&&<><span className="breadcrumb-root-divider">/</span><button className="text-button breadcrumb-host" onClick={()=>navigate(contextTemplate?'templates':ownerPage(workspace,contextHost),{selected:contextHost})}>{contextHost}{contextTemplate?msg("（模板）"):''}</button></>}
     <span>/</span>{editing?<button className="breadcrumb-page" aria-label={msg("返回{0}列表", msg(titles[page]))} onClick={()=>navigate(page,{host:hostScope,template:templateScope})}>{msg(titles[page])}</button>:<strong>{msg(titles[page])}</strong>}{editing&&<><span>/</span><strong>{editing.isNew?msg("新建"):msg("编辑")}</strong></>}
-   </nav><div className="header-config-state">{picker}{page!=='publish'&&<Button quiet onClick={()=>navigate('publish')} disabled={unsaved} title={unsaved?msg("先保存当前修改"):undefined}>{pending?msg("查看更改"):msg("配置更改")}</Button>}</div></header>
+   </nav><div className="header-config-state">{picker}{page!=='publish'&&<Button quiet onClick={()=>navigate('publish')} disabled={unsaved} title={unsaved?msg("先保存当前修改"):undefined}>{pending?msg("查看更改"):msg("配置")}</Button>}</div></header>
    <main className="content">
     <div className="page-heading"><h1>{pageTitle}</h1><div className="actions">
-     {editing?null:!['publish','dataway','zabbix','correlations'].includes(page)?<>{marketAvailable&&<Button onClick={()=>openText('market')}>{msg("模板市场")}</Button>}{['hosts','snmp','templates'].includes(page)&&<Button icon="upload" onClick={()=>openText('import')}>{msg("导入配置")}</Button>}<Button primary icon="plus" onClick={create}>{msg("新建"+objectName)}</Button></>:null}
+     {editing?null:!['dashboard','publish','dataway','zabbix','correlations'].includes(page)?<>{marketAvailable&&<Button onClick={()=>openText('market')}>{msg("模板市场")}</Button>}{['hosts','snmp','templates'].includes(page)&&<Button icon="upload" onClick={()=>openText('import')}>{msg("导入配置")}</Button>}<Button primary icon="plus" onClick={create}>{msg("新建"+objectName)}</Button></>:null}
      {page==='publish'&&<>{reviewReturn&&<Button onClick={()=>navigate(reviewReturn)} disabled={busy}>{msg("返回修改")}</Button>}<Button onClick={()=>previewChanges()} disabled={busy}>{busy?msg("正在检查…"):msg("刷新更改")}</Button></>}
 
     </div></div>
     {editing&&<div className="page-intro"><p>{editing.value.key||editing.value.name||editing.value.host||msg("填写配置")}</p></div>}
-    {(pending&&!unsaved)&&<div className="draft-bar workspace-state" aria-label={msg("配置状态")}><span><i className="dot warning"/>{unsaved?msg("修改尚未保存"):stateLabel}</span>{workspace.draft.conflict&&<span>{msg("源文件已变化，请在“配置更改”中处理冲突。")}</span>}</div>}
+    {(pending&&!unsaved)&&<div className="draft-bar workspace-state" aria-label={msg("配置状态")}><span><i className="dot warning"/>{unsaved?msg("修改尚未保存"):stateLabel}</span>{workspace.draft.conflict&&<span>{msg("源文件已变化，请在“配置”中处理冲突。")}</span>}</div>}
     {configuration.using_last_valid&&configuration.last_error&&page!=='publish'&&<Notice error>{msg("来源配置更新失败，正在使用上次生效配置。")}<button className="text-button" onClick={()=>navigate('publish')}>{msg("查看配置诊断")}</button></Notice>}
     {message&&<Notice>{message}</Notice>}{error&&<Notice error>{error}</Notice>}{statusError&&<Notice error>{statusError}</Notice>}
-    {page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},"已保存，应用更改后生效。")} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='publish'?<div className="workspace-panel"><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} onRaw={()=>openText('raw')}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} onUnauthorized={clearSession} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
+    {page==='dashboard'?<Dashboard/>:page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},"已保存，应用更改后生效。")} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='publish'?<div className="workspace-panel"><ResourceForm key={workspace.draft.revision} document={workspace.draft.document} busy={busy} onDirty={setEditorDirty} onSave={saveDocument} action={action}/><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} dirty={editorDirty}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} onUnauthorized={clearSession} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
    </main>
   </div>
-  {modal&&<Modal title={modal.kind==='active'?msg("生效配置与字段来源"):modal.kind==='sources'?msg("待应用配置的字段来源"):modal.kind==='raw'?msg("编辑本地源配置"):modal.kind==='chooseHost'?msg("选择配置对象"):modal.kind==='market'?msg("模板市场"):msg("导入 Zabbix 配置")} onClose={closeModal} wide={modal.kind!=='chooseHost'}>
+  {modal&&<Modal title={modal.kind==='active'?msg("生效配置与字段来源"):modal.kind==='sources'?msg("待应用配置的字段来源"):modal.kind==='chooseHost'?msg("选择配置对象"):modal.kind==='market'?msg("模板市场"):msg("导入 Zabbix 配置")} onClose={closeModal} wide={modal.kind!=='chooseHost'}>
    {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:msg("主机 · {0}", h.host)})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:msg("模板 · {0}", t.name)}))].map(owner=><button key={owner.label} onClick={async()=>{await navigate(page,{host:owner.host||'',template:owner.template||''});edit({value:defaultScopedObject(page,workspace,owner),host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
-    {modal.kind!=='market'&&<Notice>{modal.kind==='raw'?msg("编辑主配置 JSON，保留未声明字段的继承关系。应用时会写回 YAML；原文件的注释和格式不会保留。"):msg("粘贴 Zabbix 导出的 YAML、JSON 或 XML，导入到独立来源并保留原始内容。本地显式字段优先。")}</Notice>}
-    {modal.kind==='market'&&<TemplateCatalog onLoad={setText} onError={setModalError}/>}
+    {modal.kind!=='market'&&<Notice>{msg("粘贴 Zabbix 导出的 YAML、JSON 或 XML，导入到独立来源并保留原始内容。本地显式字段优先。")}</Notice>}
+    {modal.kind==='market'&&<React.Suspense fallback={<p>正在加载模板浏览器…</p>}><TemplateCatalog onLoad={setText} onError={setModalError}/></React.Suspense>}
     {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;if(file.size>(2<<20)){setModalError("导入文件不能超过 2 MiB。");return;}const seq=modalSeqRef.current;try{const content=await file.text();if(seq===modalSeqRef.current){setModalError('');setText(content);}}catch{if(seq===modalSeqRef.current)setModalError("读取本地文件失败。");}}}/></Field>}
-    <textarea readOnly={modal.kind==='market'} className="code raw-editor" aria-label={modal.kind==='raw'?msg("源配置 JSON"):msg("导出配置内容")} value={text} onChange={e=>setText(e.target.value)} spellCheck="false"/>
-    {modalError&&<Notice error>{modalError}</Notice>}<div className="modal-actions"><Button onClick={closeModal} disabled={busy}>{msg("取消")}</Button><Button primary onClick={submitModal} disabled={busy||(!text.trim()&&modal.kind==='market')}>{busy?msg("正在保存…"):modal.kind==='raw'?msg("保存"):msg("导入")}</Button></div>
+    {modal.kind!=='market'&&<textarea className="code raw-editor" aria-label={msg("导出配置内容")} value={text} onChange={e=>setText(e.target.value)} spellCheck="false"/>}
+    {modalError&&<Notice error>{modalError}</Notice>}<div className="modal-actions"><Button onClick={closeModal} disabled={busy}>{msg("取消")}</Button><Button primary onClick={submitModal} disabled={busy||(!text.trim()&&modal.kind==='market')}>{busy?msg("正在保存…"):msg("导入")}</Button></div>
    </>}
   </Modal>}
   {confirmation&&<Modal title={msg("确认操作")} onClose={()=>answer(false)}><p>{confirmation.message}</p><div className="modal-actions"><Button onClick={()=>answer(false)}>{confirmation.cancelLabel}</Button><Button primary onClick={()=>answer(true)}>{confirmation.confirmLabel}</Button></div></Modal>}

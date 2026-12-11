@@ -36,8 +36,10 @@ type Input struct {
 	Value        wire.Value
 }
 type Output struct {
-	TriggerHost      string `json:",omitempty"`
-	TriggerID        string `json:",omitempty"`
+	// Raw is consumed when routing Stream data and never persisted with mapped points.
+	Raw              *wire.SenderValue `json:"-"`
+	TriggerHost      string            `json:",omitempty"`
+	TriggerID        string            `json:",omitempty"`
 	Stream, Category string
 	Payload          []byte
 }

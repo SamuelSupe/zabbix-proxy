@@ -33,6 +33,7 @@ type agentAdmissionGroup struct {
 
 func (g *agentAdmissionGroup) add(t transaction) {
 	g.tx.Inputs = append(g.tx.Inputs, t.Inputs...)
+	g.tx.Outputs = append(g.tx.Outputs, t.Outputs...)
 	maps.Copy(g.tx.Cursors, t.Cursors)
 	for host, status := range t.Hosts {
 		if g.tx.Hosts[host] == nil {

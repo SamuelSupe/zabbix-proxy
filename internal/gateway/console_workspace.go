@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"zabbix-proxy/internal/assessment"
 	"zabbix-proxy/internal/config"
@@ -278,6 +279,12 @@ func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessme
 			return nil, nil, err
 		}
 	}
+	if target := draftPolicy.Dataway.Prometheus; target.TokenFile != "" {
+		active := g.sender.Configuration().Prometheus
+		if _, err := g.consoleTokenPath("prometheus", target.URL, target.TokenFile, active.URL, active.TokenFile); err != nil {
+			return nil, nil, err
+		}
+	}
 	if draftPolicy.Zabbix != nil {
 		settings, _, err := g.consoleZabbix(*draftPolicy.Zabbix, "", true)
 		if err != nil {
@@ -388,6 +395,9 @@ func (g *Gateway) consolePreview(ctx context.Context, d consoleDraft) (assessmen
 	return p, candidate, p.ValidationError()
 }
 func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected string, confirmDataway bool) (assessment.Preview, error) {
+	return g.publishWithRestart(ctx, d, expected, confirmDataway, false)
+}
+func (g *Gateway) publishWithRestart(ctx context.Context, d consoleDraft, expected string, confirmDataway, restart bool) (assessment.Preview, error) {
 	before, err := config.ReadSourceFile(g.Config.Path)
 	if err != nil {
 		return assessment.Preview{}, err
@@ -395,7 +405,7 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 	if assessment.Hash(string(before)) != d.BaseDigest {
 		return assessment.Preview{}, fmt.Errorf("源配置已被其他操作修改，请重新载入并合并草稿")
 	}
-	p, _, err := g.consolePreview(ctx, d)
+	p, candidate, err := g.consolePreview(ctx, d)
 	if err != nil {
 		return p, err
 	}
@@ -405,15 +415,23 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 	if p.NoChanges {
 		return p, fmt.Errorf("配置未发生变化，无需重复发布")
 	}
-	if len(p.RestartRequired) > 0 {
+	if len(p.RestartRequired) > 0 && (!restart || g.restart == nil) {
 		return p, fmt.Errorf("启动字段发生变化，需要重启，不能从控制台热发布")
 	}
 	if p.DatawayChange != nil {
 		if p.DatawayChange.Retarget && !confirmDataway {
-			return p, fmt.Errorf("请确认未确认的积压及后续数据将使用新 DataWay 目标，在途请求可能仍向原目标完成")
+			return p, fmt.Errorf("请确认积压及后续数据将使用新的转发目标地址或凭据，在途请求可能仍向原目标完成")
 		}
-		if _, err = dataway.ReadToken(p.DatawayChange.After.TokenFile); err != nil {
-			return p, err
+		target := candidate.Local.Dataway
+		if !target.Disabled {
+			if _, err = dataway.ReadToken(target.TokenFile); err != nil {
+				return p, err
+			}
+		}
+		if target.Prometheus.Enabled && target.Prometheus.TokenFile != "" {
+			if _, err = dataway.ReadToken(target.Prometheus.TokenFile); err != nil {
+				return p, err
+			}
 		}
 	}
 	g.reloadMu.Lock()
@@ -463,10 +481,50 @@ func (g *Gateway) publishConsole(ctx context.Context, d consoleDraft, expected s
 		}
 		return cause
 	}
+	// Startup listeners can also have console overrides. Carry explicit YAML edits
+	// into those overrides so that restarting actually selects the reviewed ports.
+	var nextListeners *listenerSettings
+	unlockListeners := func() {}
+	if len(p.RestartRequired) > 0 {
+		g.consoleMu.Lock()
+		unlockListeners = sync.OnceFunc(g.consoleMu.Unlock)
+		defer unlockListeners()
+		saved, listenerErr := g.loadOperations()
+		if listenerErr == nil {
+			next := saved
+			if candidate.Local.Listen != g.Config.Listen {
+				next.Agent = candidate.Local.Listen
+			}
+			if candidate.Local.Admin != g.Config.Admin {
+				next.Admin = candidate.Local.Admin
+			}
+			if candidate.Local.Workers != g.Config.Workers {
+				next.AgentWorkers = candidate.Local.Workers
+			}
+			if next != saved {
+				listenerErr = checkListenerChange(g.ops.active, next)
+				if _, statErr := os.Stat(filepath.Join(g.consoleDir(), "listeners.json")); statErr == nil {
+					nextListeners = &next
+				}
+			}
+		}
+		if listenerErr != nil {
+			return p, rollback("监听配置无效", listenerErr)
+		}
+	}
 	if err = consoleAtomic(g.Config.Path, payload, info.Mode().Perm()); err != nil {
 		return p, rollback("源文件写入失败", err)
 	}
-	p, err = g.reloadLocked(ctx, g.Config.Path, expected)
+	if nextListeners != nil {
+		b, _ := json.Marshal(nextListeners)
+		if err = consoleAtomic(filepath.Join(g.consoleDir(), "listeners.json"), b, 0600); err != nil {
+			return p, rollback("监听设置写入失败", err)
+		}
+	}
+	unlockListeners()
+	if len(p.RestartRequired) == 0 {
+		p, err = g.reloadLocked(ctx, g.Config.Path, expected)
+	}
 	if err != nil {
 		return p, rollback("发布失败", err)
 	}

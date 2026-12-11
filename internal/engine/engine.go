@@ -849,3 +849,8 @@ func (e *Engine) Close() {
 		}
 	}
 }
+
+// EncodeOutput uses the same point format as locally collected items.
+func EncodeOutput(category, name string, kvs point.KVs, ts int64) (store.Output, error) {
+	return encode(category, name, kvs, ts)
+}

@@ -50,6 +50,19 @@ func TestConsoleAuthenticatedDraftPreviewPublicationAndRollback(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	g.mountConsole(mux)
+	for _, method := range []string{"GET", "HEAD"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(method, "/", nil))
+		if w.Code != http.StatusFound || w.Header().Get("Location") != "/console/#/dashboard" {
+			t.Fatalf("root %s returned %d %q", method, w.Code, w.Header().Get("Location"))
+		}
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/unknown", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown path returned %d", w.Code)
+	}
+
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)

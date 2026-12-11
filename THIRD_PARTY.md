@@ -7,3 +7,5 @@
 - The Linux executable uses shared libraries supplied by the target distribution. The runtime packages are listed in the [Linux deployment guide](docs-site/src/content/docs/deployment.md).
 
 Zabbix and Zabbix Agent refer to the upstream project and products.
+
+The offline template market embeds the YAML exports under the upstream Zabbix repository's `templates/` directory from master, release/7.0 and release/6.0. Each archive in `internal/market/bundles/` retains the directory paths and the upstream COPYING file. Its ZIP comment records the source branch and exact commit. The console uses the [yaml JavaScript parser](https://github.com/eemeli/yaml) under its [ISC license](web/LICENSE.yaml).

@@ -20,6 +20,7 @@ test('false zero and empty overrides survive form save while removed local field
 test('resource scopes round trip without putting item key parameters or credentials in navigation',()=>{
  const target={page:'items',host:'host / 你好?env=prod',template:''};
  assert.deepEqual(parseRoute(routeHash(target)),target);
+ for(const hash of ['', '#', '#/'])assert.deepEqual(parseRoute(hash),{page:'dashboard',host:'',template:''});
  assert.deepEqual(parseRoute('#/unknown?host=secret'),{page:'hosts',host:'',template:''});
  assert.equal(routeHash({page:'templates',host:'ignored'}),'#/templates');
  const template={page:'triggers',host:'',template:'T / 你好?scope=x'};
