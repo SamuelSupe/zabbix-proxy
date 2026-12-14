@@ -86,12 +86,22 @@ type Dataway struct {
 	Batch        int              `yaml:"batch" json:"batch"`
 }
 
-func (d Dataway) Validate() error {
-	if d.Prometheus.Enabled {
-		u, err := url.Parse(d.Prometheus.URL)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
-			return fmt.Errorf("请填写有效的 Prometheus Remote Write HTTP(S) 地址")
+func deliveryURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil
 		}
+	}
+	return u
+}
+
+func (d Dataway) Validate() error {
+	if d.Prometheus.Enabled && deliveryURL(d.Prometheus.URL) == nil {
+		return fmt.Errorf("请填写有效的 Prometheus Remote Write HTTP(S) 地址")
 	}
 	if d.ZabbixServer.Enabled {
 		host, port, err := net.SplitHostPort(d.ZabbixServer.Address)
@@ -103,8 +113,8 @@ func (d Dataway) Validate() error {
 	if d.Disabled {
 		return nil
 	}
-	u, err := url.Parse(d.URL)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	u := deliveryURL(d.URL)
+	if u == nil || u.ForceQuery {
 		return fmt.Errorf("dataway.url must be an http(s) base URL without credentials/query")
 	}
 	if strings.Contains(strings.TrimRight(u.Path, "/"), "/v1/write/") {

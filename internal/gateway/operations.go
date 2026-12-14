@@ -128,7 +128,7 @@ func (g *Gateway) operationsAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 400, err)
 			return
 		}
-		if err = next.validate(); err != nil {
+		if err = checkListenerChange(g.ops.active, next); err != nil {
 			consoleError(w, 400, err)
 			return
 		}
@@ -195,23 +195,33 @@ func (g *Gateway) reportMetrics(ctx context.Context) {
 	}
 }
 
-// Check new ports before stopping a working listener. Existing ports cannot
-// be rebound until shutdown; validate their configured addresses for overlap.
+// Probe changed addresses before persisting them and again before shutdown.
+// A wildcard may overlap our own socket. In that case only the interface
+// can be probed while the current listener is still running.
 func checkListenerChange(active, next listenerSettings) error {
 	if err := next.validate(); err != nil {
 		return err
 	}
-	ports := map[string]bool{}
-	for _, a := range []string{active.Agent, active.Admin, active.Stream} {
-		_, p, _ := net.SplitHostPort(a)
-		ports[p] = true
-	}
+addresses:
 	for _, a := range []string{next.Agent, next.Admin, next.Stream} {
-		_, p, _ := net.SplitHostPort(a)
-		if a == "" || ports[p] {
+		if a == "" {
 			continue
 		}
-		ln, err := net.Listen("tcp", a)
+		host, port, _ := net.SplitHostPort(a)
+		probe := a
+		for _, old := range []string{active.Agent, active.Admin, active.Stream} {
+			before, p, _ := net.SplitHostPort(old)
+			if p != port {
+				continue
+			}
+			if host == before || net.ParseIP(host).Equal(net.ParseIP(before)) {
+				continue addresses
+			}
+			if host == "" || before == "" || net.ParseIP(host).IsUnspecified() || net.ParseIP(before).IsUnspecified() {
+				probe = net.JoinHostPort(host, "0")
+			}
+		}
+		ln, err := net.Listen("tcp", probe)
 		if err != nil {
 			return err
 		}

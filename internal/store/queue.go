@@ -697,6 +697,11 @@ func (s *Store) BatchExcept(ctx context.Context, category string, limit int, res
 			if batch.NextAttempt.IsZero() || next.Before(batch.NextAttempt) {
 				batch.NextAttempt = next
 			}
+			// Remote Write receivers can reject older samples once a newer
+			// batch has arrived. Preserve the retry barrier across restarts.
+			if category == "prometheus" {
+				break
+			}
 			if v.Stream != "" {
 				if blocked == nil {
 					blocked = map[string]bool{}
@@ -1165,6 +1170,9 @@ func (s *Store) QueueOutputs(ctx context.Context, outputs []Output) error {
 		}
 		for _, out := range outputs {
 			if out.Category == "metric" {
+				if out.Raw != nil && targets.Disabled && !targets.Prometheus.Enabled && !targets.ZabbixServer.Enabled {
+					return fmt.Errorf("no enabled destination for HTTP Stream")
+				}
 				if targets.Prometheus.Enabled {
 					copies++
 				}

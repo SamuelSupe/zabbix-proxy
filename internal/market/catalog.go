@@ -174,7 +174,8 @@ func (c *Catalog) refresh(ctx context.Context, version, branch, previous string)
 		return nil, err
 	}
 	defer gz.Close()
-	tr := tar.NewReader(io.LimitReader(gz, 2<<30))
+	archive := &io.LimitedReader{R: gz, N: 2 << 30}
+	tr := tar.NewReader(archive)
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	metadata, _ := json.Marshal(Info{Branch: branch, Revision: commit.SHA})
@@ -203,6 +204,14 @@ func (c *Catalog) refresh(ctx context.Context, version, branch, previous string)
 		if _, e = io.Copy(dst, tr); e != nil {
 			return nil, e
 		}
+	}
+	// tar stops at its end markers. Read through the gzip trailer before
+	// replacing the last working snapshot, including on truncated downloads.
+	if _, err = io.Copy(io.Discard, archive); err != nil {
+		return nil, err
+	}
+	if archive.N == 0 {
+		return nil, errors.New("模板归档超出大小限制")
 	}
 	if err = zw.Close(); err != nil {
 		return nil, err

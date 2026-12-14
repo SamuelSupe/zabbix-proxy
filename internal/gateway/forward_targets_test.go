@@ -237,8 +237,14 @@ func TestIndependentTargetsApplyAndForward(t *testing.T) {
 	if err = g.applyTargets(ctx, pending, target, "", "", false); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.QueueOutputs(ctx, []store.Output{row, object}); err != nil {
-		t.Fatal(err)
+	// A Connector needs to retry while there is no destination for its data.
+	handler := g.streamHandler(listenerSettings{HTTPWorkers: 1, Token: "stream-test"})
+	request := httptest.NewRequest("POST", "/v1/history", strings.NewReader(numericRow))
+	request.Header.Set("Authorization", "Bearer stream-test")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != 503 || response.Header().Get("Retry-After") == "" || g.ops.accepted.Load() != 0 {
+		t.Fatalf("stream acknowledged an unroutable batch: HTTP %d", response.Code)
 	}
 	status, _ = s.Status(ctx)
 	if status["outbox"] != 2 {

@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+func TestDeliveryPortValidation(t *testing.T) {
+	for _, endpoint := range []string{"http://receiver:0", "http://[::1]:65536", "http://receiver:99999/write"} {
+		d := Dataway{URL: endpoint, Batch: 1}
+		if d.Validate() == nil {
+			t.Errorf("accepted invalid DataWay endpoint %s", endpoint)
+		}
+		d = Dataway{Disabled: true, Prometheus: PrometheusTarget{Enabled: true, URL: endpoint}}
+		if d.Validate() == nil {
+			t.Errorf("accepted invalid Remote Write endpoint %s", endpoint)
+		}
+	}
+	d := Dataway{URL: "https://receiver", Batch: 500, Prometheus: PrometheusTarget{Enabled: true, URL: "http://[::1]:65535/write"}}
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMergeKeepsUnspecifiedFieldsAndExplicitDisable(t *testing.T) {
 	off := false
 	base := &Config{Hosts: []Host{{Name: "h", Address: "old:10050", Items: []Item{{Key: "k", Mode: "passive", ValueType: "uint", Delay: "10s"}}}}}

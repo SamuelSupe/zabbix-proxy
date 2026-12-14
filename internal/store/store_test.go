@@ -209,6 +209,55 @@ func TestSnapshotIdentitySurvivesChange(t *testing.T) {
 	}
 }
 
+func TestRemoteWriteBackoffPreservesOrderAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	s, err := Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	cfg := config.Config{Dataway: config.Dataway{Prometheus: config.PrometheusTarget{Enabled: true}}}
+	snap, err := cfg.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Apply(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.QueueOutputs(ctx, []Output{{Category: "metric", Payload: []byte("old")}, {Category: "metric", Payload: []byte("new")}}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Batch(ctx, "prometheus", 1)
+	if err != nil || len(first.IDs) != 1 {
+		t.Fatal(first, err)
+	}
+	if err = s.Retry(ctx, first.IDs, time.Minute, "retry later"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	reopened, err := Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = reopened
+	pending, err := s.Batch(ctx, "prometheus", 10)
+	if err != nil || len(pending.IDs) != 0 || pending.NextAttempt.IsZero() {
+		t.Fatal("remote write skipped an older sample in backoff", pending, err)
+	}
+	other, err := s.Batch(ctx, "metric", 10)
+	if err != nil || string(other.Payload) != "oldnew" {
+		t.Fatal("independent DataWay delivery was blocked", other, err)
+	}
+	if err = s.ResetDeliveryBackoff(ctx, "prometheus"); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := s.Batch(ctx, "prometheus", 10)
+	if err != nil || string(ready.Payload) != "oldnew" {
+		t.Fatal(ready, err)
+	}
+}
+
 func TestFailedProblemBlocksItsRecoveryOnly(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state")

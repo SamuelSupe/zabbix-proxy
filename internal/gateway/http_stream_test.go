@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -145,10 +146,32 @@ func TestListenerSettingsPersistence(t *testing.T) {
 		}
 	}
 	update("0.0.0.0:10052", 400)
-	update("127.0.0.1:10053", 200)
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	stream := occupied.Addr().String()
+	update(stream, 400)
+	if saved, err := g.loadOperations(); err != nil || saved != opts || g.ops.report.Load() {
+		t.Fatal("rejected settings changed startup or reporting state", err)
+	}
+	occupied.Close()
+	update(stream, 200)
 	saved, err := g.loadOperations()
-	if err != nil || saved.Token == "" || saved.Stream != "127.0.0.1:10053" || saved.HTTPWorkers != 8 || !g.ops.report.Load() {
+	if err != nil || saved.Token == "" || saved.Stream != stream || saved.HTTPWorkers != 8 || !g.ops.report.Load() {
 		t.Fatal("settings were not persisted", err)
+	}
+	active := saved
+	_, port, _ := net.SplitHostPort(stream)
+	active.Stream = "127.0.0.2:" + port
+	conflict, err := net.Listen("tcp", stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conflict.Close()
+	if err := checkListenerChange(active, saved); err == nil {
+		t.Fatal("a port on a different IP was assumed to be owned by the proxy")
 	}
 }
 

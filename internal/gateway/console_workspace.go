@@ -501,8 +501,8 @@ func (g *Gateway) publishWithRestart(ctx context.Context, d consoleDraft, expect
 			if candidate.Local.Workers != g.Config.Workers {
 				next.AgentWorkers = candidate.Local.Workers
 			}
-			if next != saved {
-				listenerErr = checkListenerChange(g.ops.active, next)
+			listenerErr = checkListenerChange(g.ops.active, next)
+			if listenerErr == nil && next != saved {
 				if _, statErr := os.Stat(filepath.Join(g.consoleDir(), "listeners.json")); statErr == nil {
 					nextListeners = &next
 				}

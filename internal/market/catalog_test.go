@@ -40,7 +40,8 @@ func TestRefreshKeepsCompleteOfflineSnapshot(t *testing.T) {
 		if r.URL.Host == "api.github.com" {
 			body = strings.NewReader(`{"sha":"` + revision + `"}`)
 		} else if broken {
-			body = strings.NewReader("incomplete gzip")
+			// A complete tar can arrive before a truncated gzip trailer.
+			body = bytes.NewReader(archive.Bytes()[:archive.Len()-4])
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
 	})
