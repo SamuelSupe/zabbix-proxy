@@ -104,7 +104,7 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 	pending := len(s.data.Inbox) + len(s.data.Outbox)
 	nextInput := s.data.NextInput
 	if group != nil {
-		pending += len(group.tx.Inputs)
+		pending += len(group.tx.Inputs) + len(group.tx.Outputs)
 		nextInput += int64(len(group.tx.Inputs))
 	}
 	var received receiptIDs
@@ -146,12 +146,29 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 				continue
 			}
 		}
-		if pending >= s.MaxPending {
+		rawKey := h.numericKeys[v.ItemID]
+		forwardRaw := s.activeSnapshot != nil && s.activeSnapshot.Dataway != nil && s.activeSnapshot.Dataway.ZabbixServer.Enabled &&
+			rawKey != "" && v.Value != nil && v.State == 0
+		copies := 1
+		if forwardRaw {
+			copies++
+		}
+		if copies > s.MaxPending-pending {
 			return 0, 0, ErrFull
 		}
 		if deduplicate {
 			t.Receipt.IDs = append(t.Receipt.IDs, v.ID)
 			seen[v.ID] = true
+		}
+		if forwardRaw {
+			if v.Key != "" && h.keys[v.Key] == v.ItemID {
+				rawKey = v.Key
+			}
+			out, err := rawSenderRow(wire.SenderValue{Host: host, Key: rawKey, Value: *v.Value, Clock: v.Clock, NS: v.NS})
+			if err != nil {
+				return 0, 0, err
+			}
+			t.Outputs = append(t.Outputs, out)
 		}
 		t.Inputs = append(t.Inputs, Input{ID: nextInput + int64(len(t.Inputs)) + 1, Revision: admitted.revision, Host: host, ItemID: v.ItemID, Value: v})
 		if v.LastLogSize != nil || v.Mtime != nil {
@@ -174,7 +191,7 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 			t.Cursors[v.ItemID] = c
 		}
 		accepted++
-		pending++
+		pending += copies
 	}
 	if receipt != "" && failed != 0 {
 		return 0, len(values), nil
@@ -932,6 +949,7 @@ func (s *Store) Heartbeat(ctx context.Context, host string, frequency int) error
 	_, _, err := s.enqueueAgentAdmission(request)
 	return err
 }
+
 var outputCategoryStatusKeys = [len(outputCategories)]struct {
 	category, outbox, failed, walSeq string
 }{
@@ -939,6 +957,8 @@ var outputCategoryStatusKeys = [len(outputCategories)]struct {
 	{"logging", "outbox_logging", "failed_logging", "wal_logging_sequence"},
 	{"keyevent", "outbox_keyevent", "failed_keyevent", "wal_keyevent_sequence"},
 	{"object", "outbox_object", "failed_object", "wal_object_sequence"},
+	{"prometheus", "outbox_prometheus", "failed_prometheus", "wal_prometheus_sequence"},
+	{"zabbix_server", "outbox_zabbix_server", "failed_zabbix_server", "wal_zabbix_server_sequence"},
 }
 
 func (s *Store) Status(ctx context.Context) (map[string]int64, error) {
@@ -1091,4 +1111,110 @@ func (s *Store) TriggerRetired(ctx context.Context, in *Input, host, id string) 
 		return false, err
 	}
 	return s.retiredInput(in, host+":"+id)
+}
+
+func rawSenderRow(value wire.SenderValue) (queuedOutput, error) {
+	data, err := json.Marshal(value)
+	return queuedOutput{Output: Output{Category: "zabbix_server", Payload: data}}, err
+}
+
+var ErrMissingStreamKey = errors.New("original HTTP Stream item key unavailable")
+
+// ResolveStreamKeys looks up unbound Stream records again during delivery or replay.
+func (s *Store) ResolveStreamKeys(ctx context.Context, values []wire.SenderValue) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readyRead(ctx); err != nil {
+		return err
+	}
+	view, err := s.admissionReadOnly(ctx, 0)
+	if err != nil {
+		return err
+	}
+	for i := range values {
+		v := &values[i]
+		if v.Key != "" {
+			continue
+		}
+		if h := view.hosts[v.Host]; h != nil {
+			v.Key = h.streamKeys[v.SourceItemID]
+		}
+		if v.Key == "" {
+			return fmt.Errorf("%w for host %q itemid %d; sync source items and replay", ErrMissingStreamKey, v.Host, v.SourceItemID)
+		}
+		v.SourceItemID = 0
+	}
+	return nil
+}
+
+// QueueOutputs acknowledges an external batch only after the entire batch is durable.
+func (s *Store) QueueOutputs(ctx context.Context, outputs []Output) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	if len(outputs) == 0 {
+		return nil
+	}
+	copies := len(outputs)
+	if snap := s.activeSnapshot; snap != nil && snap.Dataway != nil {
+		targets := snap.Dataway
+		if targets.Disabled {
+			copies = 0
+		}
+		for _, out := range outputs {
+			if out.Category == "metric" {
+				if targets.Prometheus.Enabled {
+					copies++
+				}
+				if targets.ZabbixServer.Enabled && out.Raw != nil {
+					copies++
+				}
+			}
+		}
+	}
+	if copies > s.MaxPending-len(s.data.Inbox)-len(s.data.Outbox) {
+		return ErrFull
+	}
+	rows := make([]queuedOutput, 0, len(outputs))
+	var lookup *admissionVersion
+	var targets *config.Dataway
+	if s.activeSnapshot != nil {
+		targets = s.activeSnapshot.Dataway
+	}
+	for _, out := range outputs {
+		raw := out.Raw
+		out.Raw = nil
+		if raw != nil && len(out.Payload) == 0 && (targets == nil || !targets.Disabled || targets.Prometheus.Enabled) {
+			return fmt.Errorf("mapped destination enabled during HTTP Stream request; retry batch")
+		}
+		rows = append(rows, queuedOutput{Output: out})
+		if raw == nil || targets == nil || !targets.ZabbixServer.Enabled {
+			continue
+		}
+		v := *raw
+		if v.Key == "" {
+			if lookup == nil {
+				var err error
+				lookup, err = s.admission(0)
+				if err != nil {
+					return err
+				}
+			}
+			if h := lookup.hosts[v.Host]; h != nil {
+				v.Key = h.streamKeys[v.SourceItemID]
+			}
+		}
+		if v.Key != "" {
+			v.SourceItemID = 0
+		}
+		original, err := rawSenderRow(v)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, original)
+	}
+	s.assignOutputIDs(rows)
+	return s.append(ctx, transaction{Outputs: rows})
 }

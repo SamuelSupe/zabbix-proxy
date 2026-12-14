@@ -98,7 +98,7 @@ func TestSynchronousWALRecoversLostReplicaReplyAndPromotesColdSeed(t *testing.T)
 		t.Fatal(err)
 	}
 	st, err := a.Status(ctx)
-	if err != nil || st["inbox"] != 1 || st["outbox"] != 4 {
+	if err != nil || st["inbox"] != 1 || st["outbox"] != int64(len(outputs)) {
 		t.Fatal(st, err)
 	}
 	in, err = a.Next(ctx)

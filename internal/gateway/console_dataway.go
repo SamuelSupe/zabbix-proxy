@@ -1,10 +1,13 @@
 package gateway
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 
 	"zabbix-proxy/internal/assessment"
 	"zabbix-proxy/internal/config"
@@ -61,6 +64,9 @@ func (g *Gateway) consoleDestination(c config.Dataway, token string) (config.Dat
 	if err := c.Validate(); err != nil {
 		return c, "", err
 	}
+	if c.Disabled && token == "" {
+		return c, "", nil
+	}
 	var err error
 	if token != "" {
 		token, err = dataway.ValidateToken(token)
@@ -77,18 +83,113 @@ func (g *Gateway) consoleDestination(c config.Dataway, token string) (config.Dat
 }
 
 func (g *Gateway) saveConsoleDataway(draft consoleDraft, c config.Dataway, token string) error {
-	resolved, value, err := g.consoleDestination(c, token)
+	// The legacy endpoint only edits Dataway. Older consoles omit the other targets.
+	encoded, err := yaml.Marshal(draft.Document["dataway"])
+	if err != nil {
+		return err
+	}
+	var previous config.Dataway
+	if err = yaml.Unmarshal(encoded, &previous); err != nil {
+		return err
+	}
+	c.Disabled, c.Prometheus, c.ZabbixServer = previous.Disabled, previous.Prometheus, previous.ZabbixServer
+	if err := g.setTargets(draft, c, token, ""); err != nil {
+		return err
+	}
+	return g.saveConsoleDraft(draft)
+}
+
+func (g *Gateway) writeTargetToken(kind, url, token string) (string, error) {
+	value, err := dataway.ValidateToken(token)
+	if err != nil {
+		return "", err
+	}
+	path := ".console-secrets/" + kind + "-" + assessment.Hash(normalizeConsoleURL(url)) + "-" + rand.Text() + ".token"
+	return path, consoleAtomic(filepath.Join(filepath.Dir(g.Config.Path), path), []byte(value), 0600)
+}
+
+func (g *Gateway) setTargets(draft consoleDraft, c config.Dataway, token, promToken string) error {
+	resolved, _, err := g.consoleDestination(c, token)
 	if err != nil {
 		return err
 	}
 	if token != "" {
-		// New credentials get their own file so saving a draft cannot rotate the
-		// active token, and release rollback can still refer to the previous file.
-		resolved.TokenFile = ".console-secrets/dataway-" + assessment.Hash(resolved.URL) + "-" + rand.Text() + ".token"
-		if err = consoleAtomic(filepath.Join(filepath.Dir(g.Config.Path), resolved.TokenFile), []byte(value), 0600); err != nil {
-			return fmt.Errorf("无法保存 DataWay Token 文件: %w", err)
+		resolved.TokenFile, err = g.writeTargetToken("dataway", resolved.URL, token)
+		if err != nil {
+			return err
 		}
 	}
-	draft.Document["dataway"] = map[string]any{"url": resolved.URL, "token_file": resolved.TokenFile, "batch": resolved.Batch}
-	return g.saveConsoleDraft(draft)
+	if promToken != "" {
+		resolved.Prometheus.TokenFile, err = g.writeTargetToken("prometheus", resolved.Prometheus.URL, promToken)
+		if err != nil {
+			return err
+		}
+	}
+	b, err := yaml.Marshal(resolved)
+	if err != nil {
+		return err
+	}
+	var value map[string]any
+	if err = yaml.Unmarshal(b, &value); err != nil {
+		return err
+	}
+	draft.Document["dataway"] = value
+	return nil
+}
+
+// Publish only the destination section. Keep unrelated console draft edits staged.
+func (g *Gateway) applyTargets(ctx context.Context, draft consoleDraft, c config.Dataway, token, promToken string, confirm bool) error {
+	if draft.Conflict {
+		return fmt.Errorf("配置文件已更新，请先合并草稿")
+	}
+	source, err := config.ReadSourceFile(g.Config.Path)
+	if err != nil {
+		return err
+	}
+	next := consoleDraft{BaseDigest: assessment.Hash(string(source))}
+	if next.BaseDigest != draft.BaseDigest {
+		return fmt.Errorf("配置已变化，请刷新")
+	}
+	if err = yaml.Unmarshal(source, &next.Document); err != nil {
+		return err
+	}
+	if err = g.setTargets(next, c, token, promToken); err != nil {
+		return err
+	}
+	preview, _, err := g.consolePreview(ctx, next)
+	if err != nil {
+		return err
+	}
+	if !preview.NoChanges {
+		if _, err = g.publishConsole(ctx, next, preview.PlanHash, confirm); err != nil {
+			return err
+		}
+	}
+	g.consoleMu.Lock()
+	defer g.consoleMu.Unlock()
+	pending, err := g.consoleDraft()
+	if err != nil {
+		return err
+	}
+	if !pending.Saved || pending.BaseDigest != draft.BaseDigest {
+		return nil
+	}
+	// Leave concurrent edits to the same section intact for explicit reconciliation.
+	if assessment.Hash(pending.Document["dataway"]) != assessment.Hash(draft.Document["dataway"]) {
+		return nil
+	}
+	source, err = config.ReadSourceFile(g.Config.Path)
+	if err != nil {
+		return err
+	}
+	var active map[string]any
+	if err = yaml.Unmarshal(source, &active); err != nil {
+		return err
+	}
+	if assessment.Hash(active) != assessment.Hash(next.Document) {
+		return nil
+	}
+	pending.Document["dataway"] = active["dataway"]
+	pending.BaseDigest = assessment.Hash(string(source))
+	return g.saveConsoleDraft(pending)
 }

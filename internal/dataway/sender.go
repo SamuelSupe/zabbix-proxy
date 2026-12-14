@@ -22,10 +22,39 @@ import (
 	"zabbix-proxy/internal/store"
 )
 
+// TargetCounters counts acknowledged points and failed delivery attempts across
+// all workers for one destination, including its retries.
+type TargetCounters struct {
+	Forwarded, Errors atomic.Int64
+}
+
 type Sender struct {
+	datawayStats, prometheusStats, zabbixStats                     TargetCounters
+	Forwarded, DeliveryErrors, AuthErrors, Throttled, ServerErrors atomic.Int64
+	DeliveryRequests, DeliveryMicros, LastDelivery                 atomic.Int64
+
 	Store  *store.Store
 	Client *http.Client
 	target atomic.Pointer[destination]
+}
+
+func (s *Sender) targetCounters(category string) *TargetCounters {
+	switch category {
+	case "prometheus":
+		return &s.prometheusStats
+	case "zabbix_server":
+		return &s.zabbixStats
+	default:
+		return &s.datawayStats
+	}
+}
+
+func (s *Sender) AddTargetMetrics(m map[string]int64) {
+	for _, name := range []string{"dataway", "prometheus", "zabbix_server"} {
+		c := s.targetCounters(name)
+		m[name+"_forwarded_points_total"] = c.Forwarded.Load()
+		m[name+"_delivery_errors_total"] = c.Errors.Load()
+	}
 }
 
 type destination struct {
@@ -125,6 +154,7 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			runErr = nil
 		}
 	}()
+	counters := s.targetCounters(category)
 	current := s.target.Load()
 	maxBatch, limit := current.Batch, current.Batch
 	successes, rejections := 0, 0
@@ -139,6 +169,21 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			current = next
 			maxBatch, limit = current.Batch, current.Batch
 			successes, rejections = 0, 0
+		}
+		enabled := !current.Disabled
+		switch category {
+		case "prometheus":
+			enabled = current.Prometheus.Enabled
+		case "zabbix_server":
+			enabled = current.ZabbixServer.Enabled
+		}
+		if !enabled {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-current.changed:
+				continue
+			}
 		}
 		ready := s.Store.DeliveryChanged(category)
 		requested := limit
@@ -181,7 +226,7 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 		batch.Payload = nil
 		// Keyevents keep a single request in flight so problem/recovery streams
 		// retain their delivery order. Bulk categories pipeline disjoint batches.
-		if category != "keyevent" && !probe && full && limit > 1 {
+		if category != "keyevent" && category != "prometheus" && category != "zabbix_server" && !probe && full && limit > 1 {
 			next, err := s.Store.BatchExcept(ctx, category, limit, batch.IDs)
 			if err != nil && !store.IsTransientReadError(err) {
 				return err
@@ -210,6 +255,11 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			ackErr = s.Store.Delivered(ackCtx, ackIDs)
 			cancel()
+			if ackErr == nil {
+				s.Forwarded.Add(int64(len(ackIDs)))
+				counters.Forwarded.Add(int64(len(ackIDs)))
+				s.LastDelivery.Store(time.Now().Unix())
+			}
 			if ackErr != nil {
 				return ackErr
 			}
@@ -233,8 +283,18 @@ func (s *Sender) Run(ctx context.Context, category string) (runErr error) {
 			if code == http.StatusUnauthorized || code == http.StatusForbidden {
 				current.invalidateToken()
 			}
+			s.DeliveryErrors.Add(1)
+			counters.Errors.Add(1)
+			switch {
+			case code == 401 || code == 403:
+				s.AuthErrors.Add(1)
+			case code == 429:
+				s.Throttled.Add(1)
+			case code >= 500:
+				s.ServerErrors.Add(1)
+			}
 			reason := err.Error()
-			slog.Warn("DataWay delivery deferred", "category", category, "status", code, "error", reason)
+			slog.Warn("destination delivery deferred", "category", category, "status", code, "error", reason)
 			if code == 400 || code == 413 || code == 422 {
 				rejected = rejected || code == 400 || code == 422 || code == 413 && len(batch.IDs) == 1
 				if len(batch.IDs) > 1 {
@@ -324,6 +384,15 @@ type deliveryResponse struct {
 }
 
 func (s *Sender) deliverBatches(ctx context.Context, target *destination, category string, batches []store.Batch) []deliveryResponse {
+	if category == "prometheus" || category == "zabbix_server" {
+		batch := batches[0]
+		started := time.Now()
+		s.DeliveryRequests.Add(1)
+		code, retry, err := s.sendMetrics(ctx, target.Dataway, category, batch.Payload)
+		s.DeliveryMicros.Add(time.Since(started).Microseconds())
+		batch.Payload = nil
+		return []deliveryResponse{{batch: batch, status: code, retry: retry, err: err}}
+	}
 	token, tokenErr := target.readToken()
 	send := func(batch *store.Batch) deliveryResponse {
 		var body []byte
@@ -334,7 +403,10 @@ func (s *Sender) deliverBatches(ctx context.Context, target *destination, catego
 		batch.Payload = nil
 		response := deliveryResponse{batch: *batch, err: err}
 		if err == nil {
+			started := time.Now()
+			s.DeliveryRequests.Add(1)
 			response.status, response.retry, response.err = s.sendCompressed(ctx, target.Dataway, token, category, body)
+			s.DeliveryMicros.Add(time.Since(started).Microseconds())
 		}
 		return response
 	}

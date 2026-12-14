@@ -8,15 +8,17 @@ import (
 )
 
 type admissionHost struct {
-	agent      config.Host
-	agentEpoch map[string]int64
-	agentKeys  map[string]string
-	snmp       map[int64]config.SNMPInterface
-	snmpEpoch  map[string]int64
-	snmpKeys   map[string]string
-	passive    map[int64]config.AgentInterface
-	items      map[int64]string
-	keys       map[string]int64
+	numericKeys map[int64]string
+	streamKeys  map[uint64]string
+	agent       config.Host
+	agentEpoch  map[string]int64
+	agentKeys   map[string]string
+	snmp        map[int64]config.SNMPInterface
+	snmpEpoch   map[string]int64
+	snmpKeys    map[string]string
+	passive     map[int64]config.AgentInterface
+	items       map[int64]string
+	keys        map[string]int64
 }
 type admissionVersion struct {
 	snmpAvailability config.AgentAvailability
@@ -89,9 +91,23 @@ func (s *Store) admissionWithMode(ctx context.Context, revision int64, holdWrite
 			continue
 		}
 		host := admissionHost{snmp: map[int64]config.SNMPInterface{}, snmpEpoch: map[string]int64{}, snmpKeys: map[string]string{}, agent: h, agentEpoch: map[string]int64{}, agentKeys: map[string]string{}, passive: map[int64]config.AgentInterface{}, items: map[int64]string{}, keys: map[string]int64{}}
+		host.numericKeys = make(map[int64]string)
 		for _, it := range h.Items {
+			key := it.OriginalKey
+			if key == "" {
+				key = it.Key
+			}
+			if id := config.StreamItemID(it); id != 0 {
+				if host.streamKeys == nil {
+					host.streamKeys = make(map[uint64]string)
+				}
+				host.streamKeys[id] = key
+			}
 			if !config.Active(it.Enabled) {
 				continue
+			}
+			if (it.ValueType == "uint" || it.ValueType == "float") && it.Discovery == nil && !it.HostObjectItem {
+				host.numericKeys[it.ID] = key
 			}
 			host.items[it.ID] = it.Mode
 			if it.Mode == "passive" {

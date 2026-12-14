@@ -189,6 +189,11 @@ func (r *previewRedactor) review(p *Preview) {
 		v := *p.DatawayChange
 		v.Before.URL, v.Before.TokenFile = r.scrub(v.Before.URL), r.scrub(v.Before.TokenFile)
 		v.After.URL, v.After.TokenFile = r.scrub(v.After.URL), r.scrub(v.After.TokenFile)
+		for _, dst := range []*config.Dataway{&v.Before, &v.After} {
+			dst.Prometheus.URL = r.scrub(dst.Prometheus.URL)
+			dst.Prometheus.TokenFile = r.scrub(dst.Prometheus.TokenFile)
+			dst.ZabbixServer.Address = r.scrub(dst.ZabbixServer.Address)
+		}
 		p.DatawayChange = &v
 	}
 	p.Error = r.scrub(p.Error)

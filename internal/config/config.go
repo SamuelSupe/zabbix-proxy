@@ -67,13 +67,42 @@ type TLS struct {
 	Cert string `yaml:"cert" json:"cert"`
 	Key  string `yaml:"key" json:"key"`
 }
-type Dataway struct {
+type PrometheusTarget struct {
+	Enabled   bool   `yaml:"enabled" json:"enabled"`
 	URL       string `yaml:"url" json:"url"`
-	TokenFile string `yaml:"token_file" json:"token_file"`
-	Batch     int    `yaml:"batch" json:"batch"`
+	TokenFile string `yaml:"token_file,omitempty" json:"token_file,omitempty"`
+}
+type ZabbixTarget struct {
+	Enabled bool   `yaml:"enabled" json:"enabled"`
+	Address string `yaml:"address" json:"address"`
+}
+
+type Dataway struct {
+	Disabled     bool             `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	Prometheus   PrometheusTarget `yaml:"prometheus,omitempty" json:"prometheus,omitzero"`
+	ZabbixServer ZabbixTarget     `yaml:"zabbix_server,omitempty" json:"zabbix_server,omitzero"`
+	URL          string           `yaml:"url" json:"url"`
+	TokenFile    string           `yaml:"token_file" json:"token_file"`
+	Batch        int              `yaml:"batch" json:"batch"`
 }
 
 func (d Dataway) Validate() error {
+	if d.Prometheus.Enabled {
+		u, err := url.Parse(d.Prometheus.URL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+			return fmt.Errorf("请填写有效的 Prometheus Remote Write HTTP(S) 地址")
+		}
+	}
+	if d.ZabbixServer.Enabled {
+		host, port, err := net.SplitHostPort(d.ZabbixServer.Address)
+		n, e := strconv.Atoi(port)
+		if err != nil || host == "" || e != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("请填写有效的 Zabbix Server 主机和端口")
+		}
+	}
+	if d.Disabled {
+		return nil
+	}
 	u, err := url.Parse(d.URL)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("dataway.url must be an http(s) base URL without credentials/query")
@@ -374,7 +403,7 @@ func ReadReview(path string) (*Config, error) {
 	if c.MaxPending < 1 || c.MaxFrame < 1024 || c.MaxFrame > 128<<20 || c.Workers < 1 || c.Workers > 1024 || c.Dataway.Batch < 1 {
 		return nil, fmt.Errorf("invalid resource limits")
 	}
-	for _, p := range []*string{&c.StateDir, &c.TLS.CA, &c.TLS.CRL, &c.TLS.Cert, &c.TLS.Key, &c.Dataway.TokenFile, &c.Console.TokenFile} {
+	for _, p := range []*string{&c.StateDir, &c.TLS.CA, &c.TLS.CRL, &c.TLS.Cert, &c.TLS.Key, &c.Dataway.TokenFile, &c.Dataway.Prometheus.TokenFile, &c.Console.TokenFile} {
 		resolve(c.Base, p)
 	}
 	resolve(c.Base, &c.SNMPTraps.File)

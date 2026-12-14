@@ -28,6 +28,7 @@ func (g *Gateway) mountConsole(mux *http.ServeMux) {
 	if !g.Config.Console.Enabled {
 		return
 	}
+	mux.Handle("GET /{$}", http.RedirectHandler("/console/#/dashboard", http.StatusFound))
 	api := http.HandlerFunc(g.consoleAPI)
 	static := http.StripPrefix("/console/", webui.Handler())
 	mux.Handle("/console/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,78 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		consoleJSON(w, 200, map[string]bool{"authenticated": false})
 		return
 	}
+	if r.Method == "GET" {
+		switch r.URL.Path {
+		case "/console/api/dashboard":
+			g.history.RLock()
+			samples := append([]dashboardSample{}, g.history.samples...)
+			g.history.RUnlock()
+			consoleJSON(w, 200, samples)
+			return
+		case "/console/api/market", "/console/api/market-file":
+			if g.catalog == nil {
+				consoleError(w, 503, fmt.Errorf("模板目录尚未加载"))
+				return
+			}
+			if r.URL.Path == "/console/api/market" {
+				consoleJSON(w, 200, g.catalog.List())
+				return
+			}
+			b, err := g.catalog.Read(r.URL.Query().Get("version"), r.URL.Query().Get("path"))
+			if err != nil {
+				consoleError(w, 404, fmt.Errorf("模板不可用"))
+				return
+			}
+			consoleJSON(w, 200, map[string]string{"content": string(b)})
+			return
+		}
+	}
+	if r.Method == "POST" && r.URL.Path == "/console/api/restart-listeners" {
+		g.consoleMu.Lock()
+		defer g.consoleMu.Unlock()
+		saved, err := g.loadOperations()
+		if err != nil || g.restart == nil {
+			consoleError(w, 409, fmt.Errorf("当前实例不能重启监听"))
+			return
+		}
+		active := g.ops.active
+		active.Report = saved.Report
+		active.ReportLogs = saved.ReportLogs
+		if active == saved {
+			consoleError(w, 409, fmt.Errorf("没有待应用的监听更改"))
+			return
+		}
+		if err = checkListenerChange(active, saved); err != nil {
+			consoleError(w, 422, err)
+			return
+		}
+		consoleJSON(w, 202, map[string]bool{"restarting": true})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case g.restart <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if r.URL.Path == "/console/api/listeners" {
+		g.operationsAPI(w, r)
+		return
+	}
+	if r.URL.Path == "/console/api/upload-logs" && r.Method == "POST" {
+		if !g.ops.standalone {
+			consoleError(w, 400, fmt.Errorf("当前仅支持独立 Proxy 的进程日志"))
+			return
+		}
+		n, err := g.uploadLogs(ctx)
+		if err != nil {
+			consoleError(w, 503, err)
+			return
+		}
+		consoleJSON(w, 200, map[string]int{"queued": n})
+		return
+	}
 	if r.URL.Path == "/console/api/status" && r.Method == "GET" {
 		status, err := g.Store.Status(ctx)
 		if err != nil {
@@ -90,18 +163,20 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		Expected       string              `json:"expected"`
 		PlanHash       string              `json:"plan_hash"`
 		Document       map[string]any      `json:"document"`
+		PromToken      string              `json:"prometheus_token"`
 		Content        string              `json:"content"`
 		Release        string              `json:"release"`
 		Host           string              `json:"host"`
 		Item           config.Item         `json:"item"`
 		Samples        []engine.TestSample `json:"samples"`
 		Dataway        *config.Dataway     `json:"dataway"`
+		Restart        bool                `json:"restart"`
 		ConfirmDataway bool                `json:"confirm_dataway"`
 	}
 	releases := r.Method == http.MethodGet && r.URL.Path == "/console/api/releases"
 	workspace := r.Method == http.MethodGet && r.URL.Path == "/console/api/workspace"
 	if !releases && !workspace {
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&request); err != nil {
 			consoleError(w, 400, fmt.Errorf("invalid console request: %w", err))
@@ -198,6 +273,18 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		consoleJSON(w, 200, preview)
 		return
+	case "PUT /console/api/targets":
+		if request.Dataway == nil {
+			consoleError(w, 400, fmt.Errorf("转发目标配置不能为空"))
+			return
+		}
+		unlock()
+		if err = g.applyTargets(ctx, draft, *request.Dataway, request.Content, request.PromToken, request.ConfirmDataway); err != nil {
+			consoleError(w, 409, err)
+			return
+		}
+		consoleJSON(w, 200, map[string]bool{"applied": true})
+		return
 	case "PUT /console/api/dataway":
 		if request.Dataway == nil {
 			consoleError(w, 400, fmt.Errorf("dataway configuration is required"))
@@ -209,6 +296,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 400, fmt.Errorf("dataway configuration is required"))
 			return
 		}
+		request.Dataway.Disabled = false
 		c, token, testErr := g.consoleDestination(*request.Dataway, request.Content)
 		if testErr != nil {
 			consoleError(w, 422, testErr)
@@ -254,12 +342,21 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	case "POST /console/api/publish":
 		unlock()
-		p, publishErr := g.publishConsole(ctx, draft, request.PlanHash, request.ConfirmDataway)
+		p, publishErr := g.publishWithRestart(ctx, draft, request.PlanHash, request.ConfirmDataway, request.Restart)
 		if publishErr != nil {
 			consoleJSON(w, 409, map[string]any{"error": publishErr.Error(), "preview": p})
 			return
 		}
 		consoleJSON(w, 200, p)
+		if request.Restart && len(p.RestartRequired) > 0 {
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case g.restart <- struct{}{}:
+			default:
+			}
+		}
 		return
 	case "POST /console/api/restore":
 		if !releaseID.MatchString(request.Release) {

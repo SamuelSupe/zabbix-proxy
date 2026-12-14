@@ -379,6 +379,7 @@ func collectConfigSecrets(c *config.Config, includeFiles bool) []string {
 		walkSecretHost(config.Host{Macros: t.Macros, Items: t.Items}, addMacros, addValue, addFile)
 	}
 	addFile(c.Dataway.TokenFile)
+	addFile(c.Dataway.Prometheus.TokenFile)
 	addFile(c.Console.TokenFile)
 	if c.API != nil {
 		addFile(c.API.TokenFile)

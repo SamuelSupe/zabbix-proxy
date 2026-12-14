@@ -164,6 +164,18 @@ type Request struct {
 	Heartbeat int     `json:"heartbeat_freq"`
 	Data      []Value `json:"data"`
 }
+
+// SenderValue is a single source observation before proxy preprocessing.
+type SenderValue struct {
+	Host  string `json:"host"`
+	Key   string `json:"key"`
+	Value string `json:"value"`
+	Clock int64  `json:"clock"`
+	NS    int64  `json:"ns"`
+	// SourceItemID is retained locally for keyless HTTP Stream records only.
+	SourceItemID uint64 `json:"source_itemid,omitempty"`
+}
+
 type Value struct {
 	ID          uint64  `json:"id"`
 	ItemID      int64   `json:"itemid"`

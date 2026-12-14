@@ -26,9 +26,16 @@ var version = "dev"
 var revision = "unknown"
 
 func main() {
-	if e := run(); e != nil {
-		slog.Error("zabbix-proxy", "error", e)
-		os.Exit(1)
+	for {
+		e := run()
+		if errors.Is(e, gateway.ErrConsoleRestart) {
+			continue
+		}
+		if e != nil {
+			slog.Error("zabbix-proxy", "error", e)
+			os.Exit(1)
+		}
+		return
 	}
 }
 func run() error {
@@ -36,6 +43,9 @@ func run() error {
 		return fmt.Errorf("usage: zabbix-proxy version, zabbix-proxy encrypt-state -state-dir path, or zabbix-proxy run|run-cluster|check-config|inspect-config|compatibility-report|preview-config|reload-config|status|replay-failed|problems|close-problem|set-discovered-state -config path")
 	}
 	command := os.Args[1]
+	if command == "run" {
+		gateway.CaptureProcessLogs()
+	}
 	if command == "version" {
 		fmt.Printf("zabbix-proxy %s %s/%s %s\n", version, runtime.GOOS, runtime.GOARCH, revision)
 		return nil
