@@ -16,7 +16,8 @@ description: YAML の起動時設定、収集オブジェクト、設定元の�
 | `max_frame` | 既定は 16 MiB。バイト単位で 1024～134217728。 |
 | `max_pending` | 既定は 1000000 件。 |
 | `reload_mode` | `auto` または `manual`。既定は `auto`。 |
-| `dataway` | ベース `url`、`token_file`、バッチ `batch`（既定は 500）。 |
+| `dataway` | ベース `url`、`token_file`、`batch`（既定 500）。`disabled: true` は DataWay のみ停止します。 |
+| `dataway.prometheus` / `dataway.zabbix_server` | 追加の[転送先](../dataway/)。既定では無効です。 |
 | `tls` / `console` / `snmp_traps` | グローバル TLS ファイル、コンソール、Trap 入力。起動時設定の変更には再起動が必要です。 |
 
 ## 収集と計算

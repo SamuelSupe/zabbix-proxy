@@ -5,6 +5,8 @@ description: Migrate exports or a live source and verify collection, preprocessi
 
 Start with a small set of representative hosts alongside the existing system. Import Zabbix YAML, JSON, or XML exports, or [synchronize selected hosts from Zabbix Server](../server-sync/).
 
+The console’s **Template market** searches bundled snapshots of Zabbix 6.0, 7.0, and the upstream main branch. The 5.x option is a Linux compatibility template. Preview the form and YAML before importing. With the console enabled, the gateway starts checking GitHub about 10 seconds after startup and checks daily thereafter. An incomplete download leaves the last usable snapshot in place. Catalog updates do not publish changes to your configuration.
+
 ## Import and complete local settings
 
 1. Export the hosts, their linked templates, and required parent templates. Keep the originals and list them in `imports` in overlay order.

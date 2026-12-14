@@ -8,6 +8,14 @@ dataway:
   url: http://127.0.0.1:8080
   token_file: token.example
   batch: 500
+  # Set disabled: true to stop DataWay while keeping other targets active.
+  # prometheus:
+  #   enabled: true
+  #   url: https://prometheus.example.com/api/v1/write
+  #   token_file: prometheus.token
+  # zabbix_server:
+  #   enabled: true
+  #   address: zabbix.example.com:10051
 hosts:
   - host: demo-agent
     transport: unencrypted

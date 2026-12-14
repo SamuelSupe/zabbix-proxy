@@ -33,6 +33,6 @@ Preview again if the candidate or active revision changes. For offline compariso
 
 ## Hot reload and recovery
 
-Hosts, templates, collection rules, macros, the API source, and the DataWay base URL, token reference, or batch size can be hot reloaded. Changes to startup settings such as listeners, state directory, worker or admission limits, global TLS paths, console, trap inputs, and reload policy appear under `restart_required`.
+Hosts, templates, collection rules, macros, the API source, and forwarding destinations, credentials, or batch size can be hot reloaded. Changes to startup settings such as listeners, state directory, worker or admission limits, global TLS paths, console, trap inputs, and reload policy appear under `restart_required`.
 
 The gateway retains the last valid snapshot when imports, the API source, or compilation of the computation graph fail. Admitted samples awaiting computation keep their original configuration revisions. DataWay is a global delivery target. Switching it affects unacknowledged data and failed-queue replay. See [DataWay delivery](../dataway/).

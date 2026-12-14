@@ -4,10 +4,10 @@ import { Icon } from '@astrojs/starlight/components';
 const locales = {
   en: {
       headline: 'Send Zabbix and SNMP data to Guance',
-      summary: 'Collect from existing agents and network devices, buffer locally, and deliver metrics, logs, events, and host objects to DataWay.',
+      summary: 'Collect from agents, devices, or a Zabbix HTTP Connector. Buffer data locally and forward it to DataWay, Prometheus, or Zabbix Server.',
       quickstart: 'Quick start',
       deployment: 'Linux deployment',
-      stages: ['Agent · SNMP · ICMP', 'zabbix-proxy / Local WAL', 'DataWay / Four output channels'],
+      stages: ['Agent · SNMP · ICMP · HTTP', 'zabbix-proxy / Local WAL', 'DataWay · Prometheus · Zabbix'],
       guides: 'Find your guide',
       links: [
         ['quickstart', 'Quick start', 'Run the gateway and verify data with a mock DataWay.'],
@@ -18,10 +18,10 @@ const locales = {
     },
   'zh-CN': {
       headline: '将 Zabbix 和 SNMP 数据接入观测云',
-      summary: '从现有 Agent 和网络设备采集数据，经本地 WAL 持久化后，将指标、日志、事件和主机对象投递到 DataWay。',
+      summary: '从 Agent、网络设备或 Zabbix HTTP Connector 接收数据，经本地 WAL 持久化后，按需转发到 DataWay、Prometheus 和 Zabbix Server。',
       quickstart: '快速开始',
       deployment: 'Linux 部署',
-      stages: ['Agent · SNMP · ICMP', 'zabbix-proxy / 本地 WAL', 'DataWay / 四类投递通道'],
+      stages: ['Agent · SNMP · ICMP · HTTP', 'zabbix-proxy / 本地 WAL', 'DataWay · Prometheus · Zabbix'],
       guides: '按任务浏览',
       links: [
         ['quickstart', '快速开始', '启动网关，用模拟 DataWay 核对采集回执。'],
@@ -32,10 +32,10 @@ const locales = {
     },
   ja: {
     headline: 'Zabbix と SNMP のデータを Guance に送信',
-    summary: 'エージェントとネットワーク機器からデータを収集し、ローカル WAL に保存してから、メトリクス、ログ、イベント、ホストオブジェクトを DataWay に送信します。',
+    summary: 'エージェント、ネットワーク機器、Zabbix HTTP コネクタからデータを受け取り、ローカル WAL に保存して DataWay、Prometheus、Zabbix Server に転送します。',
     quickstart: 'クイックスタート',
     deployment: 'Linux への導入',
-    stages: ['Agent · SNMP · ICMP', 'zabbix-proxy / ローカル WAL', 'DataWay / 4 種類の出力'],
+    stages: ['Agent · SNMP · ICMP · HTTP', 'zabbix-proxy / ローカル WAL', 'DataWay · Prometheus · Zabbix'],
     guides: '目的別ガイド',
     links: [
       ['quickstart', 'クイックスタート', 'ゲートウェイを起動し、モック DataWay で受信を確認します。'],

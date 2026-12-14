@@ -3,7 +3,7 @@ title: Storage & recovery
 description: Understand WAL commits, complete backups, state encryption, and recovery across upgrades.
 ---
 
-The gateway uses a segmented, checksummed WAL with an exclusive writer. The main WAL stores admission, configuration snapshots, and computation state. Four `outbox` directories store category-specific outputs. Local disks must accommodate input, history, trends, backlog, and failures. `max_pending` limits admitted records.
+The gateway uses a segmented, checksummed WAL with an exclusive writer. The main WAL stores admission, configuration snapshots, and computation state. Six `outbox` directories store category-specific outputs. Local disks must accommodate input, history, trends, backlog, and failures. `max_pending` limits admitted records.
 
 ## Commit and recover
 
@@ -11,13 +11,13 @@ The gateway uses a segmented, checksummed WAL with an exclusive writer. The main
 | --- | --- |
 | Admission | Samples, configuration revision, deduplication records, and log cursors are committed before agent acknowledgment. |
 | Computation | Output preparations are synced first. The main transaction atomically publishes their references, history, and computation state. |
-| Delivery | The gateway commits the appropriate outbox removal after DataWay acknowledgment. |
+| Delivery | The gateway commits the appropriate outbox removal after acknowledgment from that destination. |
 
 On restart, the gateway loads its checkpoint and replays later transactions. Only an incomplete frame at the end of the last segment can be truncated. A bad checksum, sequence gap, or missing referenced segment prevents startup or freezes writes. Check the logs and preserve the files. After recovery, check the remaining delivery backlog.
 
 ## Backups and versions
 
-Stop writes and copy the whole `state_dir`, including the checkpoint, main WAL segments, and four output directories. Back up the main configuration, imports, credentials, and matching binary. Restore a matching set. The current source uses v28 checkpoints, which older binaries cannot read. Offline `status` can upgrade an old checkpoint, so preserve the original before inspecting a historical backup. Drain or recover early SQLite and official Zabbix Proxy databases using their original software.
+Stop writes and copy the whole `state_dir`, including the checkpoint, main WAL segments, and all output directories. Back up the main configuration, imports, credentials, and matching binary. Restore a matching set. The current source uses v28 checkpoints, which older binaries cannot read. Offline `status` can upgrade an old checkpoint, so preserve the original before inspecting a historical backup. Drain or recover early SQLite and official Zabbix Proxy databases using their original software.
 
 Version 1.0.1 can pack multiple items’ history into a single checkpoint frame. Version 1.0.0 cannot read those packed frames. Take a cold backup before upgrading and restore it with the old binary if you roll back.
 

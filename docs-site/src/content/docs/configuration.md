@@ -16,7 +16,8 @@ The main configuration uses strict YAML decoding. Relative file paths are resolv
 | `max_frame` | 16 MiB, in bytes, range 1024–134217728. |
 | `max_pending` | 1000000 records. |
 | `reload_mode` | `auto` or `manual`, defaults to `auto`. |
-| `dataway` | Base `url`, `token_file`, and `batch` size (default 500). |
+| `dataway` | Base `url`, `token_file`, and `batch` (default 500). `disabled: true` pauses DataWay only. |
+| `dataway.prometheus` / `dataway.zabbix_server` | Optional [forwarding destinations](../dataway/), disabled by default. |
 | `tls` / `console` / `snmp_traps` | Global TLS files, console, and trap inputs. Changes to startup fields require a restart. |
 
 ## Collection and computation

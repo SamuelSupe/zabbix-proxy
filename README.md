@@ -2,7 +2,7 @@
 
 **Take over Zabbix collection without running the PHP frontend.**
 
-Keep the agents, network devices, and compatible templates you already operate. Run collection, preprocessing, discovery, and trigger evaluation in a standalone Go gateway, then send metrics, logs, events, and host objects to Guance DataWay.
+Keep the agents, network devices, and compatible templates you already operate. Run collection, preprocessing, discovery, and trigger evaluation in a standalone Go gateway, then send metrics, logs, events, and objects to Guance DataWay. Forward numeric samples to Prometheus Remote Write and original numeric observations to a Zabbix Server, independently or in parallel.
 
 [![Release](https://img.shields.io/github/v/release/SamuelSupe/zabbix-proxy?label=release)](https://github.com/SamuelSupe/zabbix-proxy/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
@@ -20,6 +20,7 @@ Migrate a few representative hosts first. Import a Zabbix YAML, JSON, or XML exp
 | Capability | Operational value |
 | --- | --- |
 | **Reuse agents and network devices** | Accept active Zabbix Agent and Agent 2 checks, poll passive checks and SNMP v1/v2c/v3, receive traps and informs, and check ICMP reachability. |
+| **Receive Zabbix HTTP streams** | Accept numeric Item values from a Zabbix Connector over an optional Bearer-authenticated listener. [Configure forwarding](docs-site/src/content/docs/dataway.md). |
 | **Carry rules forward** | Run supported macros, preprocessing steps, dependent and calculated items, low-level discovery, triggers, and event correlation. |
 | **Buffer through outages** | Persist admitted samples locally, queue each output channel independently, and replay isolated delivery failures after fixing the cause. |
 | **Review before applying** | Use the embedded console or CLI to inspect field sources, preview configuration changes, apply a reviewed revision, and stage a rollback. The console supports English, Simplified Chinese, and Japanese. |
@@ -35,6 +36,9 @@ flowchart LR
     Sync["Zabbix API · optional, read-only"]
     Console["Embedded console / CLI"]
     DataWay["Guance DataWay"]
+    Stream["Zabbix HTTP Connector"]
+    Prom["Prometheus Remote Write"]
+    Server["Zabbix Server · trapper"]
     Standby["Standby · optional"]
 
     subgraph Gateway["zabbix-proxy"]
@@ -42,8 +46,9 @@ flowchart LR
       Snapshot["Validated configuration snapshot"]
       Inbox["Durable inbox"]
       Engine["Preprocessing, discovery & triggers"]
-      Outboxes["Four output WALs"]
+      Outboxes["Independent output WALs"]
       Collection --> Inbox --> Engine --> Outboxes
+      Inbox -->|"Original numeric samples"| Outboxes
       Snapshot -.-> Collection
       Snapshot -.-> Engine
     end
@@ -53,15 +58,18 @@ flowchart LR
     Config --> Snapshot
     Sync -.-> Snapshot
     Console --> Snapshot
+    Stream -->|"Numeric history"| Outboxes
+    Outboxes -->|"Numeric metrics"| Prom
+    Outboxes -->|"Zabbix Sender"| Server
     Outboxes -->|"Metrics, logs, events & objects"| DataWay
     Inbox -.->|"Synchronous WAL replication"| Standby
 ```
 
-The gateway commits admitted samples before acknowledging them. Delivery to DataWay is at least once, so replay after an interrupted acknowledgment can produce duplicates. Configuration revisions keep buffered samples tied to the rules in force at admission. The optional standby replicates domain WAL state. See [storage and recovery](docs-site/src/content/docs/storage.md), [DataWay delivery](docs-site/src/content/docs/dataway.md), and [high availability](docs-site/src/content/docs/high-availability.md).
+The gateway commits admitted samples before acknowledging them. Delivery is at least once, so replay after an interrupted acknowledgment can produce duplicates. Configuration revisions keep buffered samples tied to the rules in force at admission. The optional standby replicates domain WAL state. See [storage and recovery](docs-site/src/content/docs/storage.md), [Forwarding destinations](docs-site/src/content/docs/dataway.md), and [high availability](docs-site/src/content/docs/high-availability.md).
 
 ## Get started
 
-v1.0.3 optimizes trend queries, discovery, and JSONPath evaluation. It also improves configuration previews, WAL delivery during shutdown, and collection state across configuration revisions. Before upgrading, take a cold backup of the full state directory. See the [release notes](https://github.com/SamuelSupe/zabbix-proxy/releases/tag/v1.0.3) and [upgrade and rollback guide](https://samuelsupe.github.io/zabbix-proxy/deployment/).
+v1.1.0 adds HTTP Stream ingestion, independent forwarding targets, a delivery dashboard, and a searchable offline template catalog. New listeners and additional destinations are opt-in. Before upgrading, take a cold backup of the full state directory. See the [release notes](https://github.com/SamuelSupe/zabbix-proxy/releases/tag/v1.1.0) and [upgrade and rollback guide](https://samuelsupe.github.io/zabbix-proxy/deployment/).
 
 1. Download the Debian 12 `amd64` or `arm64` package and `SHA256SUMS` from the [release page](https://github.com/SamuelSupe/zabbix-proxy/releases/latest). Verify the archive and install the runtime dependencies using the [Linux deployment guide](docs-site/src/content/docs/deployment.md).
 2. Copy [the sample configuration](examples/proxy.yaml), set the Agent technical name, authentication, persistent state directory, and DataWay destination. For a local end-to-end check, use the [mock DataWay quick start](docs-site/src/content/docs/quickstart.md).

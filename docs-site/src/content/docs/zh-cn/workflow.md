@@ -33,6 +33,6 @@ zabbix-proxy reload-config -config /etc/zabbix-proxy/proxy.yaml \
 
 ## 判断热更新与恢复
 
-主机、模板、采集规则、宏、API 来源和 DataWay 地址、凭据引用或批量可以热更新。监听、状态目录、工作池、帧/积压限制、全局 TLS 路径、控制台、Trap 入口和重载策略等启动设置的差异会出现在 `restart_required`。
+主机、模板、采集规则、宏、API 来源和 转发目标、凭据引用或批量可以热更新。监听、状态目录、工作池、帧/积压限制、全局 TLS 路径、控制台、Trap 入口和重载策略等启动设置的差异会出现在 `restart_required`。
 
 无效导入、API 中断或计算图失败时保留最后有效快照。成功接收但尚未计算的样本仍使用原配置修订。DataWay 是全局投递目标，切换会影响未确认积压和失败重放，详见 [DataWay 投递](../dataway/)。
