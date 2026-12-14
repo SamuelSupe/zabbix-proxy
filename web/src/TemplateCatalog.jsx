@@ -1,3 +1,4 @@
+import {msg} from './i18n.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { parse } from 'yaml';
 import { api } from './api';
@@ -40,15 +41,15 @@ function Preview({ document, raw }) {
     },
   };
   for (const [k, v] of Object.entries(root))
-    if (k !== 'templates' && v && typeof v === 'object') sections['导出 · ' + fieldLabel(k)] = v;
+    if (k !== 'templates' && v && typeof v === 'object') sections[msg('导出 · {0}', fieldLabel(k))] = v;
   for (const [k, v] of Object.entries(template)) if (v && typeof v === 'object') sections[fieldLabel(k)] = v;
   const current = Object.hasOwn(sections, tab) ? tab : '概览';
   return (
     <section className="template-preview">
       <div className="section-title">
-        <h3>模板预览</h3>
+        <h3>{msg('模板预览')}</h3>
         <Button type="button" onClick={() => setShowYaml((x) => !x)}>
-          {showYaml ? '查看表单' : '查看 YAML'}
+          {msg(showYaml ? '查看表单' : '查看 YAML')}
         </Button>
       </div>
       {showYaml ? (
@@ -56,7 +57,7 @@ function Preview({ document, raw }) {
       ) : (
         <>
           {templates.length > 1 && (
-            <Field label="模板定义">
+            <Field label={msg('模板定义')}>
               <select
                 value={index}
                 onChange={(e) => {
@@ -81,7 +82,7 @@ function Preview({ document, raw }) {
                 key={k}
                 onClick={() => setTab(k)}
               >
-                {k}
+                {k === '概览' ? msg(k) : k}
               </button>
             ))}
           </div>
@@ -160,14 +161,14 @@ export default function TemplateCatalog({ onLoad, onError }) {
               })
             ).content;
       const document = parse(raw, { maxAliasCount: 100 });
-      if (!document || typeof document !== 'object') throw Error('无法解析为模板表单');
+      if (!document || typeof document !== 'object') throw Error(msg('无法解析为模板表单'));
       if (!ctrl.signal.aborted) {
         const legacy = legacyCatalog.find(entry =>
           entry.agentMajor === version && (version === '5' || entry.github?.endsWith('/' + path)));
         const alias = legacy ? legacy.name + ' (Agent ' + version + '.x)' : '';
         setPreview({ raw, document, alias });
         if (document.zabbix_export) onLoad(legacy ? raw.replaceAll(legacy.name,alias) : raw);
-        else onError('该文件是模板目录中的附属配置，仅供查看。');
+        else onError(msg('该文件是模板目录中的附属配置，仅供查看。'));
       }
     } catch (e) {
       if (!ctrl.signal.aborted) onError(e.message);
@@ -178,7 +179,7 @@ export default function TemplateCatalog({ onLoad, onError }) {
   return (
     <div className="market">
       <div className="market-filters">
-        <Field label="模板版本">
+        <Field label={msg('模板版本')}>
           <select
             value={version}
             onChange={(e) => {
@@ -195,21 +196,21 @@ export default function TemplateCatalog({ onLoad, onError }) {
               ['5', '5.x 兼容'],
             ].map(([v, label]) => (
               <option value={v} key={v}>
-                {label}
+                {msg(label)}
               </option>
             ))}
           </select>
         </Field>
-        <Field label="搜索当前目录及子目录">
+        <Field label={msg('搜索当前目录及子目录')}>
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="模板名称或路径"
+            placeholder={msg('模板名称或路径')}
           />
         </Field>
       </div>
-      <nav className="market-path" aria-label="模板目录">
+      <nav className="market-path" aria-label={msg('模板目录')}>
         {folder
           .split('/')
           .filter(Boolean)
@@ -245,26 +246,26 @@ export default function TemplateCatalog({ onLoad, onError }) {
           </button>
         ))}
         {!entries.dirs.length && !entries.files.length && (
-          <small>{info ? '没有匹配的模板' : '正在读取目录…'}</small>
+          <small>{msg(info ? '没有匹配的模板' : '正在读取目录…')}</small>
         )}
       </div>
       <p className="market-sync" role="status">
         {error ||
           [
-            info?.state,
-            info?.branch,
+            msg(info?.state),
+            msg(info?.branch),
             info?.revision?.slice(0, 9),
-            info && info.paths.length + ' 份文件',
+            info && msg('{0} 份文件', info.paths.length),
             info?.checked &&
               !info.checked.startsWith('0001') &&
-              '最近检查 ' + new Date(info.checked).toLocaleString(),
+              msg('最近检查 {0}', new Date(info.checked).toLocaleString()),
             info?.error,
           ]
             .filter(Boolean)
             .join(' · ')}
       </p>
-      {loading && <p>正在解析模板…</p>}
-      {preview?.alias && <p>导入名称：{preview.alias}</p>}
+      {loading && <p>{msg('正在解析模板…')}</p>}
+      {preview?.alias && <p>{msg('导入名称：{0}', preview.alias)}</p>}
       {preview && <Preview key={selected} {...preview} />}
     </div>
   );

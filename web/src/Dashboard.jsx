@@ -1,3 +1,4 @@
+import {msg} from './i18n.js';
 import React, { useEffect, useState } from 'react';
 import { api } from './api';
 const metric = (key) => (s) => s.values[key] ?? null;
@@ -43,7 +44,7 @@ function Trend({label, samples, series}) {
   const span = Math.max(1, samples.at(-1)?.time - first);
   const x = i => 2 + 296 * (samples[i].time - first) / span;
   const y = value => 62 - 54 * value / max;
-  return <svg viewBox="0 0 300 68" preserveAspectRatio="none" role="img" aria-label={label + '趋势'}>
+  return <svg viewBox="0 0 300 68" preserveAspectRatio="none" role="img" aria-label={msg('{0}趋势', label)}>
     <path d="M0 62H300 M0 35H300 M0 8H300" stroke="#e1e7eb" fill="none" />
     {series.map(({name, color, dash, values}) => {
       const path = values.map((n, i) => {
@@ -63,9 +64,9 @@ function Trend({label, samples, series}) {
 function Chart({spec: [label, unit, read, color], samples}) {
   const values = samples.map((s, i) => read(s, samples[i - 1]));
   return <article className="metric-card">
-    <h3>{label}</h3>
-    <strong>{format(values.at(-1))}</strong> <small>{unit}</small>
-    <Trend label={label} samples={samples} series={[{name: label, values, color}]}/>
+    <h3>{msg(label)}</h3>
+    <strong>{format(values.at(-1))}</strong> <small>{msg(unit)}</small>
+    <Trend label={msg(label)} samples={samples} series={[{name: msg(label), values, color}]}/>
   </article>;
 }
 
@@ -77,14 +78,14 @@ function DeliveryChart({spec, samples}) {
     return {...target, total: latest[key], values: samples.map((s, i) => read(s, samples[i - 1]))};
   });
   return <article className="metric-card delivery-card">
-    <header><h3>{spec.label}</h3><small>{spec.unit}</small></header>
-    <Trend label={spec.label} samples={samples} series={series}/>
+    <header><h3>{msg(spec.label)}</h3><small>{msg(spec.unit)}</small></header>
+    <Trend label={msg(spec.label)} samples={samples} series={series}/>
     <ul>{series.map(target => <li key={target.key}>
       <span className="channel-key"><svg width="20" height="6" aria-hidden="true"><path d="M0 3h20" stroke={target.color} strokeWidth="3" strokeDasharray={target.dash}/></svg>{target.name}
-        {latest[target.key + '_delivery_enabled'] === 0 && <small>已停用</small>}
+        {latest[target.key + '_delivery_enabled'] === 0 && <small>{msg('已停用')}</small>}
       </span>
       <span className="channel-values"><b>{format(target.values.at(-1))}</b>
-        {spec.counter && <small>累计 {format(target.total)}</small>}
+        {spec.counter && <small>{msg('累计 {0}', format(target.total))}</small>}
       </span>
     </li>)}</ul>
   </article>;
@@ -120,21 +121,21 @@ export default function Dashboard() {
   return (
     <section className="dashboard">
       <div className="section-title">
-        <span>{error || (!last ? '等待采样' : '最近采样 ' + new Date(last.time).toLocaleTimeString())}</span>
-        <select aria-label="时间范围" value={minutes} onChange={(e) => setMinutes(+e.target.value)}>
+        <span>{error || (!last ? msg('等待采样') : msg('最近采样 {0}', new Date(last.time).toLocaleTimeString()))}</span>
+        <select aria-label={msg('时间范围')} value={minutes} onChange={(e) => setMinutes(+e.target.value)}>
           {[1, 5, 15].map((m) => (
             <option key={m} value={m}>
-              最近 {m} 分钟
+              {msg('最近 {0} 分钟', m)}
             </option>
           ))}
         </select>
       </div>
-      <section><h2>投递健康</h2><div className="metric-grid delivery-grid">
+      <section><h2>{msg('投递健康')}</h2><div className="metric-grid delivery-grid">
         {deliveryCharts.map(spec => <DeliveryChart key={spec.label} spec={spec} samples={shown}/>)}
       </div></section>
       {['接收负载', '主机资源'].map((title, i) => (
         <section key={title}>
-          <h2>{title}</h2>
+          <h2>{msg(title)}</h2>
           <div className="metric-grid">
             {charts.slice(i * 3, i * 3 + 3).map((spec) => (
               <Chart key={spec[0]} spec={spec} samples={shown} />
@@ -142,7 +143,7 @@ export default function Dashboard() {
           </div>
         </section>
       ))}
-      <h2>全部指标</h2>
+      <h2>{msg('全部指标')}</h2>
       {detail && (
         <div className="metric-detail">
           <Chart
@@ -158,16 +159,16 @@ export default function Dashboard() {
       )}
       <input
         type="search"
-        placeholder="筛选指标名"
-        aria-label="筛选指标名"
+        placeholder={msg('筛选指标名')}
+        aria-label={msg('筛选指标名')}
         value={filter}
         onChange={(e) => setFilter(e.target.value)}
       />
       <table>
         <thead>
           <tr>
-            <th>Prometheus 指标</th>
-            <th>当前值</th>
+            <th>{msg('Prometheus 指标')}</th>
+            <th>{msg('当前值')}</th>
           </tr>
         </thead>
         <tbody>

@@ -1,3 +1,4 @@
+import {msg} from './i18n.js';
 import React, { useEffect, useState } from 'react';
 import { api, sameValue } from './api';
 import ProxyOperations from './ProxyOperations';
@@ -61,7 +62,7 @@ const labels = {
   dashboards: '仪表板',
   valuemaps: '值映射',
 };
-export const fieldLabel = (key) => labels[key] || key;
+export const fieldLabel = (key) => Object.hasOwn(labels, key) ? msg(labels[key]) : key;
 function AddValue({ array, onAdd, keys }) {
   const [name, setName] = useState(''),
     [type, setType] = useState('文本');
@@ -69,15 +70,15 @@ function AddValue({ array, onAdd, keys }) {
     <div className="add-field">
       {!array && (
         <input
-          placeholder="字段名"
-          aria-label="新字段名"
+          placeholder={msg('字段名')}
+          aria-label={msg('新字段名')}
           value={name}
           onChange={(e) => setName(e.target.value)}
         />
       )}
-      <select aria-label="字段类型" value={type} onChange={(e) => setType(e.target.value)}>
+      <select aria-label={msg('字段类型')} value={type} onChange={(e) => setType(e.target.value)}>
         {Object.keys(defaults).map((t) => (
-          <option key={t}>{t}</option>
+          <option key={t} value={t}>{msg(t)}</option>
         ))}
       </select>
       <Button
@@ -88,7 +89,7 @@ function AddValue({ array, onAdd, keys }) {
           setName('');
         }}
       >
-        {array ? '添加条目' : '添加字段'}
+        {msg(array ? '添加条目' : '添加字段')}
       </Button>
     </div>
   );
@@ -123,7 +124,7 @@ export function ValueForm({ value, label, onChange, readOnly = false }) {
         {keys.slice(0, limit).map((key) => {
           const entry = value[key],
             title = array
-              ? entry?.name || entry?.host || entry?.key || entry?.template || '条目 ' + (Number(key) + 1)
+              ? entry?.name || entry?.host || entry?.key || entry?.template || msg('条目 {0}', Number(key) + 1)
               : fieldLabel(key);
           const nested = entry !== null && typeof entry === 'object';
           return (
@@ -149,10 +150,10 @@ export function ValueForm({ value, label, onChange, readOnly = false }) {
                 <button
                   type="button"
                   className="text-button remove-field"
-                  aria-label={'移除 ' + title}
+                  aria-label={msg('移除 {0}', title)}
                   onClick={() => remove(key)}
                 >
-                  移除
+                  {msg('移除')}
                 </button>
               )}
             </div>
@@ -160,7 +161,7 @@ export function ValueForm({ value, label, onChange, readOnly = false }) {
         })}
         {keys.length > limit && (
           <Button type="button" onClick={() => setLimit((n) => n + 25)}>
-            显示更多（余 {keys.length - limit}）
+            {msg('显示更多（余 {0}）', keys.length - limit)}
           </Button>
         )}
         {!readOnly && (
@@ -170,7 +171,7 @@ export function ValueForm({ value, label, onChange, readOnly = false }) {
             onAdd={(k, v) => (array ? onChange([...value, v]) : set(k, v))}
           />
         )}
-        {readOnly && !keys.length && <small>空</small>}
+        {readOnly && !keys.length && <small>{msg('空')}</small>}
       </div>
     );
   }
@@ -230,7 +231,7 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
   function submit(event) {
     event.preventDefault();
     if (busy || !dirty) return;
-    const message = resourcesChanged ? '草稿已保存，请确认应用以写入 YAML。' : '监听与自监控设置已保存。';
+    const message = msg(resourcesChanged ? '草稿已保存，请确认应用以写入 YAML。' : '监听与自监控设置已保存。');
     action(async () => {
       if (listenersChanged) {
         const saved = await api('listeners', 'PUT', settings);
@@ -241,7 +242,7 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
         try {
           await onSave(value);
         } catch (error) {
-          if (listenersChanged) error.message = '监听与自监控设置已保存。资源配置：' + error.message;
+          if (listenersChanged) error.message = msg('监听与自监控设置已保存。资源配置：{0}', error.message);
           throw error;
         }
       }
@@ -255,9 +256,9 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
         onChange={(key, next) => setSettings(current => ({...current, [key]: next}))}/>
       {listenerError && <p role="alert">{listenerError}</p>}
       <div className="section-title">
-        <h2>资源配置</h2>
+        <h2>{msg('资源配置')}</h2>
         <Button primary type="submit" disabled={busy || !dirty}>
-          保存并检查更改
+          {msg('保存并检查更改')}
         </Button>
       </div>
       {[...groups, ['其他配置', extra]].map(([title, fields]) => {
@@ -267,7 +268,7 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
           );
         return (
           <fieldset key={title} disabled={busy}>
-            <legend>{title}</legend>
+            <legend>{msg(title)}</legend>
             {present.map((k) => (
               <div key={k} className="config-entry">
                 <ValueForm
@@ -291,20 +292,20 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
                       update(next);
                     }}
                   >
-                    移除 {fieldLabel(k)}
+                    {msg('移除 {0}', fieldLabel(k))}
                   </button>
                 )}
               </div>
             ))}
             {missing.length > 0 && (
               <select
-                aria-label={'添加' + title + '字段'}
+                aria-label={msg('添加{0}字段', msg(title))}
                 value=""
                 onChange={(e) =>
                   update({ ...value, [e.target.value]: structuredClone(fields[e.target.value]) })
                 }
               >
-                <option value="">添加配置项…</option>
+                <option value="">{msg('添加配置项…')}</option>
                 {missing.map((k) => (
                   <option key={k} value={k}>
                     {fieldLabel(k)}

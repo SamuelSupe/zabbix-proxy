@@ -101,8 +101,8 @@ export default function App(){
  },[auth]);
  async function action(fn,success,keepFeedback=false){
   setBusyCount(count=>count+1);if(!keepFeedback){setError('');setMessage('');}
-  try{await fn();if(success)setMessage(success);return true;}
-  catch(err){if(err.status===401){clearSession();return false;}setError(err.message);if(err.preview)setPreview(err.preview);return false;}
+  try{await fn();if(success)setMessage(msg(success));return true;}
+  catch(err){if(err.status===401){clearSession();return false;}setError(diagnostic(err.message));if(err.preview)setPreview(err.preview);return false;}
   finally{setBusyCount(count=>Math.max(0,count-1));}
  }
  async function saveDocument(document){await api('workspace','PUT',{expected:workspace.draft.revision,document});return load();}
@@ -171,8 +171,8 @@ export default function App(){
   },null,keepFeedback);
  }
  async function publish(confirmDataway=false,restart=false){
-  if(restart&&!await ask("写入配置并重启 Proxy？采集将短暂中断。","重启应用","取消"))return;
-  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway,restart});if(restart){setMessage("已写入 YAML，Proxy 正在重启。");setPreview(null);setTimeout(()=>load().catch(()=>setMessage("请使用生效的管理地址刷新页面。")),5000);return}await load();setReviewReturn('');if(result.error)setError(result.error);},restart?null:"更改已应用。");
+  if(restart&&!await ask(msg("写入配置并重启 Proxy？采集将短暂中断。"),msg("重启应用"),msg("取消")))return;
+  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway,restart});if(restart){setMessage(msg("已写入 YAML，Proxy 正在重启。"));setPreview(null);setTimeout(()=>load().catch(()=>setMessage(msg("请使用生效的管理地址刷新页面。"))),5000);return}await load();setReviewReturn('');if(result.error)setError(result.error);},restart?null:"更改已应用。");
  }
  async function discard(){
   if(!await ask(msg("放弃尚未应用的更改？已生效配置不受影响。"),msg("放弃更改"),msg("保留更改")))return;
@@ -240,8 +240,8 @@ export default function App(){
   {modal&&<Modal title={modal.kind==='active'?msg("生效配置与字段来源"):modal.kind==='sources'?msg("待应用配置的字段来源"):modal.kind==='chooseHost'?msg("选择配置对象"):modal.kind==='market'?msg("模板市场"):msg("导入 Zabbix 配置")} onClose={closeModal} wide={modal.kind!=='chooseHost'}>
    {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:msg("主机 · {0}", h.host)})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:msg("模板 · {0}", t.name)}))].map(owner=><button key={owner.label} onClick={async()=>{await navigate(page,{host:owner.host||'',template:owner.template||''});edit({value:defaultScopedObject(page,workspace,owner),host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
     {modal.kind!=='market'&&<Notice>{msg("粘贴 Zabbix 导出的 YAML、JSON 或 XML，导入到独立来源并保留原始内容。本地显式字段优先。")}</Notice>}
-    {modal.kind==='market'&&<React.Suspense fallback={<p>正在加载模板浏览器…</p>}><TemplateCatalog onLoad={setText} onError={setModalError}/></React.Suspense>}
-    {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;if(file.size>(2<<20)){setModalError("导入文件不能超过 2 MiB。");return;}const seq=modalSeqRef.current;try{const content=await file.text();if(seq===modalSeqRef.current){setModalError('');setText(content);}}catch{if(seq===modalSeqRef.current)setModalError("读取本地文件失败。");}}}/></Field>}
+    {modal.kind==='market'&&<React.Suspense fallback={<p>{msg('正在加载模板浏览器…')}</p>}><TemplateCatalog onLoad={setText} onError={setModalError}/></React.Suspense>}
+    {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;if(file.size>(2<<20)){setModalError(msg("导入文件不能超过 2 MiB。"));return;}const seq=modalSeqRef.current;try{const content=await file.text();if(seq===modalSeqRef.current){setModalError('');setText(content);}}catch{if(seq===modalSeqRef.current)setModalError(msg("读取本地文件失败。"));}}}/></Field>}
     {modal.kind!=='market'&&<textarea className="code raw-editor" aria-label={msg("导出配置内容")} value={text} onChange={e=>setText(e.target.value)} spellCheck="false"/>}
     {modalError&&<Notice error>{modalError}</Notice>}<div className="modal-actions"><Button onClick={closeModal} disabled={busy}>{msg("取消")}</Button><Button primary onClick={submitModal} disabled={busy||(!text.trim()&&modal.kind==='market')}>{busy?msg("正在保存…"):msg("导入")}</Button></div>
    </>}

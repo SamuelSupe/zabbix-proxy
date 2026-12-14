@@ -1,3 +1,4 @@
+import {msg} from './i18n.js';
 import React, {useState} from 'react';
 import {api} from './api';
 import {Button, Field} from './ui';
@@ -18,7 +19,7 @@ export default function ProxyOperations({model, settings, onChange, saving, dirt
     setBusy(true);
     try {
       const result = await api('upload-logs', 'POST', {});
-      setFeedback(`已将最近 ${result.queued} 条进程日志加入 Dataway 日志投递队列。`);
+      setFeedback(msg('已将最近 {0} 条进程日志加入 Dataway 日志投递队列。', result.queued));
     } catch (error) {
       setFeedback(error.message);
     } finally {
@@ -27,10 +28,10 @@ export default function ProxyOperations({model, settings, onChange, saving, dirt
   }
 
   return <section className="editor">
-    <div className="section-title"><h2>监听端口与 Proxy 自监控</h2></div>
+    <div className="section-title"><h2>{msg('监听端口与 Proxy 自监控')}</h2></div>
     {settings && <fieldset disabled={busy || saving} className="form-section">
         <div className="form-grid">
-          {fields.map(({key, label, max}) => <Field key={key} label={label}>
+          {fields.map(({key, label, max}) => <Field key={key} label={msg(label)}>
             <input disabled={!model.standalone && key.startsWith('agent')}
               type={max ? 'number' : 'text'} required={key !== 'stream'}
               min={max ? 1 : undefined} max={max} value={settings[key]}
@@ -40,22 +41,22 @@ export default function ProxyOperations({model, settings, onChange, saving, dirt
             <input type="password" readOnly value={settings.stream_token} onFocus={event => event.target.select()}/>
           </Field>}
         </div>
-        <p>Connector 选择数值型 Item values，路径为 /v1/history。端口和并发设置在 Proxy 重启后生效。</p>
+        <p>{msg('Connector 选择数值型 Item values，路径为 /v1/history。端口和并发设置在 Proxy 重启后生效。')}</p>
         <label><input type="checkbox" checked={settings.report}
-          onChange={event => onChange('report', event.target.checked)}/> 每分钟将 Proxy 自监控指标发送到已启用的 Dataway 和 Prometheus</label>
+          onChange={event => onChange('report', event.target.checked)}/> {msg('每分钟将 Proxy 自监控指标发送到已启用的 Dataway 和 Prometheus')}</label>
         {model.standalone && <label><input type="checkbox" checked={settings.report_logs}
-          onChange={event => onChange('report_logs', event.target.checked)}/> 持续上报新增 Proxy 日志（每分钟）</label>}
+          onChange={event => onChange('report_logs', event.target.checked)}/> {msg('持续上报新增 Proxy 日志（每分钟）')}</label>}
         <div className="form-actions">
-          {model.standalone && <Button type="button" onClick={uploadLogs}>上传最近日志到观测云</Button>}
+          {model.standalone && <Button type="button" onClick={uploadLogs}>{msg('上传最近日志到观测云')}</Button>}
         </div>
       </fieldset>}
-    {model?.restart_required && <div className="actions">监听配置等待重启生效。{model.standalone&&<Button type="button" disabled={busy || saving || dirty} onClick={async()=>{
-      if(!window.confirm('重启应用并启用已保存的监听设置？'))return;
+    {model?.restart_required && <div className="actions">{msg('监听配置等待重启生效。')}{model.standalone&&<Button type="button" disabled={busy || saving || dirty} onClick={async()=>{
+      if(!window.confirm(msg('重启应用并启用已保存的监听设置？')))return;
       setBusy(true);
-      try{await api('restart-listeners','POST',{});setFeedback('重启请求已接受，请使用生效的管理地址重新打开控制台。')}
+      try{await api('restart-listeners','POST',{});setFeedback(msg('重启请求已接受，请使用生效的管理地址重新打开控制台。'))}
       catch(error){setFeedback(error.message)}
       finally{setBusy(false)}
-    }}>重启应用</Button>}</div>}
+    }}>{msg('重启应用')}</Button>}</div>}
     <p role="status">{feedback}</p>
   </section>;
 }
