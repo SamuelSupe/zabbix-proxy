@@ -358,7 +358,7 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 		sel := steps[stepIdx]
 		if sel.suffix {
 			if len(matches) == 0 {
-				return nil, false, fmt.Errorf("invalid JSONPath name suffix")
+				return nil, false, fmt.Errorf("%w: invalid JSONPath name suffix", errJSONPathNoMatch)
 			}
 			for i := range matches {
 				matches[i].value = matches[i].name
@@ -389,13 +389,13 @@ func runJSONPath(root, current any, steps []jsonSelector) (any, bool, error) {
 						return nil, false, fmt.Errorf("JSONPath function expects an array")
 					}
 					if len(a) == 0 {
-						return nil, false, fmt.Errorf("JSONPath function has no values")
+						return nil, false, fmt.Errorf("%w: JSONPath function has no values", errJSONPathNoMatch)
 					}
 					matches = initMatch[:1]
 					matches[0] = jsonMatch{value: a[0]}
 				} else {
 					if len(matches) == 0 {
-						return nil, false, fmt.Errorf("JSONPath function has no values")
+						return nil, false, fmt.Errorf("%w: JSONPath function has no values", errJSONPathNoMatch)
 					}
 					first := matches[0].value
 					matches = initMatch[:1]
@@ -683,7 +683,7 @@ func jsonPathFunction(name string, values []any, indefinite bool) (any, error) {
 		return len(values), nil
 	}
 	if len(values) == 0 {
-		return nil, fmt.Errorf("JSONPath function has no values")
+		return nil, fmt.Errorf("%w: JSONPath function has no values", errJSONPathNoMatch)
 	}
 	if name == "first" {
 		return values[0], nil

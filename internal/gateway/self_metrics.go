@@ -27,6 +27,18 @@ func (g *Gateway) collectMetrics(ctx context.Context) (map[string]int64, error) 
 	if g.syncError.Load() {
 		m["config_sync_error"] = 1
 	}
+	fwd := g.ForwardStatus()
+	m["forward_enabled"] = 0
+	if fwd.Enabled {
+		m["forward_enabled"] = 1
+	}
+	m["forward_queued"] = fwd.Queued
+	m["forward_sent_total"] = fwd.Sent
+	m["forward_rejected_total"] = fwd.Rejected
+	m["forward_dropped_total"] = fwd.Dropped
+	m["forward_failed_total"] = fwd.Failed
+	m["forward_errors_total"] = fwd.Errors
+	m["forward_heartbeats_sent_total"] = fwd.HeartbeatsSent
 	for name, t := range map[string]*traffic{"agent_connections": &g.ops.agent, "stream_requests": &g.ops.stream, "admin_requests": &g.ops.admin} {
 		m[name+"_total"] = t.total.Load()
 		m[name+"_active"] = t.active.Load()

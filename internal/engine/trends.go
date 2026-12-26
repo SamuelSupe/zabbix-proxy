@@ -113,8 +113,8 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 			t.Sum = sample.Value
 		} else {
 			n, err := strconv.ParseFloat(sample.Value, 64)
-			if err != nil {
-				return err
+			if err != nil || !finiteFloat(n) {
+				return fmt.Errorf("invalid finite float trend sample")
 			}
 			t.Sum = new(big.Float).SetPrec(128).SetFloat64(n).Text('g', 40)
 		}
@@ -159,18 +159,24 @@ func (e *Engine) accumulateTrend(ctx context.Context, item config.Item, sample s
 		}
 	} else {
 		n, err := strconv.ParseFloat(sample.Value, 64)
-		if err != nil {
-			return err
+		if err != nil || !finiteFloat(n) {
+			return fmt.Errorf("invalid finite float trend sample")
 		}
 		sum, _, err := big.ParseFloat(t.Sum, 10, 128, big.ToNearestEven)
-		if err != nil {
-			return err
+		if err != nil || sum.IsInf() {
+			return fmt.Errorf("invalid trend sum")
 		}
 		sum.Add(sum, new(big.Float).SetPrec(128).SetFloat64(n))
+		if sum.IsInf() {
+			return fmt.Errorf("trend sum overflow")
+		}
 		t.Sum = sum.Text('g', 40)
 
-		low, _ := strconv.ParseFloat(t.Min, 64)
-		high, _ := strconv.ParseFloat(t.Max, 64)
+		low, lerr := strconv.ParseFloat(t.Min, 64)
+		high, herr := strconv.ParseFloat(t.Max, 64)
+		if lerr != nil || herr != nil || !finiteFloat(low) || !finiteFloat(high) {
+			return fmt.Errorf("invalid trend bounds")
+		}
 		if n < low {
 			t.Min = sample.Value
 		}
@@ -298,11 +304,11 @@ func aggregateTrendSlice(kind, fn string, n int, at func(int) string) (val, erro
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
 		low, err := strconv.ParseFloat(t.Min, 64)
-		if err != nil {
+		if err != nil || !finiteFloat(low) {
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
 		high, err := strconv.ParseFloat(t.Max, 64)
-		if err != nil {
+		if err != nil || !finiteFloat(high) {
 			return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 		}
 		if math.MaxUint64-count < t.Count {
@@ -340,10 +346,13 @@ func aggregateTrendSlice(kind, fn string, n int, at func(int) string) (val, erro
 			}
 			if useBig {
 				w, _, perr := big.ParseFloat(t.Sum, 10, 128, big.ToNearestEven)
-				if perr != nil {
+				if perr != nil || w.IsInf() {
 					return val{}, fmt.Errorf("invalid or unrepresentable trend data")
 				}
 				sumBig.Add(sumBig, w)
+				if sumBig.IsInf() {
+					return val{}, fmt.Errorf("trend value is too large")
+				}
 			}
 		}
 		count += t.Count

@@ -659,7 +659,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 		r.State[key] = string(b)
 		return nil
 	}
-	problem := v.n != 0
+	problem := !isZeroVal(v)
 	if (prev.Problem || len(prev.Faults) > 0) && !problem && t.RecoveryMode == "NONE" {
 		markKnown()
 		return nil
@@ -675,7 +675,7 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 			r.State[key] = string(b)
 			return nil
 		}
-		if v.n == 0 {
+		if isZeroVal(v) {
 			markKnown()
 			return nil
 		}
@@ -768,7 +768,11 @@ func (e *Engine) trigger(ctx context.Context, s *config.Snapshot, h *config.Host
 func triggerOutput(h *config.Host, t config.Trigger, id, fault string, problem bool, ts int64, reason string, correlation ...correlationLink) (store.Output, error) {
 	status, kind := "ok", "trigger_recovery"
 	if problem {
-		status = []string{"info", "info", "warning", "error", "critical", "fatal"}[t.Severity]
+		sev := t.Severity
+		if sev < 0 || sev >= 6 {
+			sev = 0
+		}
+		status = []string{"info", "info", "warning", "error", "critical", "fatal"}[sev]
 		kind = "trigger_problem"
 	}
 	eventTags := t.Tags.PointTags()

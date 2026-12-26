@@ -152,7 +152,7 @@ func object(kind, host, key string, enabled bool, m *config.Metadata, fields map
 	return Object{Ref: Hash([]string{kind, host, key})[:24], Kind: kind, Host: host, Name: SafeKey(key), Enabled: enabled, Fields: refs, Effective: fields}
 }
 func inventory(c *config.Config, compiled bool) []Object {
-	out := []Object{object("service", "", "runtime", true, c.Meta, map[string]any{"imports": len(c.Imports), "api_configured": c.API != nil})}
+	out := []Object{object("service", "", "runtime", true, c.Meta, map[string]any{"imports": len(c.Imports), "api_configured": c.API != nil, "zabbix_forward_enabled": c.ZabbixForward != nil && c.ZabbixForward.Enabled})}
 	for _, rule := range c.Correlations {
 		out = append(out, object("correlation", "", rule.Name, rule.Active(), rule.Meta, map[string]any{"status": rule.Status, "conditions": len(rule.Filter.Conditions), "operations": rule.Operations}))
 	}
@@ -384,6 +384,9 @@ func collectConfigSecrets(c *config.Config, includeFiles bool) []string {
 	if c.API != nil {
 		addFile(c.API.TokenFile)
 	}
+	if c.ZabbixForward != nil {
+		addFile(c.ZabbixForward.PSKFile)
+	}
 	if c.Vault != nil {
 		addFile(c.Vault.TokenFile)
 	}
@@ -562,7 +565,7 @@ func ActiveReport(s *config.Snapshot) Report {
 					api = true
 				}
 			}
-			o.Effective = map[string]any{"import_sources": imports, "api_configured": api}
+			o.Effective = map[string]any{"import_sources": imports, "api_configured": api, "zabbix_forward_enabled": s.ZabbixForward != nil && s.ZabbixForward.Enabled}
 		}
 		r.Counts[o.Kind]++
 		for _, field := range masks[o.Ref] {

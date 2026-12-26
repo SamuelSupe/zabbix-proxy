@@ -319,22 +319,22 @@ func (x *expr) evalWithRegex(call func(string, []string) val, groups map[string]
 		if !a.known || a.str || a.vector {
 			return val{}
 		}
-		return boolean(a.n == 0)
+		return boolean(isZeroVal(a))
 	}
 	if a.known && !a.str && !a.vector {
-		if x.op == "and" && a.n == 0 {
+		if x.op == "and" && isZeroVal(a) {
 			return num(0)
 		}
-		if x.op == "or" && a.n != 0 {
+		if x.op == "or" && !isZeroVal(a) {
 			return num(1)
 		}
 	}
 	b := x.right.evalWithRegex(call, groups).numericOperand()
 	if b.known && !b.str && !b.vector {
-		if x.op == "and" && b.n == 0 {
+		if x.op == "and" && isZeroVal(b) {
 			return num(0)
 		}
-		if x.op == "or" && b.n != 0 {
+		if x.op == "or" && !isZeroVal(b) {
 			return num(1)
 		}
 	}
@@ -398,11 +398,20 @@ func (x *expr) evalWithRegex(call func(string, []string) val, groups map[string]
 	case ">=":
 		return boolean(a.n >= b.n-0.000001)
 	case "and":
-		return boolean(a.n != 0 && b.n != 0)
+		return boolean(!isZeroVal(a) && !isZeroVal(b))
 	case "or":
-		return boolean(a.n != 0 || b.n != 0)
+		return boolean(!isZeroVal(a) || !isZeroVal(b))
 	}
 	return val{}
+}
+
+const zabbixFloatEpsilon = 0.000001
+
+func isZeroVal(v val) bool {
+	if v.integer {
+		return v.u == 0
+	}
+	return math.Abs(v.n) <= zabbixFloatEpsilon
 }
 func boolean(b bool) val {
 	if b {

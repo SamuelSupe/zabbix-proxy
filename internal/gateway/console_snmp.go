@@ -14,6 +14,8 @@ import (
 	"zabbix-proxy/internal/engine"
 )
 
+const consoleRedacted = "<redacted>"
+
 // Saving a draft creates new private files. It never rotates credentials used
 // by the active snapshot, and the returned document contains references only.
 func (g *Gateway) protectSNMPCredentials(document map[string]any) error {
@@ -28,7 +30,14 @@ func (g *Gateway) protectSNMPCredentials(document map[string]any) error {
 			}
 			for _, key := range []string{"community", "auth_passphrase", "priv_passphrase"} {
 				value, ok := iface[key].(string)
-				if !ok || value == "" || strings.Contains(value, "{$") || strings.Contains(value, "{#") {
+				if !ok || value == "" {
+					continue
+				}
+				if value == consoleRedacted {
+					delete(iface, key)
+					continue
+				}
+				if strings.Contains(value, "{$") || strings.Contains(value, "{#") {
 					continue
 				}
 				path := ".console-secrets/snmp-" + rand.Text() + ".secret"
@@ -58,10 +67,17 @@ func (g *Gateway) protectSNMPCredentials(document map[string]any) error {
 			}
 			if hosts, ok := disc["host_prototypes"].([]any); ok {
 				for _, rawHP := range hosts {
-					if hp, ok := rawHP.(map[string]any); ok {
-						if err := protectHost(hp); err != nil {
+					hp, ok := rawHP.(map[string]any)
+					if !ok {
+						continue
+					}
+					if cfg, ok := hp["configuration"].(map[string]any); ok {
+						if err := protectHost(cfg); err != nil {
 							return err
 						}
+					}
+					if err := protectHost(hp); err != nil {
+						return err
 					}
 				}
 			}
@@ -295,4 +311,315 @@ func (g *Gateway) validateExpandedSNMPFiles(active *config.Snapshot, host config
 		}
 	}
 	return nil
+}
+
+func cloneConsoleValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = cloneConsoleValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = cloneConsoleValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// redactConsoleDraft returns a deep-cloned HTTP response view of draft with
+// inline SNMP credentials and sensitive macro values masked to "<redacted>",
+// leaving the on-disk draft and Revision intact.
+func redactConsoleDraft(d consoleDraft) consoleDraft {
+	if d.Document == nil {
+		return d
+	}
+	doc, _ := cloneConsoleValue(d.Document).(map[string]any)
+	d.Document = doc
+	redactMacros := func(raw any) {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return
+		}
+		for k, v := range m {
+			if s, ok := v.(string); ok && s != "" && config.SensitiveMacroName(k) {
+				m[k] = consoleRedacted
+			}
+		}
+	}
+	redactInterfaces := func(raw any) {
+		list, ok := raw.([]any)
+		if !ok {
+			return
+		}
+		for _, elem := range list {
+			iface, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, key := range []string{"community", "auth_passphrase", "priv_passphrase"} {
+				if s, ok := iface[key].(string); ok && s != "" && !strings.Contains(s, "{$") && !strings.Contains(s, "{#") {
+					iface[key] = consoleRedacted
+				}
+			}
+		}
+	}
+	var redactItems func(raw any)
+	var redactHost func(host map[string]any)
+	redactItems = func(raw any) {
+		list, ok := raw.([]any)
+		if !ok {
+			return
+		}
+		for _, elem := range list {
+			it, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			disc, ok := it["discovery"].(map[string]any)
+			if !ok {
+				continue
+			}
+			redactItems(disc["item_prototypes"])
+			if hosts, ok := disc["host_prototypes"].([]any); ok {
+				for _, rawHP := range hosts {
+					hp, ok := rawHP.(map[string]any)
+					if !ok {
+						continue
+					}
+					if cfg, ok := hp["configuration"].(map[string]any); ok {
+						redactHost(cfg)
+					}
+					redactHost(hp)
+				}
+			}
+		}
+	}
+	redactHost = func(host map[string]any) {
+		redactMacros(host["macros"])
+		redactInterfaces(host["snmp_interfaces"])
+		redactItems(host["items"])
+	}
+	redactMacros(doc["macros"])
+	if hosts, ok := doc["hosts"].([]any); ok {
+		for _, raw := range hosts {
+			if host, ok := raw.(map[string]any); ok {
+				redactHost(host)
+			}
+		}
+	}
+	if templates, ok := doc["templates"].([]any); ok {
+		for _, raw := range templates {
+			if tpl, ok := raw.(map[string]any); ok {
+				redactMacros(tpl["macros"])
+				redactItems(tpl["items"])
+			}
+		}
+	}
+	return d
+}
+
+// restoreRedactedDraftSecrets replaces untouched "<redacted>" sentinels in next
+// with their prior on-disk values from prior, or deletes sentinels that had no
+// local inline value so "<redacted>" is never persisted as a real secret.
+func restoreRedactedDraftSecrets(next, prior map[string]any) {
+	if next == nil {
+		return
+	}
+	indexByField := func(list []any, field string) map[string]map[string]any {
+		out := make(map[string]map[string]any, len(list))
+		for _, raw := range list {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if id, ok := m[field].(string); ok && id != "" {
+				out[id] = m
+			}
+		}
+		return out
+	}
+	restoreMacros := func(nextRaw, priorRaw any) {
+		nm, ok := nextRaw.(map[string]any)
+		if !ok {
+			return
+		}
+		pm, _ := priorRaw.(map[string]any)
+		for k, v := range nm {
+			s, ok := v.(string)
+			if !ok || s != consoleRedacted {
+				continue
+			}
+			if pm != nil {
+				if prev, ok := pm[k].(string); ok && prev != "" && prev != consoleRedacted {
+					nm[k] = prev
+					continue
+				}
+			}
+			delete(nm, k)
+		}
+	}
+	restoreInterfaces := func(nextRaw, priorRaw any) {
+		nlist, ok := nextRaw.([]any)
+		if !ok {
+			return
+		}
+		plist, _ := priorRaw.([]any)
+		pByID := indexByField(plist, "id")
+		for idx, elem := range nlist {
+			iface, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			var pIface map[string]any
+			if id, ok := iface["id"].(string); ok && id != "" {
+				pIface = pByID[id]
+			}
+			if pIface == nil && idx < len(plist) && len(nlist) == len(plist) {
+				pIface, _ = plist[idx].(map[string]any)
+			}
+			for _, key := range []string{"community", "auth_passphrase", "priv_passphrase"} {
+				s, ok := iface[key].(string)
+				if !ok || s != consoleRedacted {
+					continue
+				}
+				fileRef, _ := iface[key+"_file"].(string)
+				if strings.TrimSpace(fileRef) == "" && pIface != nil {
+					if prev, ok := pIface[key].(string); ok && prev != "" && prev != consoleRedacted {
+						iface[key] = prev
+						continue
+					}
+				}
+				delete(iface, key)
+			}
+		}
+	}
+	var restoreItems func(nextRaw, priorRaw any)
+	var restoreHost func(nextHost, priorHost map[string]any)
+	hpKey := func(hp map[string]any) string {
+		if id, ok := hp["id"].(string); ok && id != "" {
+			return "id:" + id
+		}
+		if cfg, ok := hp["configuration"].(map[string]any); ok {
+			if h, ok := cfg["host"].(string); ok && h != "" {
+				return "host:" + h
+			}
+		}
+		if h, ok := hp["host"].(string); ok && h != "" {
+			return "host:" + h
+		}
+		return ""
+	}
+	restoreItems = func(nextRaw, priorRaw any) {
+		nlist, ok := nextRaw.([]any)
+		if !ok {
+			return
+		}
+		plist, _ := priorRaw.([]any)
+		pByKey := indexByField(plist, "key")
+		for _, elem := range nlist {
+			it, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			ndisc, ok := it["discovery"].(map[string]any)
+			if !ok {
+				continue
+			}
+			var pdisc map[string]any
+			if k, ok := it["key"].(string); ok && k != "" {
+				if pit := pByKey[k]; pit != nil {
+					pdisc, _ = pit["discovery"].(map[string]any)
+				}
+			}
+			var priorProtos, priorHPs any
+			if pdisc != nil {
+				priorProtos = pdisc["item_prototypes"]
+				priorHPs = pdisc["host_prototypes"]
+			}
+			restoreItems(ndisc["item_prototypes"], priorProtos)
+			nhps, ok := ndisc["host_prototypes"].([]any)
+			if !ok {
+				continue
+			}
+			phps, _ := priorHPs.([]any)
+			pHPByKey := make(map[string]map[string]any, len(phps))
+			for _, rawHP := range phps {
+				if m, ok := rawHP.(map[string]any); ok {
+					if k := hpKey(m); k != "" {
+						pHPByKey[k] = m
+					}
+				}
+			}
+			for _, rawHP := range nhps {
+				hp, ok := rawHP.(map[string]any)
+				if !ok {
+					continue
+				}
+				php := pHPByKey[hpKey(hp)]
+				if cfg, ok := hp["configuration"].(map[string]any); ok {
+					var pcfg map[string]any
+					if php != nil {
+						pcfg, _ = php["configuration"].(map[string]any)
+					}
+					restoreHost(cfg, pcfg)
+				}
+				restoreHost(hp, php)
+			}
+		}
+	}
+	restoreHost = func(nextHost, priorHost map[string]any) {
+		var pm, pi, pit any
+		if priorHost != nil {
+			pm = priorHost["macros"]
+			pi = priorHost["snmp_interfaces"]
+			pit = priorHost["items"]
+		}
+		restoreMacros(nextHost["macros"], pm)
+		restoreInterfaces(nextHost["snmp_interfaces"], pi)
+		restoreItems(nextHost["items"], pit)
+	}
+	var priorMacros, priorHosts, priorTemplates any
+	if prior != nil {
+		priorMacros = prior["macros"]
+		priorHosts = prior["hosts"]
+		priorTemplates = prior["templates"]
+	}
+	restoreMacros(next["macros"], priorMacros)
+	if nhosts, ok := next["hosts"].([]any); ok {
+		phosts, _ := priorHosts.([]any)
+		pByName := indexByField(phosts, "host")
+		for _, raw := range nhosts {
+			host, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := host["host"].(string)
+			restoreHost(host, pByName[name])
+		}
+	}
+	if ntpls, ok := next["templates"].([]any); ok {
+		ptpls, _ := priorTemplates.([]any)
+		pByName := indexByField(ptpls, "name")
+		for _, raw := range ntpls {
+			tpl, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := tpl["name"].(string)
+			ptpl := pByName[name]
+			var pm, pit any
+			if ptpl != nil {
+				pm = ptpl["macros"]
+				pit = ptpl["items"]
+			}
+			restoreMacros(tpl["macros"], pm)
+			restoreItems(tpl["items"], pit)
+		}
+	}
 }

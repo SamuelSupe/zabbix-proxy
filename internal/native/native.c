@@ -1,6 +1,7 @@
 #include "native.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -109,6 +110,16 @@ zconn *zconnect(zcontext *context,int server,const char*identity,zconfig*c){
  fail:zclose(z);return NULL;
 }
 
+int zset_servername(zconn *z,const char *name,int is_ip){
+ if(!z||!z->ssl||!name||!*name)return 0;
+ X509_VERIFY_PARAM *param=SSL_get0_param(z->ssl);
+ if(!param)return 0;
+ if(is_ip)return X509_VERIFY_PARAM_set1_ip_asc(param,name)==1;
+ if(SSL_set_tlsext_host_name(z->ssl,name)!=1)return 0;
+ X509_VERIFY_PARAM_set_hostflags(param,X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+ return X509_VERIFY_PARAM_set1_host(param,name,0)==1;
+}
+
 static int ztls_error(SSL *ssl,int result){
  switch(SSL_get_error(ssl,result)){
  case SSL_ERROR_ZERO_RETURN:return 0;
@@ -197,9 +208,11 @@ static duk_ret_t js_push_reply(duk_context*ctx,void*user){
  duk_push_lstring(ctx,reply->text,reply->text_size);duk_put_prop_index(ctx,-2,1);
  return 1;
 }
+#define JS_BRIDGE_LIMIT (48u*1024u*1024u)
 static duk_ret_t js_bridge(duk_context*ctx){
  duk_size_t size;
  const char *input=duk_require_lstring(ctx,0,&size);
+ if(size>JS_BRIDGE_LIMIT)return duk_error(ctx,DUK_ERR_RANGE_ERROR,"JavaScript native bridge request exceeds 48 MiB");
  zjs_reply reply={0};
  zjs_call_go((char*)input,size,&reply);
  int status=duk_safe_call(ctx,js_push_reply,&reply,0,1);
@@ -232,7 +245,7 @@ static void *js_realloc(void*ud,void*ptr,duk_size_t size){
 }
 static void js_fatal(void *ud,const char *message){
  static const char diagnostic[]="fatal Duktape worker error\n";
- (void)write(STDERR_FILENO,diagnostic,sizeof(diagnostic)-1);
+ if(write(STDERR_FILENO,diagnostic,sizeof(diagnostic)-1)<0){}
  _exit(1);
 }
 

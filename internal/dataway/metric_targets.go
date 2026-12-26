@@ -108,8 +108,9 @@ func (s *Sender) sendMetrics(ctx context.Context, c config.Dataway, category str
 	req.Header.Set("Content-Encoding", "snappy")
 	req.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")
 	req.Header.Set("User-Agent", "zabbix-proxy")
+	var token string
 	if c.Prometheus.TokenFile != "" {
-		token, err := ReadToken(c.Prometheus.TokenFile)
+		token, err = ReadToken(c.Prometheus.TokenFile)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -117,7 +118,10 @@ func (s *Sender) sendMetrics(ctx context.Context, c config.Dataway, category str
 	}
 	res, err := s.Client.Do(req)
 	if err != nil {
-		return 0, 0, err
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+		return 0, 0, fmt.Errorf("Prometheus remote write transport failure: %s", sanitizeTransportError(err, token))
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))

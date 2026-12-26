@@ -125,8 +125,117 @@ func XMLToJSON(value string) (string, error) {
 		}
 		return result
 	}
-	encoded, err := json.Marshal(map[string]any{root.Name: convert(root)})
-	return string(encoded), err
+	payload := map[string]any{root.Name: convert(root)}
+	if xmlJSONSize(payload, 32<<20) > 32<<20 {
+		return "", fmt.Errorf("JSON output exceeds 32 MiB")
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	if len(encoded) > 32<<20 {
+		return "", fmt.Errorf("JSON output exceeds 32 MiB")
+	}
+	return string(encoded), nil
+}
+
+var xmlJSONInvalidUTF8Size = func() int {
+	raw, _ := json.Marshal("\xff")
+	return len(raw) - 2
+}()
+
+func xmlJSONStringSize(s string, limit int) int {
+	n := 2
+	if len(s) > limit-n {
+		return limit + 1
+	}
+	for i := 0; i < len(s) && n <= limit; {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch {
+			case b == '"' || b == '\\' || b == '\b' || b == '\f' || b == '\n' || b == '\r' || b == '\t':
+				n += 2
+			case b < 0x20 || b == '<' || b == '>' || b == '&':
+				n += 6
+			default:
+				n++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == '\u2028' || r == '\u2029' {
+			n += 6
+		} else if r == utf8.RuneError && size == 1 {
+			n += xmlJSONInvalidUTF8Size
+		} else {
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
+func xmlJSONSize(v any, limit int) int {
+	if limit < 0 {
+		return 1
+	}
+	switch x := v.(type) {
+	case nil:
+		return 4
+	case string:
+		return xmlJSONStringSize(x, limit)
+	case []any:
+		n := 2
+		for i, item := range x {
+			if i != 0 {
+				n++
+			}
+			n += xmlJSONSize(item, limit-n)
+			if n > limit {
+				return n
+			}
+		}
+		return n
+	case map[string]any:
+		n := 2
+		first := true
+		for k, item := range x {
+			if !first {
+				n++
+			}
+			first = false
+			n += xmlJSONStringSize(k, limit-n) + 1
+			if n > limit {
+				return n
+			}
+			n += xmlJSONSize(item, limit-n)
+			if n > limit {
+				return n
+			}
+		}
+		return n
+	default:
+		return limit + 1
+	}
+}
+
+func xmlScalarValue(v any) (string, error) {
+	switch x := v.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return x, nil
+	case json.Number:
+		return x.String(), nil
+	case bool:
+		if x {
+			return "true", nil
+		}
+		return "false", nil
+	default:
+		return "", fmt.Errorf("XML attribute or text value must be scalar")
+	}
 }
 
 func validXMLName(name string) bool {
@@ -160,11 +269,12 @@ func JSONToXML(value string) (string, error) {
 	}
 	out := limitedXMLBuffer{limit: 32 << 20}
 	encoder := xml.NewEncoder(&out)
-	nodes := 0
+	nodes, tokens := 0, 0
 	var write func(string, any, int) error
 	write = func(name string, value any, depth int) error {
 		nodes++
-		if depth > 128 || nodes > 100000 {
+		tokens++
+		if depth > 128 || nodes > 100000 || tokens > 500000 {
 			return fmt.Errorf("XML complexity limit exceeded")
 		}
 		if !validXMLName(name) {
@@ -188,14 +298,18 @@ func JSONToXML(value string) (string, error) {
 			sort.Strings(keys)
 			for _, key := range keys {
 				if name, ok := strings.CutPrefix(key, "@"); ok {
+					tokens++
+					if tokens > 500000 {
+						return fmt.Errorf("XML complexity limit exceeded")
+					}
 					if !validXMLName(name) {
 						return fmt.Errorf("invalid XML attribute name")
 					}
-					value := ""
-					if object[key] != nil {
-						value = fmt.Sprint(object[key])
+					attrVal, err := xmlScalarValue(object[key])
+					if err != nil {
+						return err
 					}
-					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: name}, Value: value})
+					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: name}, Value: attrVal})
 				}
 			}
 		}
@@ -211,7 +325,11 @@ func JSONToXML(value string) (string, error) {
 					if object[key] == nil {
 						continue
 					}
-					if err := encoder.EncodeToken(xml.CharData(fmt.Sprint(object[key]))); err != nil {
+					textVal, err := xmlScalarValue(object[key])
+					if err != nil {
+						return err
+					}
+					if err := encoder.EncodeToken(xml.CharData(textVal)); err != nil {
 						return err
 					}
 				} else if err := write(key, object[key], depth+1); err != nil {
@@ -219,7 +337,11 @@ func JSONToXML(value string) (string, error) {
 				}
 			}
 		} else if value != nil {
-			if err := encoder.EncodeToken(xml.CharData(fmt.Sprint(value))); err != nil {
+			textVal, err := xmlScalarValue(value)
+			if err != nil {
+				return err
+			}
+			if err := encoder.EncodeToken(xml.CharData(textVal)); err != nil {
 				return err
 			}
 		}

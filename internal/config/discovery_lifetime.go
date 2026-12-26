@@ -55,7 +55,7 @@ func DiscoveryLifetimes(rule Item) (remove, disable int64, err error) {
 		remove = DiscoveryImmediately
 	}
 	disable, err = parse(d.EnabledLifetimeType, d.EnabledLifetime, defaultDisable)
-	if err == nil && remove > 0 && disable >= remove {
+	if err == nil && disable >= 0 && (remove == DiscoveryImmediately || (remove >= 0 && disable >= remove)) {
 		return 0, 0, fmt.Errorf("LLD disable lifetime must be shorter than delete lifetime")
 	}
 	return remove, disable, err

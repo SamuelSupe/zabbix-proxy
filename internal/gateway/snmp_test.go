@@ -201,7 +201,7 @@ func TestInformCommitDedupCapacityAndRestart(t *testing.T) {
 			snapshot, _ := g.Store.Snapshot(context.Background(), 0)
 			iface := snapshot.Hosts[0].SNMPInterfaces[0]
 			iface.Address = g.Config.SNMPTraps.Listen
-			client, e := snmp.Client(context.Background(), iface, "200ms")
+			client, e := snmp.Client(context.Background(), iface, "500ms")
 			if e != nil {
 				t.Fatal(e)
 			}

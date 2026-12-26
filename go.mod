@@ -1,6 +1,6 @@
 module zabbix-proxy
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/GuanceCloud/cliutils v1.1.22-0.20260826073647-39604b666ac5

@@ -4,10 +4,10 @@
 
 ## 下载并安装
 
-在 [GitHub 发布页](https://github.com/SamuelSupe/zabbix-proxy/releases) 下载对应架构的 `.tar.gz` 和同版本 `SHA256SUMS`。`uname -m` 显示 `aarch64` 时选择 `arm64`，显示 `x86_64` 时选择 `amd64`。以下命令以 `v1.0.1` 为例，在下载目录执行。
+在 [GitHub 发布页](https://github.com/SamuelSupe/zabbix-proxy/releases) 下载对应架构的 `.tar.gz` 和同版本 `SHA256SUMS`。`uname -m` 显示 `aarch64` 时选择 `arm64`，显示 `x86_64` 时选择 `amd64`。以下命令以 `v1.2.0` 为例，在下载目录执行。
 
 ```sh
-version=v1.0.1
+version=v1.2.0
 arch=$(dpkg --print-architecture)
 package=zabbix-proxy-$version-linux-$arch
 grep -F "  $package.tar.gz" SHA256SUMS | sha256sum --check --strict &&
@@ -61,7 +61,7 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 
 ## 升级与回退
 
-1.0.1 可能写入 1.0.0 无法读取的合并历史检查点帧。回退时请恢复升级前停服备份中的完整状态和旧二进制。
+1.0.1 可能写入 1.0.0 无法读取的合并历史检查点帧。1.1.0 及以上新增两个独立输出队列和 `state_dir/console/listeners.json`；1.2.0 升级至 Go 1.27.5，新增可选 `zabbix_forward` 试运行双写与多项安全加固，兼容 1.1.0 WAL 格式。回退至 1.0.x 或 1.0.0 时，请恢复升级前停服备份中的完整状态和旧二进制。
 
 1. 校验新包，记录当前 `zabbix-proxy version`，停止服务 `sudo systemctl stop zabbix-proxy`。
 2. 备份完整的 `state_dir`、`/etc/zabbix-proxy` 和旧二进制。若启用了控制台，同时保存配置引用的导入、私有凭据和发布文件。
@@ -70,4 +70,4 @@ sudo journalctl -u zabbix-proxy -n 100 --no-pager
 
 ## 从源码构建发布包
 
-在已提交的源代码版本中运行 `make release VERSION=v1.0.1`。构建机需要支持两种 Linux 平台的 Docker、Git 和 `shasum`。Docker 分别运行 `linux/arm64` 和 `linux/amd64` 构建环境。两套安装归档、对应源码包和 `SHA256SUMS` 生成在 `dist/release/v1.0.1/`。`zabbix-proxy version` 会显示版本、平台和构建所用的提交。
+在已提交的源代码版本中运行 `make release VERSION=v1.2.0`。构建机需要支持两种 Linux 平台的 Docker、Git 和 `shasum`。Docker 分别使用 `golang:1.27.5-bookworm` 运行 `linux/arm64` 和 `linux/amd64` 构建环境。两套安装归档、对应源码包和 `SHA256SUMS` 生成在 `dist/release/v1.2.0/`。`zabbix-proxy version` 会显示版本、平台和构建所用的提交。

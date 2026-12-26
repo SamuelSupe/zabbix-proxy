@@ -33,8 +33,9 @@ func (g *Gateway) mountConsole(mux *http.ServeMux) {
 	static := http.StripPrefix("/console/", webui.Handler())
 	mux.Handle("/console/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com https://raw.githubusercontent.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com https://raw.githubusercontent.com; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.URL.Path == "/console/api/session" && r.Method == "POST" {
 			g.consoleSession(w, r)
@@ -63,6 +64,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if r.URL.Path == "/console/api/session" && r.Method == "DELETE" {
+		g.revokeConsoleSession(r)
 		http.SetCookie(w, &http.Cookie{Name: consoleCookie, Path: "/console/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(g.Config.Console.Origin, "https://")})
 		consoleJSON(w, 200, map[string]bool{"authenticated": false})
 		return
@@ -145,7 +147,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 503, err)
 			return
 		}
-		consoleJSON(w, 200, map[string]any{"configuration": g.ConfigurationStatus(ctx), "queues": status})
+		consoleJSON(w, 200, map[string]any{"configuration": g.ConfigurationStatus(ctx), "queues": status, "zabbix_forward": g.ForwardStatus()})
 		return
 	}
 	if r.URL.Path == "/console/api/active" && r.Method == "GET" {
@@ -158,20 +160,23 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Zabbix         *config.API         `json:"zabbix"`
-		Query          string              `json:"query"`
-		Expected       string              `json:"expected"`
-		PlanHash       string              `json:"plan_hash"`
-		Document       map[string]any      `json:"document"`
-		PromToken      string              `json:"prometheus_token"`
-		Content        string              `json:"content"`
-		Release        string              `json:"release"`
-		Host           string              `json:"host"`
-		Item           config.Item         `json:"item"`
-		Samples        []engine.TestSample `json:"samples"`
-		Dataway        *config.Dataway     `json:"dataway"`
-		Restart        bool                `json:"restart"`
-		ConfirmDataway bool                `json:"confirm_dataway"`
+		Zabbix         *config.API           `json:"zabbix"`
+		ZabbixForward  *config.ZabbixForward `json:"zabbix_forward"`
+		UpdateZabbix   *bool                 `json:"update_zabbix"`
+		UpdateForward  bool                  `json:"update_forward"`
+		Query          string                `json:"query"`
+		Expected       string                `json:"expected"`
+		PlanHash       string                `json:"plan_hash"`
+		Document       map[string]any        `json:"document"`
+		PromToken      string                `json:"prometheus_token"`
+		Content        string                `json:"content"`
+		Release        string                `json:"release"`
+		Host           string                `json:"host"`
+		Item           config.Item           `json:"item"`
+		Samples        []engine.TestSample   `json:"samples"`
+		Dataway        *config.Dataway       `json:"dataway"`
+		Restart        bool                  `json:"restart"`
+		ConfirmDataway bool                  `json:"confirm_dataway"`
 	}
 	releases := r.Method == http.MethodGet && r.URL.Path == "/console/api/releases"
 	workspace := r.Method == http.MethodGet && r.URL.Path == "/console/api/workspace"
@@ -209,11 +214,11 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		unlock()
 		candidate, cleanup, err := g.prepareConsole(ctx, draft)
 		if err != nil {
-			consoleJSON(w, 200, map[string]any{"draft": draft, "configuration": g.ConfigurationStatus(ctx), "error": err.Error()})
+			consoleJSON(w, 200, map[string]any{"draft": redactConsoleDraft(draft), "configuration": g.ConfigurationStatus(ctx), "error": err.Error()})
 			return
 		}
 		defer cleanup()
-		consoleJSON(w, 200, map[string]any{"draft": draft, "effective": consoleEffective(candidate), "report": candidate.Report, "configuration": g.ConfigurationStatus(ctx)})
+		consoleJSON(w, 200, map[string]any{"draft": redactConsoleDraft(draft), "effective": consoleEffective(candidate), "report": candidate.Report, "configuration": g.ConfigurationStatus(ctx)})
 		return
 	}
 	if request.Expected == "" || request.Expected != draft.Revision {
@@ -222,7 +227,28 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "PUT /console/api/zabbix":
-		err = g.saveConsoleZabbix(draft, request.Zabbix, request.Content)
+		updateAPI := request.UpdateZabbix == nil || *request.UpdateZabbix
+		err = g.saveConsoleZabbixSettings(ctx, draft, updateAPI, request.Zabbix, request.Content, request.UpdateForward, request.ZabbixForward)
+	case "PUT /console/api/zabbix-forward":
+		err = g.saveConsoleZabbixSettings(ctx, draft, false, nil, "", true, request.ZabbixForward)
+	case "POST /console/api/zabbix-forward-test":
+		if request.ZabbixForward == nil {
+			consoleError(w, 400, fmt.Errorf("Zabbix forward configuration is required"))
+			return
+		}
+		settings, testErr := g.consoleZabbixForward(ctx, *request.ZabbixForward, true)
+		if testErr != nil {
+			consoleError(w, 422, testErr)
+			return
+		}
+		unlock()
+		result, testErr := g.forwarder.Probe(ctx, settings, request.Host)
+		if testErr != nil {
+			consoleError(w, 422, testErr)
+			return
+		}
+		consoleJSON(w, 200, result)
+		return
 	case "POST /console/api/zabbix-test":
 		if request.Zabbix == nil {
 			consoleError(w, 400, fmt.Errorf("Zabbix configuration is required"))
@@ -321,6 +347,7 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			consoleError(w, 400, fmt.Errorf("configuration document is required"))
 			return
 		}
+		restoreRedactedDraftSecrets(request.Document, draft.Document)
 		draft.Document = request.Document
 		err = g.protectSNMPCredentials(draft.Document)
 		if err == nil {
@@ -382,7 +409,10 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		draft.BaseDigest = assessment.Hash(string(source))
-		err = g.saveConsoleDraft(draft)
+		err = g.protectSNMPCredentials(draft.Document)
+		if err == nil {
+			err = g.saveConsoleDraft(draft)
+		}
 	case "POST /console/api/import":
 		part := &config.Config{}
 		if err = part.ImportBytes([]byte(request.Content)); err != nil {
@@ -510,5 +540,5 @@ func (g *Gateway) consoleAPI(w http.ResponseWriter, r *http.Request) {
 		consoleError(w, 500, err)
 		return
 	}
-	consoleJSON(w, 200, next)
+	consoleJSON(w, 200, redactConsoleDraft(next))
 }

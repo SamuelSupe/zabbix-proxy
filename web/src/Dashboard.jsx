@@ -1,4 +1,5 @@
-import {msg} from './i18n.js';
+import useFeedback from './useFeedback.js';
+import {currentLanguage, msg} from './i18n.js';
 import React, { useEffect, useState } from 'react';
 import { api } from './api';
 const metric = (key) => (s) => s.values[key] ?? null;
@@ -40,8 +41,8 @@ const deliveryCharts = [
 
 function Trend({label, samples, series}) {
   const max = Math.max(1, ...series.flatMap(s => s.values.filter(Number.isFinite)));
-  const first = samples[0]?.time;
-  const span = Math.max(1, samples.at(-1)?.time - first);
+  const first = samples[0]?.time ?? 0;
+  const span = Math.max(1, (samples.at(-1)?.time ?? first) - first);
   const x = i => 2 + 296 * (samples[i].time - first) / span;
   const y = value => 62 - 54 * value / max;
   return <svg viewBox="0 0 300 68" preserveAspectRatio="none" role="img" aria-label={msg('{0}趋势', label)}>
@@ -90,9 +91,9 @@ function DeliveryChart({spec, samples}) {
     </li>)}</ul>
   </article>;
 }
-export default function Dashboard() {
+export default function Dashboard({onUnauthorized}) {
   const [samples, setSamples] = useState([]),
-    [error, setError] = useState(''),
+    [error, setError] = useFeedback(),
     [minutes, setMinutes] = useState(15),
     [filter, setFilter] = useState(''),
     [detail, setDetail] = useState('');
@@ -101,13 +102,20 @@ export default function Dashboard() {
     let timer;
     async function poll() {
       try {
-        setSamples(await api('dashboard', 'GET', undefined, { signal: ctrl.signal }));
-        setError('');
+        const data = await api('dashboard', 'GET', undefined, { signal: ctrl.signal });
+        if (!ctrl.signal.aborted) {
+          setSamples(Array.isArray(data) ? data : []);
+          setError('');
+        }
       } catch (e) {
-        if (!ctrl.signal.aborted) setError(e.message);
-      } finally {
-        if (!ctrl.signal.aborted) timer = setTimeout(poll, 5000);
+        if (ctrl.signal.aborted) return;
+        if (e.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        setError(e.message);
       }
+      if (!ctrl.signal.aborted) timer = setTimeout(poll, 5000);
     }
     poll();
     return () => {
@@ -115,13 +123,14 @@ export default function Dashboard() {
       clearTimeout(timer);
     };
   }, []);
-  const last = samples.at(-1),
+  const list = Array.isArray(samples) ? samples : [],
+    last = list.at(-1),
     values = last?.values || {},
-    shown = samples.filter((s) => last.time - s.time <= minutes * 60000);
+    shown = last ? list.filter((s) => last.time - s.time <= minutes * 60000) : [];
   return (
     <section className="dashboard">
       <div className="section-title">
-        <span>{error || (!last ? msg('等待采样') : msg('最近采样 {0}', new Date(last.time).toLocaleTimeString()))}</span>
+        <span>{error || (!last ? msg('等待采样') : msg('最近采样 {0}', new Date(last.time).toLocaleTimeString(currentLanguage())))}</span>
         <select aria-label={msg('时间范围')} value={minutes} onChange={(e) => setMinutes(+e.target.value)}>
           {[1, 5, 15].map((m) => (
             <option key={m} value={m}>

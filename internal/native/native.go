@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"runtime/cgo"
@@ -34,6 +35,7 @@ type TLSConfig struct {
 	Keys               []PSK
 	ServerKeys         map[string]string
 	ClientIdentity     string
+	ServerName         string
 	Deadline           time.Time
 	Context            context.Context
 }
@@ -219,6 +221,29 @@ func TLS(tcp *net.TCPConn, c TLSConfig, server bool) (*Conn, error) {
 		return nil, fmt.Errorf("TLS: cannot initialize connection")
 	}
 	conn.ssl = z
+	if !server && c.ClientIdentity == "" && c.ServerName != "" {
+		serverName := strings.TrimSpace(c.ServerName)
+		if strings.HasPrefix(serverName, "[") && strings.HasSuffix(serverName, "]") {
+			serverName = serverName[1 : len(serverName)-1]
+		}
+		if serverName == "" || strings.ContainsAny(serverName, "\x00\r\n") {
+			return nil, fmt.Errorf("TLS: invalid server name")
+		}
+		isIP := C.int(0)
+		if addr, err := netip.ParseAddr(serverName); err == nil {
+			if addr.Zone() != "" {
+				return nil, fmt.Errorf("TLS: invalid server name")
+			}
+			serverName = addr.String()
+			isIP = 1
+		}
+		cname := C.CString(serverName)
+		ok := C.zset_servername(z, cname, isIP)
+		C.free(unsafe.Pointer(cname))
+		if ok != 1 {
+			return nil, fmt.Errorf("TLS: cannot configure server name verification")
+		}
+	}
 	err := conn.handshake()
 	if c.Context != nil && c.Context.Err() != nil {
 		return nil, c.Context.Err()
@@ -653,11 +678,15 @@ func EvalWorker() error {
 			compiled = map[string]string{}
 			clear(failures)
 		}
-		if engine != nil {
+		if engine != nil && strings.IndexByte(req.CacheKey, 0) >= 0 {
+			out.Error = "invalid JavaScript cache key"
+		} else if engine != nil {
 			if req.Prune {
 				keep := map[string]bool{req.CacheKey: true}
 				for _, key := range req.Keys {
-					keep[key] = true
+					if strings.IndexByte(key, 0) < 0 {
+						keep[key] = true
+					}
 				}
 				for key := range compiled {
 					if !keep[key] {

@@ -182,7 +182,11 @@ func TestXMLImportEmptyContainersAndSignificantWhitespace(t *testing.T) {
 
 func TestMacroSNMPCredentialPathAndContextMacroAgentAddress(t *testing.T) {
 	dir := t.TempDir()
-	secretPath := filepath.Join(t.TempDir(), "comm.secret")
+	credsDir := filepath.Join(dir, "creds")
+	if err := os.MkdirAll(credsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(credsDir, "comm.secret")
 	if err := os.WriteFile(secretPath, []byte("mycomm\n"), 0600); err != nil {
 		t.Fatal(err)
 	}

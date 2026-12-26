@@ -12,7 +12,7 @@ These are existing repository results. Building this site does not rerun those t
 | [Three-version native matrix](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/native-matrix-20261118.md) | Historical result of 78/78, with 26 cases each on 6.0.49, 7.0.32, and 7.4.16. |
 | [Official-template migration](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/compatibility.md) | Representative MySQL, PostgreSQL, Generic Network Device, and Cisco IOS checks and recovery paths. |
 | [Real agents](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/agent-compatibility-20261107.md) | Official Agent and Agent 2, active refresh, log cursors, and rotation. |
-| [Runtime regressions](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/runtime-regressions.md) | Delivery, state recovery, and runtime boundaries. |
+| [Runtime regressions](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/runtime-regressions.md) | Delivery, state recovery, runtime boundaries, Go 1.27.5 validation, and v1.2.0 security hardening. |
 | [Failover drills](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/shared-nothing-ha.md) | Domain isolation, failover, and receipt reconciliation. |
 
 ## Reproduce on Linux

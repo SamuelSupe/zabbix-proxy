@@ -16,12 +16,15 @@ import Editor from './Editor';
 import Publish,{SourceReport} from './Publish';
 import useConsoleRoute from './useConsoleRoute';
 
-function Login({onLogin, picker}){
+function Login({onLogin, onLoginError, picker}){
  const [token,setToken]=useState(''),[error,setError]=useFeedback(),[busy,setBusy]=useState(false);
  async function submit(event){
   event.preventDefault();setBusy(true);setError('');
-  try{await api('session','POST',{token});setToken('');await onLogin();}
-  catch(err){setError(err.message);}finally{setBusy(false);}
+  try{await api('session','POST',{token});setToken('');}
+  catch(err){setError(err.message);setBusy(false);return;}
+  try{await onLogin();}
+  catch(err){if(err.status===401)setError(err.message);else onLoginError(err.message);}
+  finally{setBusy(false);}
  }
  return <div className="login-screen"><aside><Brand/></aside><main><form onSubmit={submit}>{picker}
   <h2>{msg("登录配置控制台")}</h2><p>{msg("使用网关配置的管理员令牌。")}</p>
@@ -42,11 +45,12 @@ export default function App(){
  const [search,setSearch]=useState(''),[statusFilter,setStatusFilter]=useState('all'),[sourceFilter,setSourceFilter]=useState('all'),[selected,setSelected]=useState('');
  const [editing,setEditing]=useState(null),[editorDirty,setEditorDirty]=useState(false),[preview,setPreview]=useState(null),[busyCount,setBusyCount]=useState(0);
  const busy=busyCount>0;
- const previewSeqRef=useRef(0),modalSeqRef=useRef(0);
+ const sessionSeqRef=useRef(0),loadSeqRef=useRef(0),loadAbortRef=useRef(null),previewSeqRef=useRef(0),modalSeqRef=useRef(0);
  const [formVersion,setFormVersion]=useState(0),[loadVersion,setLoadVersion]=useState(0),[reviewSaved,setReviewSaved]=useState(false),[reviewReturn,setReviewReturn]=useState('');
  const [message,setMessage]=useFeedback(),[error,setError]=useFeedback(),[modal,setModal]=useState(null),[text,setText]=useState(''),[modalError,setModalError]=useFeedback(),[confirmation,setConfirmation]=useState(null);
  function clearSession(){
-  previewSeqRef.current++;modalSeqRef.current++;
+  sessionSeqRef.current++;loadSeqRef.current++;previewSeqRef.current++;modalSeqRef.current++;
+  loadAbortRef.current?.abort();loadAbortRef.current=null;
   setConfirmation(current=>{current?.resolve(false);return null;});
   setAuth(false);setWorkspace(null);setStatus(null);setStatusError('');setReleases([]);
   setEditing(null);setEditorDirty(false);setPreview(null);setModal(null);setText('');setModalError('');
@@ -74,41 +78,70 @@ export default function App(){
   setEditing(null);setEditorDirty(false);setError('');
  }
  async function load(){
+  loadAbortRef.current?.abort();
+  const controller=new AbortController();
+  loadAbortRef.current=controller;
+  const sessionSeq=sessionSeqRef.current,seq=++loadSeqRef.current;
   previewSeqRef.current++;
-  const [w,s,history]=await Promise.all([api('workspace'),api('status'),api('releases')]);
-  setWorkspace(w);setStatus(s);setStatusError('');setReleases(history);setAuth(true);setPreview(null);setLoadVersion(v=>v+1);
-  if(w.error)setError(w.error);
+  const [rawW,s,history]=await Promise.all([
+   api('workspace','GET',undefined,{signal:controller.signal}),
+   api('status','GET',undefined,{signal:controller.signal}),
+   api('releases','GET',undefined,{signal:controller.signal})
+  ]);
+  if(sessionSeq!==sessionSeqRef.current||seq!==loadSeqRef.current)return null;
+  const w=rawW?.draft&&(!rawW.draft.document||typeof rawW.draft.document!=='object'||Array.isArray(rawW.draft.document))?{...rawW,draft:{...rawW.draft,document:{}}}:rawW;
+  setWorkspace(w);setStatus(s);setStatusError('');setReleases(Array.isArray(history)?history:[]);setAuth(true);setPreview(null);setLoadVersion(v=>v+1);
+  if(w?.error)setError(w.error);
   return w;
  }
- useEffect(()=>{load().catch(err=>{if(err.status===401)clearSession();else{setAuth(true);setError(err.message);}});},[]);
  useEffect(()=>{
-  if(!auth)return;
+  load().catch(err=>{
+   if(err?.name==='AbortError')return;
+   if(err.status===401)clearSession();
+   else{setAuth(true);setError(err.message);}
+  });
+  return()=>{loadAbortRef.current?.abort();};
+ },[]);
+ const hasWorkspace=Boolean(workspace);
+ useEffect(()=>{
+  if(!auth||!hasWorkspace)return;
   let cancelled=false,controller=null,timer=null;
+  const sessionSeq=sessionSeqRef.current;
   const poll=async()=>{
    controller=new AbortController();
    try{
     const value=await api('status','GET',undefined,{signal:controller.signal});
-    if(!cancelled){setStatus(value);setStatusError('');}
+    if(!cancelled&&sessionSeq===sessionSeqRef.current){setStatus(value);setStatusError('');}
    }catch(err){
-    if(cancelled||err?.name==='AbortError')return;
+    if(cancelled||err?.name==='AbortError'||sessionSeq!==sessionSeqRef.current)return;
     if(err.status===401){clearSession();return;}
     setStatusError(()=>msg("运行状态刷新失败，当前显示上次读取结果：{0}", diagnostic(err.message)));
    }
-   if(!cancelled)timer=setTimeout(poll,5000);
+   if(!cancelled&&sessionSeq===sessionSeqRef.current)timer=setTimeout(poll,5000);
   };
   timer=setTimeout(poll,5000);
   return()=>{cancelled=true;clearTimeout(timer);controller?.abort();};
- },[auth]);
+ },[auth,hasWorkspace]);
  async function action(fn,success,keepFeedback=false){
+  const sessionSeq=sessionSeqRef.current;
   setBusyCount(count=>count+1);if(!keepFeedback){setError('');setMessage('');}
-  try{await fn();if(success)setMessage(msg(success));return true;}
-  catch(err){if(err.status===401){clearSession();return false;}setError(diagnostic(err.message));if(err.preview)setPreview(err.preview);return false;}
+  try{await fn();if(success&&sessionSeq===sessionSeqRef.current)setMessage(success);return true;}
+  catch(err){
+   if(err?.name==='AbortError')return false;
+   if(err.status===401){clearSession();return false;}
+   if(sessionSeq===sessionSeqRef.current){
+    setError(err.message);
+    if(err.preview?.report?.schema_version)setPreview(err.preview);
+   }
+   return false;
+  }
   finally{setBusyCount(count=>Math.max(0,count-1));}
  }
  async function saveDocument(document){await api('workspace','PUT',{expected:workspace.draft.revision,document});return load();}
  async function saveObject(row,value){
   return action(async()=>{
-   const next=await saveDocument(putObject(workspace.draft.document,page,row,value));
+   const next=await saveDocument(putObject(workspace.draft?.document,page,row,value));
+   if(!next)return;
    const identity=['hosts','snmp'].includes(page)?'host':page==='templates'?'name':page==='triggers'?'id':'key';
    const target=rowsFor(next,page,templateScope).find(entry=>(page==='triggers'?triggerIdentity(entry.value)===triggerIdentity(value):entry.value[identity]===value[identity])&&(!scopedPages.includes(page)||(entry.host===row.host&&entry.template===row.template)));
    const cleared=[];
@@ -124,26 +157,34 @@ export default function App(){
  }
  async function saveDestination(value,content,prometheus_token,retarget){
   if(retarget && !await ask(msg('更换地址或凭据后，该渠道尚未确认的积压数据也会发往新目标。'),msg('保存并生效'),msg('继续编辑')))return;
+  const sessionSeq=sessionSeqRef.current;
   return action(async()=>{
    await api('targets','PUT',{expected:workspace.draft.revision,dataway:value,content,prometheus_token,confirm_dataway:retarget});
-   await load();setFormVersion(v=>v+1);setEditorDirty(false);
+   if(await load()&&sessionSeq===sessionSeqRef.current){setFormVersion(v=>v+1);setEditorDirty(false);}
   },'转发目标已保存并生效。');
  }
- async function saveZabbix(value,content){
-  return action(async()=>{await api('zabbix','PUT',{expected:workspace.draft.revision,zabbix:value,content});await load();setFormVersion(v=>v+1);setEditorDirty(false);setReviewReturn('zabbix');setReviewSaved(true);});
+ async function saveZabbix(value,content,options={}){
+  const sessionSeq=sessionSeqRef.current;
+  return action(async()=>{
+   const body={expected:workspace.draft.revision,zabbix:value,content};
+   if(typeof options.updateZabbix==='boolean')body.update_zabbix=options.updateZabbix;
+   if(options.updateForward){body.update_forward=true;body.zabbix_forward=options.forward;}
+   await api('zabbix','PUT',body);
+   if(await load()&&sessionSeq===sessionSeqRef.current){setFormVersion(v=>v+1);setEditorDirty(false);setReviewReturn('zabbix');setReviewSaved(true);}
+  });
  }
  async function refreshZabbix(){
+  const sessionSeq=sessionSeqRef.current;
   return action(async()=>{
    const seq=++previewSeqRef.current;
    const result=await api('zabbix-refresh','POST',{expected:workspace.draft.revision});
    const fresh=await api('status');
-   if(seq===previewSeqRef.current){setStatus(fresh);setPreview(result);}
-   await navigate('publish');
+   if(sessionSeq===sessionSeqRef.current&&seq===previewSeqRef.current){setStatus(fresh);setPreview(result);await navigate('publish');}
   });
  }
  async function remove(row){
   if(!await ask(msg("移除本地定义后，将恢复模板或导入来源的配置；应用更改后生效。"),msg("移除本地定义"),msg("取消")))return;
-  await action(async()=>{await saveDocument(removeObject(workspace.draft.document,page,row));setEditing(null);setEditorDirty(false);},"已移除本地定义，应用更改后生效。");
+  await action(async()=>{await saveDocument(removeObject(workspace.draft?.document,page,row));setEditing(null);setEditorDirty(false);},"已移除本地定义，应用更改后生效。");
  }
  function create(){
   let value={};const host=hostScope||workspace.effective?.hosts?.[0]?.host;
@@ -158,21 +199,28 @@ export default function App(){
   }
   edit({value,template:templateScope||undefined,host:scopedPages.includes(page)&&!templateScope?host:undefined,local:{},isNew:true});
  }
- async function openActive(){await action(async()=>setModal({kind:'active',report:await api('active')}));}
+ async function openActive(){
+  const sessionSeq=sessionSeqRef.current,seq=++modalSeqRef.current;
+  await action(async()=>{
+   const report=await api('active');
+   if(sessionSeq===sessionSeqRef.current&&seq===modalSeqRef.current)setModal({kind:'active',report});
+  });
+ }
  function openSources(row){
   const query=row.template|| (['hosts','snmp'].includes(page)?row.value.host:page==='templates'?row.value.name:(row.value.key||row.value.id||row.value.name||'').split('[')[0]);
   setModal({kind:'sources',report:workspace.report,host:row.host||'',query});
  }
  async function previewChanges(keepFeedback=false){
-  const seq=++previewSeqRef.current;
+  const sessionSeq=sessionSeqRef.current,seq=++previewSeqRef.current;
   await action(async()=>{
    const next=await api('preview','POST',{expected:workspace.draft.revision});
-   if(seq===previewSeqRef.current)setPreview(next);
+   if(sessionSeq===sessionSeqRef.current&&seq===previewSeqRef.current)setPreview(next);
   },null,keepFeedback);
  }
  async function publish(confirmDataway=false,restart=false){
   if(restart&&!await ask(msg("写入配置并重启 Proxy？采集将短暂中断。"),msg("重启应用"),msg("取消")))return;
-  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway,restart});if(restart){setMessage(msg("已写入 YAML，Proxy 正在重启。"));setPreview(null);setTimeout(()=>load().catch(()=>setMessage(msg("请使用生效的管理地址刷新页面。"))),5000);return}await load();setReviewReturn('');if(result.error)setError(result.error);},restart?null:"更改已应用。");
+  const sessionSeq=sessionSeqRef.current;
+  await action(async()=>{const result=await api('publish','POST',{expected:workspace.draft.revision,plan_hash:preview.plan_hash,confirm_dataway:confirmDataway,restart});if(restart){if(sessionSeq===sessionSeqRef.current){setMessage("已写入 YAML，Proxy 正在重启。");setPreview(null);setTimeout(()=>{if(sessionSeq===sessionSeqRef.current)load().catch(()=>{if(sessionSeq===sessionSeqRef.current)setMessage("请使用生效的管理地址刷新页面。");});},5000);}return;}await load();setReviewReturn('');if(result.error)setError(result.error);},restart?null:"更改已应用。");
  }
  async function discard(){
   if(!await ask(msg("放弃尚未应用的更改？已生效配置不受影响。"),msg("放弃更改"),msg("保留更改")))return;
@@ -192,16 +240,27 @@ export default function App(){
   modalSeqRef.current++;setModal(null);
  }
  async function submitModal(){
+  const sessionSeq=sessionSeqRef.current,seq=modalSeqRef.current,kind=modal.kind;
   setModalError('');setBusyCount(count=>count+1);
   try{
-   if(['import','market'].includes(modal.kind)){await api('import','POST',{expected:workspace.draft.revision,content:text});await load();modalSeqRef.current++;setModal(null);setMessage("配置已导入，应用更改后生效。本地显式字段保持优先。");}
-  }catch(err){if(err.status===401){clearSession();return;}setModalError(err.message);}finally{setBusyCount(count=>Math.max(0,count-1));}
+   if(['import','market'].includes(kind)){
+    const payload={expected:workspace.draft.revision,content:text};
+    const limit=kind==='import'?(2<<20):(8<<20);
+    if(new TextEncoder().encode(JSON.stringify(payload)).length>limit)throw new Error(kind==='import'?"导入文件不能超过 2 MiB。":"请求失败");
+    await api('import','POST',payload);await load();
+    if(sessionSeq===sessionSeqRef.current&&seq===modalSeqRef.current){modalSeqRef.current++;setModal(null);setMessage("配置已导入，应用更改后生效。本地显式字段保持优先。");}
+   }
+  }catch(err){
+   if(err?.name==='AbortError')return;
+   if(err.status===401){clearSession();return;}
+   if(sessionSeq===sessionSeqRef.current&&seq===modalSeqRef.current)setModalError(err.message);
+  }finally{setBusyCount(count=>Math.max(0,count-1));}
  }
  const marketAvailable=page==='templates';
  const allRows=useMemo(()=>workspace&&!['dashboard','publish','dataway','zabbix','correlations'].includes(page)?rowsFor(workspace,page,templateScope):[],[workspace,page,templateScope]);
  const filtered=useMemo(()=>filterRows(allRows,{host:scopedPages.includes(page)?hostScope:'',state:statusFilter,source:sourceFilter,query:search}),[allRows,page,hostScope,statusFilter,sourceFilter,search,language]);
- if(auth===false)return <Login onLogin={load} picker={picker}/>;
- if(!workspace)return <div className="loading"><Brand/>{picker}<p>{error||msg("正在读取配置…")}</p><Button onClick={()=>action(load)}>{msg("重新加载")}</Button></div>;
+ if(auth===false)return <Login onLogin={load} onLoginError={msg=>{setAuth(true);setError(msg);}} picker={picker}/>;
+ if(!workspace)return <div className="loading"><Brand/>{picker}<p>{error||msg("正在读取配置…")}</p><Button disabled={busy} onClick={()=>action(load)}>{busy?msg("正在读取配置…"):msg("重新加载")}</Button></div>;
  const configuration=status?.configuration||workspace.configuration;
  const contextHost=editing?.template||templateScope||editing?.host||hostScope;
  const contextTemplate=Boolean(editing?.template||templateScope);
@@ -234,14 +293,14 @@ export default function App(){
     {(pending&&!unsaved)&&<div className="draft-bar workspace-state" aria-label={msg("配置状态")}><span><i className="dot warning"/>{unsaved?msg("修改尚未保存"):stateLabel}</span>{workspace.draft.conflict&&<span>{msg("源文件已变化，请在“配置”中处理冲突。")}</span>}</div>}
     {configuration.using_last_valid&&configuration.last_error&&page!=='publish'&&<Notice error>{msg("来源配置更新失败，正在使用上次生效配置。")}<button className="text-button" onClick={()=>navigate('publish')}>{msg("查看配置诊断")}</button></Notice>}
     {message&&<Notice>{message}</Notice>}{error&&<Notice error>{error}</Notice>}{statusError&&<Notice error>{statusError}</Notice>}
-    {page==='dashboard'?<Dashboard/>:page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},"已保存，应用更改后生效。")} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='publish'?<div className="workspace-panel"><ResourceForm key={workspace.draft.revision} document={workspace.draft.document} busy={busy} onDirty={setEditorDirty} onSave={saveDocument} action={action}/><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} dirty={editorDirty}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} onUnauthorized={clearSession} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
+    {page==='dashboard'?<Dashboard onUnauthorized={clearSession}/>:page==='correlations'?<Correlations key={workspace.draft.revision+'|'+formVersion} workspace={workspace} busy={busy} onSave={document=>action(async()=>{await saveDocument(document);setEditorDirty(false);},"已保存，应用更改后生效。")} onDirtyChange={setEditorDirty} onReview={()=>navigate('publish')} confirm={ask}/>:page==='zabbix'?<ZabbixServer key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveZabbix} onRefresh={refreshZabbix} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='dataway'?<Dataway key={workspace.draft.revision+'|'+formVersion} workspace={workspace} status={status} busy={busy} onSave={saveDestination} onReview={()=>navigate('publish')} onDirtyChange={setEditorDirty} onUnauthorized={clearSession}/>:page==='publish'?<div className="workspace-panel"><ResourceForm key={workspace.draft.revision} document={workspace.draft?.document||{}} busy={busy} onDirty={setEditorDirty} onSave={saveDocument} action={action} onUnauthorized={clearSession}/><Publish workspace={workspace} preview={preview} onPublish={publish} busy={busy} releases={releases} onRestore={restore} onDiscard={discard} activeRevision={configuration.active_revision} status={status} onNavigate={navigate} onActive={openActive} dirty={editorDirty}/></div>:editing?<Editor key={page+'|'+(editing.key||'new')} page={page} row={editing} workspace={workspace} onSave={saveObject} onRemove={remove} onCancel={leaveEditor} onDirtyChange={setEditorDirty} onUnauthorized={clearSession} busy={busy}/>:<Lists key={page} page={page} rows={filtered} total={allRows.length} workspace={workspace} selected={selected} onSelect={selectRow} onEdit={edit} onNavigate={navigate} onSources={openSources} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sourceFilter={sourceFilter} setSourceFilter={setSourceFilter} hostScope={hostScope} templateScope={templateScope} onScopeChange={scope=>navigate(page,scope.startsWith('template:')?{template:scope.slice(9)}:{host:scope.startsWith('host:')?scope.slice(5):'',template:''})}/>}
    </main>
   </div>
   {modal&&<Modal title={modal.kind==='active'?msg("生效配置与字段来源"):modal.kind==='sources'?msg("待应用配置的字段来源"):modal.kind==='chooseHost'?msg("选择配置对象"):modal.kind==='market'?msg("模板市场"):msg("导入 Zabbix 配置")} onClose={closeModal} wide={modal.kind!=='chooseHost'}>
-   {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:msg("主机 · {0}", h.host)})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:msg("模板 · {0}", t.name)}))].map(owner=><button key={owner.label} onClick={async()=>{await navigate(page,{host:owner.host||'',template:owner.template||''});edit({value:defaultScopedObject(page,workspace,owner),host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
+   {['active','sources'].includes(modal.kind)?<SourceReport key={modal.kind} report={modal.report} initialHost={modal.host} initialQuery={modal.query}/>:modal.kind==='chooseHost'?<div className="host-picker">{[...(workspace.effective?.hosts||[]).map(h=>({host:h.host,label:msg("主机 · {0}", h.host)})),...(workspace.effective?.templates||[]).map(t=>({template:t.name,label:msg("模板 · {0}", t.name)}))].map(owner=><button key={owner.label} onClick={async()=>{if(await moveRoute(page,{host:owner.host||'',template:owner.template||''})){edit({value:defaultScopedObject(page,workspace,owner),host:owner.host,template:owner.template,local:{},isNew:true});setModal(null);}}}>{owner.label}<Icon name="chevron"/></button>)}</div>:<>
     {modal.kind!=='market'&&<Notice>{msg("粘贴 Zabbix 导出的 YAML、JSON 或 XML，导入到独立来源并保留原始内容。本地显式字段优先。")}</Notice>}
-    {modal.kind==='market'&&<React.Suspense fallback={<p>{msg('正在加载模板浏览器…')}</p>}><TemplateCatalog onLoad={setText} onError={setModalError}/></React.Suspense>}
-    {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;if(file.size>(2<<20)){setModalError(msg("导入文件不能超过 2 MiB。"));return;}const seq=modalSeqRef.current;try{const content=await file.text();if(seq===modalSeqRef.current){setModalError('');setText(content);}}catch{if(seq===modalSeqRef.current)setModalError(msg("读取本地文件失败。"));}}}/></Field>}
+    {modal.kind==='market'&&<React.Suspense fallback={<p>{msg('正在加载模板浏览器…')}</p>}><TemplateCatalog onLoad={setText} onError={setModalError} onUnauthorized={clearSession}/></React.Suspense>}
+    {modal.kind==='import'&&<Field label={msg("读取本地文件")}><input type="file" accept=".yaml,.yml,.json,.xml" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;if(file.size>(2<<20)){setModalError("导入文件不能超过 2 MiB。");return;}const seq=modalSeqRef.current;try{const content=await file.text();if(seq===modalSeqRef.current){setModalError('');setText(content);}}catch{if(seq===modalSeqRef.current)setModalError("读取本地文件失败。");}}}/></Field>}
     {modal.kind!=='market'&&<textarea className="code raw-editor" aria-label={msg("导出配置内容")} value={text} onChange={e=>setText(e.target.value)} spellCheck="false"/>}
     {modalError&&<Notice error>{modalError}</Notice>}<div className="modal-actions"><Button onClick={closeModal} disabled={busy}>{msg("取消")}</Button><Button primary onClick={submitModal} disabled={busy||(!text.trim()&&modal.kind==='market')}>{busy?msg("正在保存…"):msg("导入")}</Button></div>
    </>}

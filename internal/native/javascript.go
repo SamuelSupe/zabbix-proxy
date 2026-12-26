@@ -132,7 +132,9 @@ func zjs_call_go(payload *C.char, size C.size_t, reply *C.zjs_reply) {
 		Args []json.RawMessage
 	}
 	result := map[string]any{}
-	if err := json.Unmarshal(unsafe.Slice((*byte)(unsafe.Pointer(payload)), int(size)), &request); err != nil {
+	if uint64(size) > maxScriptBridgeBytes {
+		result["error"] = "JavaScript native bridge request exceeds 48 MiB"
+	} else if err := json.Unmarshal(unsafe.Slice((*byte)(unsafe.Pointer(payload)), int(size)), &request); err != nil {
 		result["error"] = "invalid native bridge request"
 	} else {
 		value, err := javascriptCall(request.Op, request.Args)
@@ -154,7 +156,17 @@ func zjs_call_go(payload *C.char, size C.size_t, reply *C.zjs_reply) {
 	}
 	body, err := json.Marshal(result)
 	if err != nil {
+		if reply.text != nil {
+			C.free(unsafe.Pointer(reply.text))
+			reply.text, reply.text_size = nil, 0
+		}
 		body = []byte(`{"error":"native result encoding failed"}`)
+	} else if len(body) > maxScriptBridgeBytes {
+		if reply.text != nil {
+			C.free(unsafe.Pointer(reply.text))
+			reply.text, reply.text_size = nil, 0
+		}
+		body = []byte(`{"error":"JavaScript native bridge response exceeds 48 MiB"}`)
 	}
 	reply.json = C.CString(asciiJSON(body))
 }
@@ -196,6 +208,7 @@ func asciiJSON(body []byte) string {
 }
 
 const maxScriptHTTPBytes = 32 << 20
+const maxScriptBridgeBytes = 48 << 20
 
 // Leave ordinary UTF-8 in the libcurl buffer. Match the old JSON bridge's
 // replacement of invalid bytes and Duktape's surrogate-pair string semantics.
@@ -296,17 +309,30 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(value) > maxScriptHTTPBytes || base64.StdEncoding.EncodedLen(len(value)) > maxScriptHTTPBytes {
+			return nil, fmt.Errorf("base64 input exceeds 32 MiB")
+		}
 		return base64.StdEncoding.EncodeToString(value), nil
 	case "atob":
-		decoded, err := base64.StdEncoding.DecodeString(text(0))
+		raw := text(0)
+		if len(raw) > maxScriptBridgeBytes || base64.StdEncoding.DecodedLen(len(raw)) > maxScriptHTTPBytes+3 {
+			return nil, fmt.Errorf("base64 input exceeds 32 MiB")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(raw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid base64")
+		}
+		if len(decoded) > maxScriptHTTPBytes {
+			return nil, fmt.Errorf("base64 output exceeds 32 MiB")
 		}
 		return decoded, nil
 	case "md5", "sha256":
 		value, err := jsBinary(arg(0))
 		if err != nil {
 			return nil, err
+		}
+		if len(value) > maxScriptHTTPBytes {
+			return nil, fmt.Errorf("hash input exceeds 32 MiB")
 		}
 		if op == "md5" {
 			sum := md5.Sum(value)
@@ -322,6 +348,9 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		data, err := jsBinary(arg(2))
 		if err != nil {
 			return nil, err
+		}
+		if len(key) > maxScriptHTTPBytes || len(data) > maxScriptHTTPBytes {
+			return nil, fmt.Errorf("HMAC input exceeds 32 MiB")
 		}
 		var algorithm func() hash.Hash
 		switch text(0) {
@@ -342,6 +371,9 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 		data, err := jsBinary(arg(2))
 		if err != nil {
 			return nil, err
+		}
+		if len(data) > maxScriptHTTPBytes {
+			return nil, fmt.Errorf("signature input exceeds 32 MiB")
 		}
 		encoded := strings.ReplaceAll(text(1), `\n`, "\n")
 		var unquoted string
@@ -408,6 +440,9 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(data) > maxScriptHTTPBytes {
+				return nil, fmt.Errorf("HTTP request body exceeds 32 MiB")
+			}
 		}
 		if len(headers) == 0 && hasData {
 			kind := "text/plain"
@@ -416,30 +451,29 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 			}
 			headers = []string{"Content-Type: " + kind}
 		}
-		var pointers []*C.char
-		cstr := func(s string) *C.char { p := C.CString(s); pointers = append(pointers, p); return p }
-		defer func() {
-			for _, p := range pointers {
-				C.free(unsafe.Pointer(p))
-			}
-		}()
 		proxy := text(5)
 		setProxy := 0
 		if string(arg(5)) != "null" {
 			setProxy = 1
 		}
-		present := 0
-		if hasData {
-			present = 1
+		if setProxy == 1 {
+			if err := validateScriptHTTPProxy(proxy); err != nil {
+				return nil, err
+			}
 		}
-		var responseSize C.size_t
-		var status C.long
-		var responseHeaders, problem *C.char
+		username, password := text(7), text(8)
+		if strings.ContainsAny(username, "\x00\r\n") || strings.ContainsAny(password, "\x00\r\n") {
+			return nil, fmt.Errorf("invalid HTTP credentials")
+		}
 		method := strings.ToUpper(text(1))
 		if method == "" || strings.ContainsAny(method, "\x00\r\n \t") {
 			return nil, fmt.Errorf("invalid HTTP method")
 		}
 		target := text(2)
+		curURL, err := validateScriptHTTPTarget(target)
+		if err != nil {
+			return nil, err
+		}
 		restricted := 0
 		if origins, configured := os.LookupEnv(scriptHTTPOrigins); configured {
 			if !allowedScriptHTTP(target, origins) || proxy != "" {
@@ -447,32 +481,182 @@ func javascriptCall(op string, args []json.RawMessage) (any, error) {
 			}
 			restricted = 1
 		}
-		timeout := time.Until(workerDeadline).Milliseconds()
-		if timeout <= 0 {
-			return nil, fmt.Errorf("HTTP request exceeds JavaScript execution deadline")
-		}
-		response := C.zhttp_request(workerRequests[id], cstr(target), cstr(method), (*C.char)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), C.int(present), cstr(strings.Join(headers, "\n")), cstr(proxy), C.int(setProxy), C.int(restricted), C.long(auth), cstr(text(7)), cstr(text(8)), C.long(timeout), C.long(min(5000, timeout)), &responseSize, &status, &responseHeaders, &problem)
-		if problem != nil {
-			defer C.free(unsafe.Pointer(problem))
-			return nil, fmt.Errorf("HTTP request failed: %s", C.GoString(problem))
-		}
-		if response == nil {
-			return nil, fmt.Errorf("HTTP request failed")
-		}
-		defer C.free(unsafe.Pointer(responseHeaders))
-		fields := map[string][]string{}
-		for _, line := range strings.Split(C.GoString(responseHeaders), "\n") {
-			if strings.HasPrefix(line, "HTTP/") {
-				fields = map[string][]string{}
-				continue
+		curOrigin := canonicalOrigin(curURL)
+		for redirects := 0; ; redirects++ {
+			timeout := time.Until(workerDeadline).Milliseconds()
+			if timeout <= 0 {
+				return nil, fmt.Errorf("HTTP request exceeds JavaScript execution deadline")
 			}
-			key, value, ok := strings.Cut(strings.TrimRight(line, "\r"), ":")
-			if ok {
-				key = textproto.CanonicalMIMEHeaderKey(key)
-				fields[key] = append(fields[key], strings.TrimSpace(value))
+			present := 0
+			if hasData {
+				present = 1
 			}
+			var responseSize C.size_t
+			var status C.long
+			var responseHeaders, problem *C.char
+			cTarget := C.CString(target)
+			cMethod := C.CString(method)
+			cHeaders := C.CString(strings.Join(headers, "\n"))
+			cProxy := C.CString(proxy)
+			cUser := C.CString(username)
+			cPass := C.CString(password)
+			response := C.zhttp_request(workerRequests[id], cTarget, cMethod, (*C.char)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), C.int(present), cHeaders, cProxy, C.int(setProxy), C.int(restricted), C.long(auth), cUser, cPass, C.long(timeout), C.long(min(5000, timeout)), &responseSize, &status, &responseHeaders, &problem)
+			C.free(unsafe.Pointer(cTarget))
+			C.free(unsafe.Pointer(cMethod))
+			C.free(unsafe.Pointer(cHeaders))
+			C.free(unsafe.Pointer(cProxy))
+			C.free(unsafe.Pointer(cUser))
+			C.free(unsafe.Pointer(cPass))
+			if problem != nil {
+				msg := C.GoString(problem)
+				C.free(unsafe.Pointer(problem))
+				return nil, fmt.Errorf("HTTP request failed: %s", msg)
+			}
+			if response == nil {
+				return nil, fmt.Errorf("HTTP request failed")
+			}
+			rawHeaders := C.GoString(responseHeaders)
+			C.free(unsafe.Pointer(responseHeaders))
+			fields := map[string][]string{}
+			for _, line := range strings.Split(rawHeaders, "\n") {
+				if strings.HasPrefix(line, "HTTP/") {
+					fields = map[string][]string{}
+					continue
+				}
+				key, value, ok := strings.Cut(strings.TrimRight(line, "\r"), ":")
+				if ok {
+					key = textproto.CanonicalMIMEHeaderKey(key)
+					fields[key] = append(fields[key], strings.TrimSpace(value))
+				}
+			}
+			if restricted == 0 && isRedirectStatus(status) {
+				locations := fields["Location"]
+				if len(locations) > 0 && locations[len(locations)-1] != "" {
+					C.free(unsafe.Pointer(response))
+					if redirects >= 10 {
+						return nil, fmt.Errorf("HTTP request failed: maximum redirects exceeded")
+					}
+					nextURL, nextOrigin, crossOrigin, err := resolveScriptHTTPRedirect(curURL, curOrigin, locations[len(locations)-1])
+					if err != nil {
+						return nil, err
+					}
+					if crossOrigin {
+						auth, username, password = 0, "", ""
+						headers = stripCrossOriginHeaders(headers)
+					}
+					if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+						method = "GET"
+						hasData = false
+						data = nil
+						headers = stripBodyHeaders(headers)
+					}
+					curURL = nextURL
+					curOrigin = nextOrigin
+					target = nextURL.String()
+					continue
+				}
+			}
+			return scriptHTTPResponse{int64(status), fields, response, responseSize}, nil
 		}
-		return scriptHTTPResponse{int64(status), fields, response, responseSize}, nil
 	}
 	return nil, fmt.Errorf("unsupported native script operation %s", strconv.Quote(op))
+}
+
+func validateScriptHTTPTarget(raw string) (*url.URL, error) {
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n\\") {
+		return nil, fmt.Errorf("invalid HTTP URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid HTTP URL")
+	}
+	return u, nil
+}
+
+func validateScriptHTTPProxy(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.ContainsAny(raw, "\x00\r\n\\") {
+		return fmt.Errorf("invalid HTTP proxy URL")
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("HTTP proxy must use http or https scheme")
+		}
+		return nil
+	}
+	u, err := url.Parse("http://" + raw)
+	if err != nil || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid HTTP proxy URL")
+	}
+	return nil
+}
+
+func canonicalOrigin(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return u.Scheme + "://" + host + ":" + port
+}
+
+func isRedirectStatus(status C.long) bool {
+	return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+func resolveScriptHTTPRedirect(curURL *url.URL, curOrigin, loc string) (*url.URL, string, bool, error) {
+	if strings.ContainsAny(loc, "\x00\r\n\\") {
+		return nil, "", false, fmt.Errorf("invalid HTTP redirect location")
+	}
+	nextURL, err := curURL.Parse(loc)
+	if err != nil || (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.Hostname() == "" {
+		return nil, "", false, fmt.Errorf("invalid HTTP redirect location")
+	}
+	if curURL.Scheme == "https" && nextURL.Scheme != "https" {
+		return nil, "", false, fmt.Errorf("HTTP redirect downgrade from HTTPS to HTTP is not permitted")
+	}
+	nextOrigin := canonicalOrigin(nextURL)
+	return nextURL, nextOrigin, nextOrigin != curOrigin, nil
+}
+
+func stripCrossOriginHeaders(headers []string) []string {
+	out := make([]string, 0, len(headers))
+	for _, h := range headers {
+		name, _, ok := strings.Cut(h, ":")
+		if ok {
+			switch textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(name)) {
+			case "Authorization", "Proxy-Authorization", "Cookie",
+				"X-Api-Key", "Api-Key", "X-Auth-Token", "X-Access-Token",
+				"Private-Token", "X-Csrf-Token", "X-Xsrf-Token":
+				continue
+			}
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+func stripBodyHeaders(headers []string) []string {
+	out := make([]string, 0, len(headers))
+	for _, h := range headers {
+		name, _, ok := strings.Cut(h, ":")
+		if ok {
+			switch textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(name)) {
+			case "Content-Length", "Content-Type", "Transfer-Encoding":
+				continue
+			}
+		}
+		out = append(out, h)
+	}
+	return out
 }

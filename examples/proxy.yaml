@@ -16,6 +16,17 @@ dataway:
   # zabbix_server:
   #   enabled: true
   #   address: zabbix.example.com:10051
+# Optional trial-run dual-write back to the original Zabbix Server (Active Agent protocol, TCP 10051).
+# zabbix_forward:
+#   enabled: false
+#   address: 192.168.1.10:10051
+#   timeout: 5s
+#   max_queue: 10000
+#   batch: 250
+#   workers: 4
+#   forward_heartbeat: true
+#   tls_mode: unencrypted # unencrypted | host | psk | cert
+#   hosts: [] # optional allowlist; empty forwards all Active Agent hosts
 hosts:
   - host: demo-agent
     transport: unencrypted

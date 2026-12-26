@@ -87,3 +87,14 @@ SNMP 回归脚本记录实际报告接口掉线的检查项，复测匹配同一
 | 中断恢复 | 5 分钟稳定性测试包含下游中断 60 秒，共确认 150,912 个值，积压峰值 30,376，最终清空。独立的四域故障切换测试核对 54,832 个已确认样本，无缺失，下游存在 288 条重复收件。交付语义为至少一次。 |
 
 测试结果仅适用于上述负载和单机容器环境。生产容量评估还需考虑实际网络、磁盘、目标数量及积压时间。
+
+## v1.2.0 发布前验证（Go 1.27.5 与审计加固）
+
+在 `v1.1.0` 基线（`2950ff5`）之上整合 Active Agent 试运行双写（`zabbix_forward`）、49 项安全与稳定性审计修复，并将 Go 工具链与容器构建镜像升级至 **Go 1.27.5**（`golang:1.27.5-bookworm`），全部保留 `v1.1.0` 的 HTTP Stream、Prometheus Remote Write、Zabbix Sender、仪表板、Proxy 运维、资源表单、离线模板目录及三语界面与文档。所有构建与测试均在 OrbStack Linux 环境中执行。
+
+| 范围 | 修复与核验摘要 |
+| --- | --- |
+| Go 1.27.5 兼容 | 适配 Go 1.27 `encoding/json` 对非法 UTF-8 字节输出 3 字节 `U+FFFD`（原 6 字节 `\ufffd`）的字节估算变化（`internal/store/history_compaction.go`、`internal/engine/json_size.go`、`internal/native/xml.go`），确保 WAL/JSON 大小预算与实际序列化字节数完全一致。 |
+| 试运行双写（`zabbix_forward`） | 新增独立有界异步转发器（按主机保序、`max_queue` + `32 MiB` 全局字节上限、`4 MiB` 单批上限、10 分钟空闲队列回收、最多 4 次指数退避重试、Zabbix 6.0 心跳降级、TLS 主机名/SNI 与 Subject/Issuer 校验、`console.probe_urls` 探测白名单、`zabbix_proxy_forward_*` 指标及控制台配置与差异预览）。 |
+| 安全与运行时加固（49 项） | 覆盖 `store`/`config`/`assessment`（宏延迟展开、预览脱敏与 Secret 收集、类别索引校验）、`engine`/`native`/`snmp`（零值语义、触发器严重度边界、C/JS/XML 资源限制与回归）、`gateway`/`cmd`/`dataway`（Linux `SO_PEERCRED` 控制套接字对端身份校验、控制台草稿敏感字段 `<redacted>` 脱敏与占位还原、注销即时吊销会话、登录按 IP 10 次限速返回 429、`X-Frame-Options: DENY` 与 `object-src 'none'` CSP、Prometheus 传输错误 Token 脱敏、生产镜像移除 `mock-dataway` 并移除 `ping` suid/filecaps）与 `web`/`webui`（异步请求竞态保护、401 统一会话清理、`<redacted>` 防误写、三语 896 键 100% 一致、嵌入式目录列举拦截）。 |
+| 验证范围 | 在 OrbStack Linux（Go `1.27.5` `linux/arm64`）运行全量 `go mod tidy`、`go vet ./...`、`go build -trimpath`、`go test -race -count=1 ./...`（646 项通过、0 项失败、34 项依赖外部环境的用例跳过，0 竞态、0 C 编译器告警）、前端 `npm test`（20/20）与 `npm run build`、以及三语文档站 `astro build` 与 `check-site.py`（51 页全量链接与搜索索引校验）。多架构发布包（`linux/arm64`、`linux/amd64`）由发布打包步骤（`make release VERSION=v1.2.0`）构建与校验。 |

@@ -424,3 +424,127 @@ func TestXMLStreamingLimitsAndSplitText(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestTLSClientServerNameVerification(t *testing.T) {
+	dir := t.TempDir()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	ca := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, kind string, body []byte) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: body}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	caPath := write("ca.pem", "CERTIFICATE", caDER)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := write("key.pem", "EC PRIVATE KEY", keyDER)
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "server.fixture.test"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:     []string{"server.fixture.test"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := write("leaf.pem", "CERTIFICATE", leafDER)
+	tlsCert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		serverName string
+		wantOK     bool
+		wantSNI    string
+	}{
+		{"matching-dns", "server.fixture.test", true, "server.fixture.test"},
+		{"mismatch-dns", "wrong.fixture.test", false, "wrong.fixture.test"},
+		{"matching-ip", "127.0.0.1", true, ""},
+		{"mismatch-ip", "127.0.0.2", false, ""},
+		{"empty-backwards-compat", "", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			gotSNI := make(chan string, 1)
+			serverDone := make(chan error, 1)
+			go func() {
+				raw, err := ln.Accept()
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				srv := tls.Server(raw, &tls.Config{
+					Certificates: []tls.Certificate{tlsCert},
+					GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+						gotSNI <- hello.ServerName
+						return nil, nil
+					},
+				})
+				defer srv.Close()
+				err = srv.Handshake()
+				if err == nil {
+					_, _ = srv.Write([]byte("ok"))
+				}
+				serverDone <- err
+			}()
+			tcp, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := TLS(tcp.(*net.TCPConn), TLSConfig{
+				CA:         caPath,
+				Cert:       certPath,
+				Key:        keyPath,
+				ServerName: tc.serverName,
+				Deadline:   time.Now().Add(3 * time.Second),
+			}, false)
+			if err == nil {
+				var buf [2]byte
+				_, _ = io.ReadFull(conn, buf[:])
+				conn.Close()
+			}
+			<-serverDone
+			sni := ""
+			select {
+			case sni = <-gotSNI:
+			default:
+			}
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("ServerName=%q: err=%v, wantOK=%v", tc.serverName, err, tc.wantOK)
+			}
+			if sni != tc.wantSNI {
+				t.Fatalf("ServerName=%q: SNI=%q, want %q", tc.serverName, sni, tc.wantSNI)
+			}
+		})
+	}
+}

@@ -191,14 +191,17 @@ func prepareConfiguration(old, candidate *config.Snapshot, raw json.RawMessage, 
 	var next *config.Snapshot
 	var retired []string
 	if old != nil && old.Hash == candidate.Hash {
-		a, _ := json.Marshal([]any{old.Sources, old.Origins, old.Dataway})
-		b, _ := json.Marshal([]any{candidate.Sources, candidate.Origins, candidate.Dataway})
+		a, _ := json.Marshal([]any{old.Sources, old.Origins, old.Dataway, normalizedZabbixForward(old.ZabbixForward)})
+		b, _ := json.Marshal([]any{candidate.Sources, candidate.Origins, candidate.Dataway, normalizedZabbixForward(candidate.ZabbixForward)})
 		var err error
 		next, err = decodeSnapshot(raw)
 		if err != nil || string(a) == string(b) {
 			return t, next, nil, err
 		}
-		next.Sources, next.Origins, next.Dataway = candidate.Sources, candidate.Origins, candidate.Dataway
+		next.Sources, next.Origins, next.Dataway, next.ZabbixForward = candidate.Sources, candidate.Origins, candidate.Dataway, config.CloneZabbixForward(candidate.ZabbixForward)
+		if next.ZabbixForward != nil {
+			next.ZabbixForward.Normalize()
+		}
 	} else {
 		projected, _, err := config.ProjectConfiguration(old, candidate)
 		if err != nil {
@@ -271,6 +274,17 @@ func prepareConfiguration(old, candidate *config.Snapshot, raw json.RawMessage, 
 	t.Snapshot = next
 	err := t.prepareSnapshot()
 	return t, next, retired, err
+}
+
+func normalizedZabbixForward(f *config.ZabbixForward) config.ZabbixForward {
+	if f == nil {
+		var def config.ZabbixForward
+		def.Normalize()
+		return def
+	}
+	c := config.CloneZabbixForward(f)
+	c.Normalize()
+	return *c
 }
 
 func (t *transaction) savedItemID(identity map[string]int64, key string) int64 {

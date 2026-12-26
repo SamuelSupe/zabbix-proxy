@@ -149,11 +149,12 @@ func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessme
 		return nil, nil, err
 	}
 	type consoleFilePolicy struct {
-		Imports   []string          `yaml:"imports"`
-		Dataway   config.Dataway    `yaml:"dataway"`
-		Zabbix    *config.API       `yaml:"zabbix_api"`
-		Hosts     []config.Host     `yaml:"hosts"`
-		Templates []config.Template `yaml:"templates"`
+		Imports       []string              `yaml:"imports"`
+		Dataway       config.Dataway        `yaml:"dataway"`
+		Zabbix        *config.API           `yaml:"zabbix_api"`
+		ZabbixForward *config.ZabbixForward `yaml:"zabbix_forward"`
+		Hosts         []config.Host         `yaml:"hosts"`
+		Templates     []config.Template     `yaml:"templates"`
 	}
 	var trustedPolicy, draftPolicy consoleFilePolicy
 	if err := yaml.Unmarshal(source, &trustedPolicy); err != nil {
@@ -241,17 +242,44 @@ func (g *Gateway) prepareConsole(ctx context.Context, d consoleDraft) (*assessme
 		return nil, nil, err
 	}
 	trustedCreds := newCredFileSet()
+	trustedForwardPSK := map[string]bool{}
 	collectCredFiles(trustedPolicy.Hosts, trustedCreds)
+	if trustedPolicy.ZabbixForward != nil {
+		if p := strings.TrimSpace(trustedPolicy.ZabbixForward.PSKFile); p != "" {
+			trustedForwardPSK[resolvePath(p)] = true
+		}
+	}
 	for _, tpl := range trustedPolicy.Templates {
 		collectItemCredFiles(tpl.Items, trustedCreds)
 	}
 	if current != nil {
 		collectCredFiles(current.Hosts, trustedCreds)
+		if current.ZabbixForward != nil {
+			if p := strings.TrimSpace(current.ZabbixForward.PSKFile); p != "" {
+				trustedForwardPSK[resolvePath(p)] = true
+			}
+		}
 	}
 	draftCreds := newCredFileSet()
 	collectCredFiles(draftPolicy.Hosts, draftCreds)
 	for _, tpl := range draftPolicy.Templates {
 		collectItemCredFiles(tpl.Items, draftCreds)
+	}
+	if draftPolicy.ZabbixForward != nil {
+		if p := strings.TrimSpace(draftPolicy.ZabbixForward.PSKFile); p != "" {
+			if !trustedForwardPSK[resolvePath(p)] {
+				return nil, nil, fmt.Errorf("PSK 凭据文件路径必须来自服务端已有配置")
+			}
+		}
+		if draftPolicy.ZabbixForward.Enabled || strings.TrimSpace(draftPolicy.ZabbixForward.Address) != "" {
+			activeAddr := g.activeForwardAddress()
+			if activeAddr == "" && trustedPolicy.ZabbixForward != nil {
+				activeAddr = trustedPolicy.ZabbixForward.Address
+			}
+			if err := g.allowConsoleForwardProbe(draftPolicy.ZabbixForward.Address, activeAddr); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	for raw := range draftCreds.rawPSK {
 		if !trustedCreds.rawPSK[raw] {
@@ -787,20 +815,17 @@ func redactConsoleTemplateItems(items []config.Item) []config.Item {
 				hosts := make([]config.HostPrototype, len(d.Hosts))
 				for j, hp := range d.Hosts {
 					hp.Host = redactRawHost(hp.Host)
-					if len(hp.Macros) > 0 {
-						macros := make(map[string]string, len(hp.Macros))
-						for k, v := range hp.Macros {
-							if v != "" && config.SensitiveMacroName(k) {
-								macros[k] = "<redacted>"
-							} else {
-								macros[k] = v
-							}
-						}
-						hp.Macros = macros
+					hp.Host.DeclaredMacroKeys = nil
+					hp.Host.DiscoveryMacros = nil
+					hp.Host.DiscoveryDefinition = nil
+					hp.Host.DiscoveryIdentity = ""
+					if len(hp.Host.Items) > 0 {
+						hp.Host.Items = redactConsoleTemplateItems(hp.Host.Items)
 					}
-					if len(hp.Templates) > 0 {
-						hp.Templates = redactConsoleTemplates(hp.Templates)
-					}
+					hp.TLS = config.TLS{}
+					hp.Base = ""
+					hp.Templates = nil
+					hp.Macros = nil
 					hosts[j] = hp
 				}
 				d.Hosts = hosts
@@ -827,6 +852,9 @@ func consoleEffective(candidate *assessment.Candidate) any {
 		expanded.DiscoveryMacros = nil
 		expanded.DiscoveryDefinition = nil
 		expanded.DiscoveryIdentity = ""
+		if len(expanded.Items) > 0 {
+			expanded.Items = redactConsoleTemplateItems(expanded.Items)
+		}
 		hosts = append(hosts, expanded)
 	}
 	return map[string]any{"hosts": hosts, "templates": redactConsoleTemplates(c.Templates), "correlations": c.Correlations}

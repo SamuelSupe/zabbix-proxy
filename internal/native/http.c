@@ -8,20 +8,31 @@ static pthread_once_t curl_global_once = PTHREAD_ONCE_INIT;
 static void init_curl_global(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
 struct zhttp { CURL *handle; CURLSH *share; };
 struct response_buffer { char *data; size_t size,capacity,limit; };
-static int restricted_ipv4(uint32_t ip) {
- return (ip>>24)==0||(ip>>24)==127||(ip>>16)==0xa9fe||ip==0x646464c8;
+static int is_always_blocked_ipv4(uint32_t ip) {
+ return (ip>>24)==0||(ip>>16)==0xa9fe||ip==0x646464c8||(ip>>28)==0xe||(ip>>28)==0xf;
 }
-static curl_socket_t restricted_socket(void *user,curlsocktype purpose,struct curl_sockaddr *address) {
+static int blocked_ipv4(uint32_t ip,int block_loopback) {
+ return is_always_blocked_ipv4(ip)||(block_loopback&&(ip>>24)==127);
+}
+static int is_nat64_prefix(const struct in6_addr *ip) {
+ static const unsigned char well_known[12]={0x00,0x64,0xff,0x9b,0,0,0,0,0,0,0,0};
+ static const unsigned char local_use[6]={0x00,0x64,0xff,0x9b,0x00,0x01};
+ return !memcmp(ip->s6_addr,well_known,sizeof(well_known))||!memcmp(ip->s6_addr,local_use,sizeof(local_use));
+}
+static curl_socket_t policy_socket(void *user,curlsocktype purpose,struct curl_sockaddr *address) {
+ (void)purpose;
+ int block_loopback=user?*(const int*)user:1;
  if(address->family==AF_INET&&address->addrlen>=sizeof(struct sockaddr_in)){
   struct sockaddr_in addr;memcpy(&addr,&address->addr,sizeof(addr));
-  if(restricted_ipv4(ntohl(addr.sin_addr.s_addr)))return CURL_SOCKET_BAD;
+  if(blocked_ipv4(ntohl(addr.sin_addr.s_addr),block_loopback))return CURL_SOCKET_BAD;
  }else if(address->family==AF_INET6&&address->addrlen>=sizeof(struct sockaddr_in6)){
   struct sockaddr_in6 addr;memcpy(&addr,&address->addr,sizeof(addr));
   const struct in6_addr *ip=&addr.sin6_addr;
-  if(IN6_IS_ADDR_UNSPECIFIED(ip)||IN6_IS_ADDR_LOOPBACK(ip)||IN6_IS_ADDR_LINKLOCAL(ip))return CURL_SOCKET_BAD;
-  if(IN6_IS_ADDR_V4MAPPED(ip)){
+  if(IN6_IS_ADDR_UNSPECIFIED(ip)||IN6_IS_ADDR_LINKLOCAL(ip)||IN6_IS_ADDR_MULTICAST(ip)||IN6_IS_ADDR_V4COMPAT(ip))return CURL_SOCKET_BAD;
+  if(block_loopback&&IN6_IS_ADDR_LOOPBACK(ip))return CURL_SOCKET_BAD;
+  if(IN6_IS_ADDR_V4MAPPED(ip)||is_nat64_prefix(ip)){
    uint32_t mapped;memcpy(&mapped,&ip->s6_addr[12],sizeof(mapped));
-   if(restricted_ipv4(ntohl(mapped)))return CURL_SOCKET_BAD;
+   if(blocked_ipv4(ntohl(mapped),block_loopback))return CURL_SOCKET_BAD;
   }
   struct in6_addr metadata;
   if(inet_pton(AF_INET6,"fd00:ec2::254",&metadata)==1&&!memcmp(ip,&metadata,sizeof(metadata)))return CURL_SOCKET_BAD;
@@ -87,22 +98,24 @@ char *zhttp_request(zhttp *request,const char *url,const char *method,const char
   }
   if(strcmp(method,"POST")!=0)ZHTTP_SETOPT(curl,CURLOPT_CUSTOMREQUEST,method);
  }
- ZHTTP_SETOPT(curl,CURLOPT_HTTPHEADER,fields);ZHTTP_SETOPT(curl,CURLOPT_FOLLOWLOCATION,restricted?0L:1L);ZHTTP_SETOPT(curl,CURLOPT_MAXREDIRS,10L);
+ int block_loopback=restricted?1:0;
+ ZHTTP_SETOPT(curl,CURLOPT_HTTPHEADER,fields);ZHTTP_SETOPT(curl,CURLOPT_FOLLOWLOCATION,0L);ZHTTP_SETOPT(curl,CURLOPT_MAXREDIRS,0L);
  ZHTTP_SETOPT(curl,CURLOPT_PROTOCOLS_STR,"http,https");ZHTTP_SETOPT(curl,CURLOPT_REDIR_PROTOCOLS_STR,"http,https");
  ZHTTP_SETOPT(curl,CURLOPT_CONNECTTIMEOUT_MS,connect_timeout_ms);ZHTTP_SETOPT(curl,CURLOPT_TIMEOUT_MS,timeout_ms);ZHTTP_SETOPT(curl,CURLOPT_NOSIGNAL,1L);
  ZHTTP_SETOPT(curl,CURLOPT_ACCEPT_ENCODING,"");
+ ZHTTP_SETOPT(curl,CURLOPT_OPENSOCKETFUNCTION,policy_socket);
+ ZHTTP_SETOPT(curl,CURLOPT_OPENSOCKETDATA,&block_loopback);
  if(auth!=0){
   ZHTTP_SETOPT(curl,CURLOPT_HTTPAUTH,auth);
   ZHTTP_SETOPT(curl,CURLOPT_USERNAME,username);
   ZHTTP_SETOPT(curl,CURLOPT_PASSWORD,password);
  }
- if(restricted){
-  ZHTTP_SETOPT(curl,CURLOPT_PROXY,"");
-  ZHTTP_SETOPT(curl,CURLOPT_OPENSOCKETFUNCTION,restricted_socket);
- }else if(set_proxy)ZHTTP_SETOPT(curl,CURLOPT_PROXY,proxy);
+ if(restricted)ZHTTP_SETOPT(curl,CURLOPT_PROXY,"");
+ else if(set_proxy)ZHTTP_SETOPT(curl,CURLOPT_PROXY,proxy);
  ZHTTP_SETOPT(curl,CURLOPT_WRITEFUNCTION,receive_data);ZHTTP_SETOPT(curl,CURLOPT_WRITEDATA,&body);ZHTTP_SETOPT(curl,CURLOPT_HEADERFUNCTION,receive_data);ZHTTP_SETOPT(curl,CURLOPT_HEADERDATA,&head);
  result=curl_easy_perform(curl);curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,status);
  fail_opt:
+ curl_easy_setopt(curl,CURLOPT_OPENSOCKETFUNCTION,NULL);curl_easy_setopt(curl,CURLOPT_OPENSOCKETDATA,NULL);
  curl_easy_setopt(curl,CURLOPT_HTTPHEADER,NULL);curl_easy_setopt(curl,CURLOPT_POSTFIELDS,NULL);curl_slist_free_all(fields);free(copy);
  if(result!=CURLE_OK){*error=strdup(curl_easy_strerror(result));free(body.data);free(head.data);return NULL;}
  if(!body.data)body.data=strdup("");

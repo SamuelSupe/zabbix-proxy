@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,7 +23,13 @@ import (
 // races or goroutine leaks under -race.
 func TestProp_CMD01_02_ControlSocketStrictJSONAndConcurrentShutdown(t *testing.T) {
 	proptest.Check(t, 10, func(t *testing.T, g *proptest.Gen) {
-		dir := t.TempDir()
+		// Use a short prefix so Unix socket paths stay below Linux's 108-byte sun_path limit
+		// even when TMPDIR is disk-backed under $HOME/.cache/gotmp.
+		dir, err := os.MkdirTemp("", "zp-cmd-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
 		st, err := store.Open(dir, 100)
 		if err != nil {
 			t.Fatal(err)

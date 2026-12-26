@@ -17,8 +17,9 @@ The main configuration uses strict YAML decoding. Relative file paths are resolv
 | `max_pending` | 1000000 records. |
 | `reload_mode` | `auto` or `manual`, defaults to `auto`. |
 | `dataway` | Base `url`, `token_file`, and `batch` (default 500). `disabled: true` pauses DataWay only. |
-| `dataway.prometheus` / `dataway.zabbix_server` | Optional [forwarding destinations](../dataway/), disabled by default. |
-| `tls` / `console` / `snmp_traps` | Global TLS files, console, and trap inputs. Changes to startup fields require a restart. |
+| `dataway.prometheus` / `dataway.zabbix_server` | Optional durable [forwarding destinations](../dataway/), disabled by default. |
+| `zabbix_forward` | Optional hot-reloadable Active Agent [trial dual-write](../server-sync/) back to Zabbix Server, disabled by default. |
+| `tls` / `console` / `snmp_traps` | Global TLS files, console (including `console.probe_urls` probe allowlist), and trap inputs. Changes to startup fields require a restart. |
 
 ## Collection and computation
 

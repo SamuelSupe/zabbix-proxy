@@ -668,11 +668,11 @@ func (x *jsonFilter) countArrayFast(array []any, work *jsonPathWork, maxMatches 
 		if field != "" {
 			m, ok := elem.(map[string]any)
 			if !ok {
-				continue
-			}
-			val, ok = m[field]
-			if !ok {
-				continue
+				val = nil
+			} else if v, exists := m[field]; exists {
+				val = v
+			} else {
+				val = nil
 			}
 		}
 		var n float64

@@ -1,4 +1,5 @@
-import {msg} from './i18n.js';
+import useFeedback from './useFeedback.js';
+import {currentLanguage, msg} from './i18n.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { parse } from 'yaml';
 import { api } from './api';
@@ -94,14 +95,14 @@ function Preview({ document, raw }) {
     </section>
   );
 }
-export default function TemplateCatalog({ onLoad, onError }) {
+export default function TemplateCatalog({ onLoad, onError, onUnauthorized }) {
   const [catalog, setCatalog] = useState({}),
     [version, setVersion] = useState('7'),
     [folder, setFolder] = useState('templates/'),
     [query, setQuery] = useState(''),
     [selected, setSelected] = useState(''),
     [preview, setPreview] = useState(null),
-    [error, setError] = useState(''),
+    [error, setError] = useFeedback(),
     [loading, setLoading] = useState(false);
   const request = useRef(null);
   useEffect(() => {
@@ -109,13 +110,17 @@ export default function TemplateCatalog({ onLoad, onError }) {
     let timer;
     async function poll() {
       try {
-        setCatalog(await api('market', 'GET', undefined, { signal: ctrl.signal }));
+        setCatalog((await api('market', 'GET', undefined, { signal: ctrl.signal })) || {});
         setError('');
       } catch (e) {
-        if (!ctrl.signal.aborted) setError(e.message);
-      } finally {
-        if (!ctrl.signal.aborted) timer = setTimeout(poll, 15000);
+        if (ctrl.signal.aborted) return;
+        if (e.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        setError(e.message);
       }
+      if (!ctrl.signal.aborted) timer = setTimeout(poll, 15000);
     }
     poll();
     return () => {
@@ -168,10 +173,13 @@ export default function TemplateCatalog({ onLoad, onError }) {
         const alias = legacy ? legacy.name + ' (Agent ' + version + '.x)' : '';
         setPreview({ raw, document, alias });
         if (document.zabbix_export) onLoad(legacy ? raw.replaceAll(legacy.name,alias) : raw);
-        else onError(msg('该文件是模板目录中的附属配置，仅供查看。'));
+        else onError('该文件是模板目录中的附属配置，仅供查看。');
       }
     } catch (e) {
-      if (!ctrl.signal.aborted) onError(e.message);
+      if (!ctrl.signal.aborted) {
+        if (e.status === 401) onUnauthorized?.();
+        onError(e.message);
+      }
     } finally {
       if (!ctrl.signal.aborted) setLoading(false);
     }
@@ -255,10 +263,10 @@ export default function TemplateCatalog({ onLoad, onError }) {
             msg(info?.state),
             msg(info?.branch),
             info?.revision?.slice(0, 9),
-            info && msg('{0} 份文件', info.paths.length),
+            info && msg('{0} 份文件', (info.paths || []).length),
             info?.checked &&
               !info.checked.startsWith('0001') &&
-              msg('最近检查 {0}', new Date(info.checked).toLocaleString()),
+              msg('最近检查 {0}', new Date(info.checked).toLocaleString(currentLanguage())),
             info?.error,
           ]
             .filter(Boolean)

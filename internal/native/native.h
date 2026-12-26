@@ -14,6 +14,7 @@ zcontext *zcontext_new(int,int,const char*,const char*,const char*,const char*);
 int zcontext_acquire(zcontext*);
 void zcontext_release(zcontext*);
 zconn *zconnect(zcontext*,int,const char*,zconfig*);
+int zset_servername(zconn*,const char*,int);
 int zhandshake_step(zconn*,int*);
 int zbio_feed(zconn*,const void*,int);
 int zbio_drain(zconn*,void*,int);

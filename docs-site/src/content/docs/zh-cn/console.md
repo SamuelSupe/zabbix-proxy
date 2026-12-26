@@ -18,7 +18,7 @@ console:
   token_file: secrets/console-token
 ```
 
-重启网关，在管理端口打开 `/console/`。远程使用可通过 SSH 转发。使用 HTTPS 反向代理时，设置 `console.origin` 为浏览器访问的完整 origin（无路径和末尾斜线），并转发 Cookie。会话有效期为 8 小时，轮换令牌会使旧会话失效。当前只有一个管理员，没有 RBAC 或 SSO。
+重启网关，在管理端口打开 `/console/`。远程使用可通过 SSH 转发。使用 HTTPS 反向代理时，设置 `console.origin` 为浏览器访问的完整 origin（无路径和末尾斜线），并转发 Cookie。会话有效期为 8 小时，退出登录会立即在服务端吊销当前会话，轮换令牌会使全部旧会话失效。登录接口按客户端 IP 限速（单 IP 连续失败 10 次返回 HTTP `429`），响应强制输出 `X-Frame-Options: DENY` 以及含 `object-src 'none'`、`frame-ancestors 'none'` 的 `Content-Security-Policy`。当前只有一个管理员，没有 RBAC 或 SSO。
 
 ## 编辑和试跑
 
@@ -26,7 +26,7 @@ console:
 
 预处理及 LLD 试跑使用独立状态。模板试跑需选择真实关联的主机宏上下文。SNMP 试跑可发出真实只读设备请求。DataWay 测试分别发送一条指标、日志、事件和对象到当前表单目标，不变更正式队列或配置，最终仍需在工作空间查询。
 
-在线 SNMP 采集试跑仅允许访问当前生效配置已授权的端点。测试新端点前，请先应用配置。凭据文件引用应来自服务端配置或控制台托管的私有凭据。管理员令牌文件、外部导入路径和新增的服务端凭据引用通过主配置管理。
+在线 SNMP 采集试跑仅允许访问当前生效配置已授权的端点。测试新端点前，请先应用配置。DataWay、Zabbix API 与 **管理 → Zabbix Server** 中 `zabbix_forward` 试运行双写的连通性探测仅允许当前生效地址或在主配置 `console.probe_urls` 中显式授权的地址。草稿与生效视图会自动将敏感宏和内联 SNMP 凭据（`community`、`auth_passphrase`、`priv_passphrase`）脱敏为 `<redacted>`；未改动该占位符并保存时，服务端自动还原原有真实凭据并将内联 SNMP 凭据迁移至私有文件，绝不会写入字面量 `<redacted>`。凭据文件引用应来自服务端配置或控制台托管的私有凭据。管理员令牌文件、外部导入路径和新增的服务端凭据引用通过主配置管理。
 
 ## 仪表板和监听设置
 

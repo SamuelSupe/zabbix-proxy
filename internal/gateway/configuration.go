@@ -18,25 +18,26 @@ import (
 )
 
 type ConfigurationStatus struct {
-	Zabbix          *config.API         `json:"zabbix_api,omitempty"`
-	LastValidated   string              `json:"last_validated,omitempty"`
-	Dataway         config.Dataway      `json:"dataway"`
-	Mode            string              `json:"mode"`
-	Pending         bool                `json:"pending"`
-	PendingRevision int64               `json:"pending_revision,omitempty"`
-	PendingStale    bool                `json:"pending_stale"`
-	PendingPlanHash string              `json:"pending_plan_hash,omitempty"`
-	Path            string              `json:"path"`
-	ActiveHash      string              `json:"active_hash"`
-	ActiveRevision  int64               `json:"active_revision"`
-	CandidateHash   string              `json:"applied_candidate_hash,omitempty"`
-	LastAttempt     string              `json:"last_attempt,omitempty"`
-	LastSuccess     string              `json:"last_success,omitempty"`
-	UsingLastValid  bool                `json:"using_last_valid"`
-	LastError       string              `json:"last_error,omitempty"`
-	Diagnostics     []config.Diagnostic `json:"diagnostics,omitempty"`
-	RestartRequired []string            `json:"restart_required,omitempty"`
-	Sources         []config.Source     `json:"sources,omitempty"`
+	Zabbix          *config.API           `json:"zabbix_api,omitempty"`
+	ZabbixForward   *config.ZabbixForward `json:"zabbix_forward,omitempty"`
+	LastValidated   string                `json:"last_validated,omitempty"`
+	Dataway         config.Dataway        `json:"dataway"`
+	Mode            string                `json:"mode"`
+	Pending         bool                  `json:"pending"`
+	PendingRevision int64                 `json:"pending_revision,omitempty"`
+	PendingStale    bool                  `json:"pending_stale"`
+	PendingPlanHash string                `json:"pending_plan_hash,omitempty"`
+	Path            string                `json:"path"`
+	ActiveHash      string                `json:"active_hash"`
+	ActiveRevision  int64                 `json:"active_revision"`
+	CandidateHash   string                `json:"applied_candidate_hash,omitempty"`
+	LastAttempt     string                `json:"last_attempt,omitempty"`
+	LastSuccess     string                `json:"last_success,omitempty"`
+	UsingLastValid  bool                  `json:"using_last_valid"`
+	LastError       string                `json:"last_error,omitempty"`
+	Diagnostics     []config.Diagnostic   `json:"diagnostics,omitempty"`
+	RestartRequired []string              `json:"restart_required,omitempty"`
+	Sources         []config.Source       `json:"sources,omitempty"`
 }
 
 func (g *Gateway) ConfigurationStatus(ctx context.Context) ConfigurationStatus {
@@ -50,6 +51,11 @@ func (g *Gateway) ConfigurationStatus(ctx context.Context) ConfigurationStatus {
 		status.Dataway = g.sender.Configuration()
 	} else {
 		status.Dataway = g.Config.Dataway
+	}
+	if g.forwarder != nil {
+		status.ZabbixForward = g.forwarder.Configuration()
+	} else {
+		status.ZabbixForward = config.CloneZabbixForward(g.Config.ZabbixForward)
 	}
 	if snap, err := g.Store.ActiveSnapshotView(ctx); err == nil {
 		status.ActiveHash = snap.Hash
@@ -134,6 +140,9 @@ func (g *Gateway) reloadLocked(ctx context.Context, path, expected string) (asse
 	} else {
 		g.advanceCurrent(candidate.Snapshot)
 		g.sender.Configure(*candidate.Snapshot.Dataway)
+		if g.forwarder != nil {
+			g.forwarder.Configure(candidate.Snapshot.ZabbixForward)
+		}
 		g.source.Store(candidate.Local)
 		g.replicaSourceMismatch.Store(false)
 		g.syncError.Store(false)

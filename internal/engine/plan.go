@@ -423,6 +423,9 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 			}
 		}
 		for _, t := range h.Triggers {
+			if t.Severity < 0 || t.Severity > 5 {
+				return nil, fmt.Errorf("host %s trigger %s: invalid severity %d", h.Name, t.Name, t.Severity)
+			}
 			if t.EventMode != "" && t.EventMode != "SINGLE" && t.EventMode != "MULTIPLE" {
 				return nil, fmt.Errorf("trigger %s: invalid event mode %s", t.Name, t.EventMode)
 			}
@@ -686,6 +689,7 @@ func buildPlan(s *config.Snapshot) (*executionPlan, error) {
 
 	return p, nil
 }
+
 type hostProtoValidationKey struct {
 	id, hostName, hostAddr, hostTransport, hostSemVer, hostTZ, protoTZ string
 	tls                                                                config.TLS

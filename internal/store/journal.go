@@ -144,6 +144,16 @@ func (s *Store) recover() error {
 		if !versionOK || s.data.Sequence != seq || s.data.Inbox == nil || s.data.Outbox == nil || s.data.Identity == nil || s.data.Snapshots == nil || s.data.History == nil || s.data.Cursors == nil || s.data.State == nil || s.data.Seen == nil || s.data.Hosts == nil {
 			return fmt.Errorf("invalid checkpoint state")
 		}
+		for cat := range s.data.ChannelSequences {
+			if categoryIndex(cat) < 0 {
+				return fmt.Errorf("invalid checkpoint state")
+			}
+		}
+		for _, out := range s.data.Outbox {
+			if categoryIndex(out.Category) < 0 {
+				return fmt.Errorf("invalid checkpoint state")
+			}
+		}
 		s.sequence = seq
 		s.checkpointSequence = seq
 		if s.data.AgentReceipts == nil {

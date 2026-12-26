@@ -110,3 +110,37 @@ Linux 验证使用 OrbStack；amd64 为跨架构仿真。Chrome 验证桌面 151
 2026-11-08 后续增强见 [兼容扩展报告](compatibility-expansion-20261108.md)：SNMP 接口故障/恢复、Agent 双向 TLS 与 CRL、模板来源 ID 宏优先级、JavaScript 复用及 7.4 嵌套发现。主机编辑器将“连接到 Agent”与“允许 Agent 连接”分开；旧 transport 仍兼容。API 同步补齐模板 ID 与主机 TLS 标志；PSK 密钥及不可读的身份仍需本地配置。更早的缺口/版本号是历史记录，以本轮明确验证范围为准。
 
 事件关联按名称合并，本地显式字段优先。状态使用 `0/ENABLED`、`1/DISABLED`，本地未声明不表示禁用。关联条件与操作分别作为一个完整字段覆盖，单独覆盖状态可继承源条件与操作。根级 `correlations: []` 显式清空 API 规则；控制台“移除本地定义”恢复 Server 来源。配置导出不包含 Server 全局关联，文件模板导入不能代替 API 或本地 `correlations` 配置。API 关联读取最多 1000 条；超限、重复 ID、主机组不可读会使本次候选失败，保留上次有效配置。全局规则只处理网关所选主机产生的问题，不能关闭原 Server 或未同步主机的问题。详见 [本轮报告](event-correlation-lld-20261108.md)。
+
+## 试运行阶段双写回 Zabbix Server（`zabbix_forward`）
+
+为便于试运行阶段保留原有 Zabbix Server，网关支持独立可热更新开关 `zabbix_forward`（也可在控制台 **管理 → Zabbix Server → 双写回 Zabbix Server（试运行）** 中开关、测试连通性并预览发布）。
+
+注意区分网关内两类 Zabbix Server 转发能力：
+
+| 配置项 | 协议与定位 | 队列与目标要求 |
+| --- | --- | --- |
+| `dataway.zabbix_server`（v1.1.0） | Zabbix Sender 协议，持久化指标输出通道 | 独立输出 WAL（共享 `max_pending`）；覆盖 Agent/SNMP/HTTP Stream 的预处理前原始数值，要求目标 Server 上存在同名主机与 **Trapper** 监控项。 |
+| `zabbix_forward`（v1.2.0） | Zabbix Active Agent 协议，试运行阶段异步双写 | 独立非阻塞有界内存队列；将已确认的 Active Agent `agent data` 与 `active check heartbeat` 异步回写原 Server，**无需新建 Proxy 或改建 Trapper**。 |
+
+`zabbix_forward` 关键边界：
+
+- **协议与零改造边界**：使用 Zabbix Active Agent 协议将网关已确认的 `agent data` 与 `active check heartbeat` 异步转发回原 Zabbix Server 的 Trapper 端口（默认 `10051`），无需在原 Server 新建 Proxy 或修改主机归属；Passive Agent / SNMP / ICMP 仍由原 Server 自行采集。
+- **跨版本兼容（6.0 / 7.0 / 7.4）**：转发时剥离网关本地 `itemid`，统一按 `host` + `OriginalKey`（保留用户宏、已展开 LLD 宏）发送，兼容静态与 LLD 发现的 Active 监控项；自动跳过网关为 DataWay 注入的 `HostObjectItem` 合成项；遇 Zabbix 6.0 返回 `active check heartbeat` 不支持时自动停用心跳转发且不计入错误。
+- **故障隔离与有界内存**：双写使用独立的异步有界内存队列（按主机保序、单主机串行防乱序、全局同时受 `max_queue` 条数上限与 `32 MiB` 总字节上限约束、单批上限 `4 MiB`、满队淘汰最旧条目、空闲主机队列 `10m` 回收、失败指数退避最多重试 4 次且退避上限 `30s`），在向 Agent 返回 ACK 后非阻塞入队；原 Server 宕机、超时或拒绝时绝不阻塞 Agent 响应、主 WAL、DataWay 投递或 `/readyz`。
+- **安全约束与 TLS 校验**：控制台连通性探测仅允许当前生效地址或 `console.probe_urls` 中显式授权的 `host:port` / `tcp://host:port`；`tls_mode: psk` 使用的 `psk_file` 须来自服务端已有配置；`tls_mode: cert` 按 `zabbix_forward.address` 校验服务端证书主机名/IP SAN 与 SNI，`tls_mode: host` 的证书分支按主机配置的 `subject` / `issuer` 校验对端证书身份（未设置 `subject` 时回退为主机名/IP SAN 与 SNI 校验）。
+- **可观测性**：`GET /metrics` 暴露 `zabbix_proxy_forward_enabled`、`zabbix_proxy_forward_queued`、`zabbix_proxy_forward_sent_total`、`zabbix_proxy_forward_rejected_total`、`zabbix_proxy_forward_dropped_total`、`zabbix_proxy_forward_failed_total`、`zabbix_proxy_forward_errors_total`、`zabbix_proxy_forward_heartbeats_sent_total`；`zabbix-proxy status` 与控制台状态接口同步展示 `zabbix_forward` 运行状态。
+
+YAML 示例：
+
+```yaml
+zabbix_forward:
+  enabled: true
+  address: 192.168.1.10:10051
+  timeout: 5s
+  max_queue: 10000
+  batch: 250
+  workers: 4
+  forward_heartbeat: true
+  tls_mode: unencrypted # unencrypted | host | psk | cert
+  hosts: []             # 可选主机白名单；留空转发全部 Active Agent 主机
+```

@@ -44,6 +44,7 @@ type Config struct {
 	Console            Console                        `yaml:"console" json:"console"`
 	Dataway            Dataway                        `yaml:"dataway" json:"dataway"`
 	API                *API                           `yaml:"zabbix_api" json:"zabbix_api,omitempty"`
+	ZabbixForward      *ZabbixForward                 `yaml:"zabbix_forward" json:"zabbix_forward,omitempty"`
 	Imports            []string                       `yaml:"imports" json:"imports,omitempty"`
 	Hosts              []Host                         `yaml:"hosts" json:"hosts"`
 	Macros             map[string]string              `yaml:"macros" json:"macros,omitempty"`
@@ -311,6 +312,7 @@ type Snapshot struct {
 	SNMPObjects             *SNMPObjects                `json:"snmp_objects,omitempty"`
 	PreprocessingEpochs     map[int64]int64             `json:"preprocessing_epochs,omitempty"`
 	Dataway                 *Dataway                    `json:"dataway,omitempty"`
+	ZabbixForward           *ZabbixForward              `json:"zabbix_forward,omitempty"`
 	Sources                 []Source                    `json:"sources,omitempty"`
 	Origins                 []ObjectOrigin              `json:"origins,omitempty"`
 	Revision                int64                       `json:"revision"`
@@ -422,7 +424,7 @@ func ReadReview(path string) (*Config, error) {
 		for j := range c.Hosts[i].SNMPInterfaces {
 			for _, p := range []*string{&c.Hosts[i].SNMPInterfaces[j].CommunityFile, &c.Hosts[i].SNMPInterfaces[j].AuthPassphraseFile, &c.Hosts[i].SNMPInterfaces[j].PrivPassphraseFile} {
 				// Leave macro-containing paths for post-expansion resolution in ExpandSNMP.
-				if !strings.Contains(*p, "{$") && !strings.Contains(*p, "{#") {
+				if !strings.Contains(*p, "{$") && !strings.Contains(*p, "{#") && !strings.Contains(*p, "{HOST.") {
 					resolve(c.Base, p)
 				}
 			}
@@ -434,6 +436,12 @@ func ReadReview(path string) (*Config, error) {
 			c.API.Interval = "60s"
 		}
 		if e := c.API.Validate(); e != nil {
+			return nil, e
+		}
+	}
+	if c.ZabbixForward != nil {
+		resolve(c.Base, &c.ZabbixForward.PSKFile)
+		if e := c.ZabbixForward.Validate(c.TLS); e != nil {
 			return nil, e
 		}
 	}
@@ -517,8 +525,12 @@ func (c *configPass) compile(withHash bool) (*Snapshot, error) {
 	if err := ValidateRegularExpressions(c.RegularExpressions); err != nil {
 		return nil, err
 	}
+	forward := CloneZabbixForward(c.ZabbixForward)
+	if err := forward.Validate(c.TLS); err != nil {
+		return nil, err
+	}
 	destination := c.Dataway
-	s := &Snapshot{preparedProjection: c.projection, Correlations: correlations, SNMPAvailability: c.SNMPAvailability, AgentAvailability: c.AgentAvailability, HostObjects: hostObjects, SNMPObjects: cloneSNMPObjects(c.SNMPObjects), Sources: append([]Source(nil), c.Sources...), Dataway: &destination}
+	s := &Snapshot{preparedProjection: c.projection, Correlations: correlations, SNMPAvailability: c.SNMPAvailability, AgentAvailability: c.AgentAvailability, HostObjects: hostObjects, SNMPObjects: cloneSNMPObjects(c.SNMPObjects), Sources: append([]Source(nil), c.Sources...), Dataway: &destination, ZabbixForward: forward}
 	// Secret scopes are publication metadata. The store can update origins
 	// even when the effective definition hash is unchanged.
 	scopes := make(map[string][]string)
@@ -851,7 +863,7 @@ func (c *configPass) expandHostWithRegex(h Host, regex map[string][]RegularExpre
 		names := map[string]string{t.Name: h.Name}
 		for _, tr := range t.Triggers {
 			tr.Expression = rebindReferences(tr.Expression, names)
-			tr.EventName = rebindReferences(tr.EventName, names)
+			tr.EventName = rebindEventNameReferences(tr.EventName, names)
 			tr.Recovery = rebindReferences(tr.Recovery, names)
 			tr.Dependencies = append([]string(nil), tr.Dependencies...)
 			for i := range tr.Dependencies {
@@ -910,7 +922,7 @@ func (c *configPass) expandHostWithRegex(h Host, regex map[string][]RegularExpre
 		tr := &h.Triggers[i]
 		if len(names) > 0 {
 			tr.Expression = rebindReferences(tr.Expression, names)
-			tr.EventName = rebindReferences(tr.EventName, names)
+			tr.EventName = rebindEventNameReferences(tr.EventName, names)
 			tr.Recovery = rebindReferences(tr.Recovery, names)
 			for j, dep := range tr.Dependencies {
 				tr.Dependencies[j] = rebindDependency(dep, names)

@@ -21,7 +21,7 @@ dataway:
 送信先ごとに受信確認と再試行を行います。コピーごとに共通の `max_pending` 容量を消費します。無効化すると滞留分は保留され、新規のコピーは作成されません。アドレスやトークンの変更後は滞留分と再送分も新しい送信先に送ります。進行中の送信は旧送信先で完了する場合があります。
 
 - **Prometheus** では Remote Write の受信を有効にします。Bearer トークンには `dataway` 配下の `prometheus.token_file` を使用できます。値は float64、時刻はミリ秒です。2⁵³ を超える整数は精度が低下する場合があります。`zbx_measurement` と `zbx_field` は元の測定名とフィールドを表します。
-- **Zabbix Server** には同じ技術ホスト名とアイテムキーを持つトラッパーアイテムが必要です。Sender は前処理前の数値文字列とナノ秒を保持します。派生メトリクスと自己監視は対象外です。
+- **Zabbix Server（`dataway.zabbix_server`）** には同じ技術ホスト名とアイテムキーを持つトラッパーアイテムが必要です。Sender は独自の永続出力 WAL を介して前処理前の数値文字列とナノ秒を保持して転送します。派生メトリクスと自己監視は対象外です。トラッパーアイテムやプロキシを作成せずに試運用中の Active Agent データを既存の Zabbix Server へ二重書き込みする場合は、[Zabbix Server との同期](../server-sync/)の `zabbix_forward` を使用してください。
 - **DataWay** はメトリクス、ログ、イベント、オブジェクトを受け取ります。ルール定義は `zabbix_monitor_rule` です。`dataway.disabled: true` で DataWay だけを停止できます。
 
 ## DataWay のベース URL

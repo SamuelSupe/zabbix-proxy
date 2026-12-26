@@ -202,8 +202,10 @@ func (s *Store) publishCheckpoint(data diskState, epoch uint64) error {
 		return err
 	}
 	for cat, seq := range data.ChannelSequences {
-		if err := s.reclaim(s.channels[cat], live[cat], seq, epoch); err != nil {
-			return err
+		if w := s.channels[cat]; w != nil {
+			if err := s.reclaim(w, live[cat], seq, epoch); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -504,7 +506,9 @@ func (s *Store) published(data diskState) {
 	s.checkpointSequence = data.Sequence
 	s.checkpointMissing = false
 	for cat, seq := range data.ChannelSequences {
-		s.channels[cat].checkpointSequence = seq
+		if w := s.channels[cat]; w != nil {
+			w.checkpointSequence = seq
+		}
 	}
 }
 

@@ -28,4 +28,25 @@ zabbix_api:
 
 本地导入与显式字段优先。已同步的常规项、Trigger、发现规则和原型可使用原生身份保留历史；升级后先对原配置完成一次同步，再做解绑或重建。关闭同步前查看失去 API 来源的资源，检查本地剩余定义及依赖。
 
-[完整 API 权限与同步细节](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/zabbix-server-sync.md)
+## 试运行阶段双写回 Zabbix Server
+
+并行迁移期间可启用 `zabbix_forward`（或在控制台 **管理 → Zabbix Server → 双写回 Zabbix Server（试运行）** 中配置），将网关已确认的 Active Agent `agent data` 与可选的 `active check heartbeat` 通过 TCP `10051` 异步双写回原 Zabbix Server。与 [转发目标](../dataway/) 中的 `dataway.zabbix_server`（使用持久化 WAL 向 Trapper 检查项转发数值）不同，`zabbix_forward` 采用 Active Agent 协议，无需在原 Server 新建 Proxy 或修改检查项类型。
+
+```yaml
+zabbix_forward:
+  enabled: true
+  address: 192.168.1.10:10051
+  timeout: 5s
+  max_queue: 10000
+  batch: 250
+  workers: 4
+  forward_heartbeat: true
+  tls_mode: unencrypted # unencrypted | host | psk | cert
+  hosts: []             # 可选主机白名单；留空转发全部 Active Agent 主机
+```
+
+- **跨版本兼容（6.0 / 7.0 / 7.4）**：剥离网关本地 `itemid`，统一按 `(host, OriginalKey)` 转发静态与 LLD Active 检查项，自动跳过合成的 `HostObjectItem`；当 Zabbix 6.0 报告不支持心跳时自动关闭心跳转发。
+- **故障隔离与有界内存**：使用按主机保序的独立非阻塞内存队列（同时受 `max_queue` 条数与 `32 MiB` 总字节上限约束，单批上限 `4 MiB`，满队淘汰最旧条目，空闲队列 `10m` 回收，最多指数退避重试 4 次且退避上限 `30s`）。原 Server 中断不会阻塞 Agent ACK、WAL 写入、DataWay 投递或 `/readyz`。
+- **安全与可观测性**：`tls_mode: cert` 按 `zabbix_forward.address` 校验服务端证书主机名/IP SAN 与 SNI；`tls_mode: host` 的证书分支按主机配置的 `subject` 和 `issuer` 校验对端证书身份（未配置 `subject` 时回退为主机名/IP SAN 与 SNI 校验）；`tls_mode: psk` 使用服务端已配置的 `psk_file`。控制台连通性探测仅允许当前生效地址或在 `console.probe_urls` 中显式授权的地址。运行状态可通过 `zabbix-proxy status` 及 `/metrics` 中的 `zabbix_proxy_forward_*` 指标查看。
+
+[完整 API 权限、同步与双写细节](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/zabbix-server-sync.md)

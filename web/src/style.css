@@ -286,7 +286,7 @@ summary { cursor: pointer; }
 .table-pagination > div, .table-pagination label { display: flex; align-items: center; gap: 9px; }
 .table-pagination select { padding-block: 2px; }
 .table-pagination .button { min-height: 24px; padding: 2px 6px; }
-.table-pagination button[aria-label="上一页"] svg { transform: rotate(180deg); }
+.table-pagination button[data-dir="prev"] svg { transform: rotate(180deg); }
 .detail-tabs { margin: 0 -12px 16px; padding: 0 12px; }
 .detail-tabs button { padding: 7px 10px; }
 .detail-tabs button[aria-selected=true] { border: 0; border-bottom: 2px solid var(--blue); background: #fff; }

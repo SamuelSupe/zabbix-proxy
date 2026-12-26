@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,11 @@ import (
 	"strconv"
 	"unicode/utf8"
 )
+
+var invalidUTF8JSONDelta = func() int {
+	raw, _ := json.Marshal("\xff")
+	return len(raw) - 3
+}()
 
 func historySampleSize(sample Sample) uint32 {
 	// Include the array separator in the per-row budget.
@@ -35,7 +41,9 @@ func historyJSONStringSize(value string) int {
 			n += 5
 		case c >= utf8.RuneSelf:
 			r, width := utf8.DecodeRuneInString(value[i:])
-			if width == 1 || r == '\u2028' || r == '\u2029' {
+			if width == 1 {
+				n += invalidUTF8JSONDelta
+			} else if r == '\u2028' || r == '\u2029' {
 				n += 6 - width
 			}
 			i += width - 1

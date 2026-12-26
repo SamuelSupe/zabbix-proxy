@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -14,7 +16,8 @@ func snmpEndpoint(a config.SNMPInterface) string {
 	a.Meta, a.Main, a.Combined, a.Retries = nil, nil, nil, nil
 	a.MaxRepetitions, a.TrapSources = 0, nil
 	b, _ := json.Marshal(a)
-	return identityKey(a.ID, string(b))
+	sum := sha256.Sum256(b)
+	return identityKey(a.ID, hex.EncodeToString(sum[:]))
 }
 func snmpEpoch(snap *config.Snapshot, h config.Host, a config.SNMPInterface) int64 {
 	return snap.SNMPInterfaceEpochs[h.Name][a.ID]

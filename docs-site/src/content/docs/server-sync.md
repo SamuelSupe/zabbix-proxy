@@ -28,4 +28,25 @@ Publishing a new connection or interval schedules the next background refresh. I
 
 Local imports and explicitly set fields take precedence. Synced regular items, triggers, discovery rules, and prototypes can preserve history through native identities. After upgrading, sync the existing configuration once before unlinking or recreating objects. Before removing the API source, review which objects lose their definitions and which dependencies remain.
 
-[Full API permissions and synchronization details](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/zabbix-server-sync.md)
+## Trial dual-write to Zabbix Server
+
+During parallel migration, enable `zabbix_forward` (or configure **Administration → Zabbix Server → Dual-write to Zabbix Server**) to asynchronously forward confirmed Active Agent `agent data` and optional `active check heartbeat` requests back to your original Zabbix Server on TCP `10051`. Unlike `dataway.zabbix_server` in [Forwarding destinations](../dataway/) (which writes numeric metrics to a durable WAL for Zabbix Trapper items), `zabbix_forward` uses the Active Agent protocol so existing Active Agent hosts keep reporting without creating a Proxy or changing item types.
+
+```yaml
+zabbix_forward:
+  enabled: true
+  address: 192.168.1.10:10051
+  timeout: 5s
+  max_queue: 10000
+  batch: 250
+  workers: 4
+  forward_heartbeat: true
+  tls_mode: unencrypted # unencrypted | host | psk | cert
+  hosts: []             # optional host allowlist; empty forwards all Active Agent hosts
+```
+
+- **Cross-version compatibility (6.0 / 7.0 / 7.4):** Strips gateway-local `itemid` and sends `(host, OriginalKey)` for static and LLD Active items, skips synthetic `HostObjectItem` entries, and disables heartbeat forwarding automatically if Zabbix 6.0 reports it unsupported.
+- **Fault isolation and bounded memory:** Runs on an independent, non-blocking in-memory queue ordered per host (`max_queue` records and a `32 MiB` total byte cap, `4 MiB` batch cap, oldest-first eviction on overflow, `10m` idle queue cleanup, up to 4 retries with exponential backoff up to `30s`). Server outages never block Agent ACK, WAL writes, DataWay delivery, or `/readyz`.
+- **Security and observability:** `tls_mode: cert` verifies server hostname/IP SAN and SNI against `zabbix_forward.address`; `tls_mode: host` (certificate branch) verifies the host's `subject` and `issuer` when set (falling back to hostname/IP SAN and SNI when `subject` is empty); `tls_mode: psk` uses server-configured `psk_file`. Console connectivity tests only allow the active address or targets explicitly allowlisted in `console.probe_urls`. Monitor status via `zabbix-proxy status` and `zabbix_proxy_forward_*` metrics on `/metrics`.
+
+[Full API permissions, synchronization, and dual-write details](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/zabbix-server-sync.md)

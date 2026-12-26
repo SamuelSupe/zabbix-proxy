@@ -12,7 +12,7 @@ description: 查阅现有原生对照、真 Agent、故障恢复和模板迁移�
 | [三版本原生矩阵](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/native-matrix-20261118.md) | 历史记录为 78/78；6.0.49、7.0.32、7.4.16 各 26 项。 |
 | [官方模板迁移](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/compatibility.md) | 代表性的 MySQL、PostgreSQL、通用网络设备、Cisco IOS 路径及恢复。 |
 | [真实 Agent](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/agent-compatibility-20261107.md) | 官方 Agent / Agent 2、主动配置刷新、日志游标与轮转。 |
-| [运行回归](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/runtime-regressions.md) | 投递、状态恢复和运行时边界。 |
+| [运行回归](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/runtime-regressions.md) | 投递、状态恢复、运行时边界、Go 1.27.5 验证与 v1.2.0 安全加固。 |
 | [主备演练](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/shared-nothing-ha.md) | 隔离、主备接管及回执核对。 |
 
 ## 在 Linux 复测

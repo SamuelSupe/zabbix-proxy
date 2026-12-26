@@ -8,6 +8,11 @@ import (
 	"unsafe"
 )
 
+var jsonInvalidUTF8Size = func() int {
+	raw, _ := json.Marshal("\xff")
+	return len(raw) - 2
+}()
+
 // jsonCharSize maps ASCII bytes to their Go encoding/json byte length (1, 2, or 6)
 // and non-ASCII bytes (>= 0x80) to 0 to trigger UTF-8 decoding.
 var jsonCharSize = func() [256]uint8 {
@@ -72,8 +77,10 @@ func jsonStringSize(x string, limit int) int {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(x[i:])
-		if r == '\u2028' || r == '\u2029' || r == utf8.RuneError && size == 1 {
+		if r == '\u2028' || r == '\u2029' {
 			n += 6
+		} else if r == utf8.RuneError && size == 1 {
+			n += jsonInvalidUTF8Size
 		} else {
 			n += size
 		}

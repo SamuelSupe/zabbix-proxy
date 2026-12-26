@@ -2,9 +2,12 @@ package config
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,7 +31,7 @@ func (s SNMPTraps) Validate() error {
 		}
 	}
 	if s.EngineID != "" {
-		b, e := hex.DecodeString(strings.TrimPrefix(s.EngineID, "0x"))
+		b, e := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(s.EngineID, "0x"), "0X"))
 		if e != nil || len(b) < 5 || len(b) > 32 {
 			return fmt.Errorf("SNMP engine_id must be 5..32 hexadecimal bytes")
 		}
@@ -110,7 +113,7 @@ func ExpandSNMP(h *Host, base string) error {
 			return fmt.Errorf("SNMP interface id must be nonempty and unique")
 		}
 		seen[s.ID] = true
-		for _, p := range []*string{&s.Community, &s.SecurityName, &s.SecurityLevel, &s.AuthProtocol, &s.AuthPassphrase, &s.PrivProtocol, &s.PrivPassphrase, &s.ContextName, &s.CommunityFile, &s.AuthPassphraseFile, &s.PrivPassphraseFile} {
+		for _, p := range []*string{&s.Community, &s.SecurityName, &s.SecurityLevel, &s.AuthProtocol, &s.AuthPassphrase, &s.PrivProtocol, &s.PrivPassphrase, &s.ContextName} {
 			v, e := ExpandProfile(*p, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
 			if e != nil {
 				return fmt.Errorf("SNMP interface %s: unresolved macro", s.ID)
@@ -118,7 +121,25 @@ func ExpandSNMP(h *Host, base string) error {
 			*p = v
 		}
 		for _, p := range []*string{&s.CommunityFile, &s.AuthPassphraseFile, &s.PrivPassphraseFile} {
+			raw := *p
+			if strings.Contains(raw, "{#") {
+				return fmt.Errorf("SNMP interface %s: LLD macros are not allowed in credential file paths", s.ID)
+			}
+			v, e := ExpandProfile(raw, h.Macros, h.Name, h.SemanticsVersion, h.MacroPriority)
+			if e != nil {
+				return fmt.Errorf("SNMP interface %s: unresolved macro", s.ID)
+			}
+			if strings.ContainsRune(v, 0) || strings.Contains(v, "{#") {
+				return fmt.Errorf("SNMP interface %s: invalid credential file path", s.ID)
+			}
+			hasMacro := v != raw || strings.Contains(raw, "{$") || strings.Contains(raw, "{HOST.")
+			*p = v
 			resolve(base, p)
+			if hasMacro {
+				if err := validateMacroCredentialPath(base, v, *p); err != nil {
+					return fmt.Errorf("SNMP interface %s: %w", s.ID, err)
+				}
+			}
 		}
 		name, port, err := net.SplitHostPort(s.Address)
 		expand := func(value string) (string, error) {
@@ -256,4 +277,80 @@ func (s SNMPInterface) Credentials() (community, auth, priv string, err error) {
 	}
 	priv, err = read(s.PrivPassphrase, s.PrivPassphraseFile)
 	return
+}
+
+func validateMacroCredentialPath(base, expanded, resolved string) error {
+	if expanded == "" {
+		return nil
+	}
+	if strings.ContainsRune(expanded, 0) || strings.ContainsRune(resolved, 0) {
+		return fmt.Errorf("invalid credential file path")
+	}
+	if base == "" {
+		if filepath.IsAbs(expanded) {
+			return fmt.Errorf("macro-expanded credential file path must not be absolute without a configuration base directory")
+		}
+		base = "."
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return fmt.Errorf("invalid configuration base path")
+	}
+	absTarget, err := filepath.Abs(resolved)
+	if err != nil {
+		return fmt.Errorf("invalid credential file path")
+	}
+	cleanBase := filepath.Clean(absBase)
+	cleanTarget := filepath.Clean(absTarget)
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("macro-expanded credential file path escapes configuration directory")
+	}
+	evalBase, err := evalExistingPath(cleanBase)
+	if err != nil {
+		return fmt.Errorf("invalid configuration base path")
+	}
+	evalTarget, err := evalExistingPath(cleanTarget)
+	if err != nil {
+		return fmt.Errorf("invalid credential file path")
+	}
+	rel, err = filepath.Rel(evalBase, evalTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("macro-expanded credential file path escapes configuration directory")
+	}
+	return nil
+}
+
+func evalExistingPath(p string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(p)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	var suffix []string
+	cur := filepath.Clean(p)
+	for {
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("dangling symlink in credential file path")
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		resolved, err = filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	return filepath.Clean(p), nil
 }

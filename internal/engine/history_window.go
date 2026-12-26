@@ -82,6 +82,9 @@ func parseHistoryWindowIn(fn string, args []string, clock, ns int64, zone string
 		w.Since = 0
 		w.Period = false
 	}
+	if fn == "last_foreach_window" && w.Period {
+		w.Limit = 1
+	}
 	return w, nil
 }
 

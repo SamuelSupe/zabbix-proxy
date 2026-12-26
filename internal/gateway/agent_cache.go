@@ -109,11 +109,37 @@ func sameCredentialFile(a, b os.FileInfo) bool {
 		a.Mode() == b.Mode() && fileChangeTime(a) == fileChangeTime(b)
 }
 
-type agentHost struct {
-	host      *config.Host
-	allowed   []netip.Prefix
-	responses [2]activeCheckCache
+type forwardItemMeta struct {
+	key  string
+	skip bool
 }
+
+type agentHost struct {
+	host             *config.Host
+	allowed          []netip.Prefix
+	responses        [2]activeCheckCache
+	forwardItemsOnce sync.Once
+	forwardItems     map[int64]forwardItemMeta
+}
+
+func (a *agentHost) forwardItemIndex() map[int64]forwardItemMeta {
+	a.forwardItemsOnce.Do(func() {
+		index := make(map[int64]forwardItemMeta, len(a.host.Items))
+		for _, item := range a.host.Items {
+			if item.Mode != "active" || !config.Active(item.Enabled) {
+				continue
+			}
+			key := item.OriginalKey
+			if key == "" {
+				key = item.Key
+			}
+			index[item.ID] = forwardItemMeta{key: key, skip: item.HostObjectItem}
+		}
+		a.forwardItems = index
+	})
+	return a.forwardItems
+}
+
 type agentHosts struct {
 	snap      *config.Snapshot
 	byName    map[string]*agentHost

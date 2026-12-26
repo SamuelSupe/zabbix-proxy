@@ -2,11 +2,13 @@ package config
 
 import "strings"
 
-// Rename only item-query host components, skipping quoted literals. Replacing
-// arbitrary text would corrupt regexp patterns, log searches and literal URLs.
+// Rename only item-query host components, skipping quoted literals and item-key
+// parameter brackets. Replacing arbitrary text would corrupt filesystem paths
+// inside keys, regexp patterns, log searches, and literal URLs.
 func rebindReferences(value string, names map[string]string) string {
 	var out strings.Builder
 	quote := byte(0)
+	bracketDepth := 0
 	for i := 0; i < len(value); {
 		ch := value[i]
 		if quote != 0 {
@@ -26,7 +28,21 @@ func rebindReferences(value string, names map[string]string) string {
 			i++
 			continue
 		}
-		if ch == '/' {
+		if ch == '[' {
+			bracketDepth++
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == ']' {
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '/' && bracketDepth == 0 && isItemRefBoundary(value, i) {
 			if end := strings.IndexByte(value[i+1:], '/'); end >= 0 {
 				end += i + 1
 				if name, ok := names[value[i+1:end]]; ok {
@@ -40,6 +56,43 @@ func rebindReferences(value string, names map[string]string) string {
 		}
 		out.WriteByte(ch)
 		i++
+	}
+	return out.String()
+}
+
+func isItemRefBoundary(s string, slash int) bool {
+	j := slash - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+		j--
+	}
+	return j < 0 || s[j] == '(' || s[j] == ','
+}
+
+// rebindEventNameReferences rewrites host references only inside Zabbix {?...}
+// expression macros, preserving literal slash-delimited text in event names.
+func rebindEventNameReferences(value string, names map[string]string) string {
+	if len(names) == 0 || !strings.Contains(value, "{?") {
+		return value
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); {
+		idx := strings.Index(value[i:], "{?")
+		if idx < 0 {
+			out.WriteString(value[i:])
+			break
+		}
+		start := i + idx
+		out.WriteString(value[i:start])
+		end := macroEnd(value, start)
+		if end < 0 {
+			out.WriteString(value[start:])
+			break
+		}
+		out.WriteString("{?")
+		out.WriteString(rebindReferences(value[start+2:end-1], names))
+		out.WriteByte('}')
+		i = end
 	}
 	return out.String()
 }
@@ -64,7 +117,7 @@ func rebindPrototypeReferences(d *Discovery, names map[string]string) {
 		tr := &d.Triggers[i]
 		tr.Expression = rebindReferences(tr.Expression, names)
 		tr.Recovery = rebindReferences(tr.Recovery, names)
-		tr.EventName = rebindReferences(tr.EventName, names)
+		tr.EventName = rebindEventNameReferences(tr.EventName, names)
 		for j, dep := range tr.Dependencies {
 			tr.Dependencies[j] = rebindDependency(dep, names)
 		}

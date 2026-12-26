@@ -18,7 +18,7 @@ console:
   token_file: secrets/console-token
 ```
 
-Restart the gateway and open `/console/` on the admin listener. For remote management, use SSH forwarding. When using an HTTPS reverse proxy, set `console.origin` to the browser's exact origin with no path or trailing slash, and forward cookies. Sessions last eight hours. Token rotation invalidates existing sessions. There is one administrator, with no RBAC or SSO.
+Restart the gateway and open `/console/` on the admin listener. For remote management, use SSH forwarding. When using an HTTPS reverse proxy, set `console.origin` to the browser's exact origin with no path or trailing slash, and forward cookies. Sessions last eight hours; signing out revokes the session immediately server-side, and token rotation invalidates all existing sessions. Failed sign-ins are rate-limited per client IP (HTTP `429` after 10 failures), and console responses set `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`object-src 'none'`, `frame-ancestors 'none'`). There is one administrator, with no RBAC or SSO.
 
 ## Edit and trial changes
 
@@ -26,7 +26,7 @@ Use host or template details to jump to scoped items, discovery rules, and trigg
 
 Preprocessing and discovery trials use isolated state. A template trial requires a linked host for macro context. SNMP trials can make real read-only requests to devices. DataWay tests send one metric, log, event and object to the target in the form without changing the production queues or configuration. Check the workspace for actual ingestion.
 
-Online SNMP collection trials can use endpoints already authorized by the active configuration. Apply changes before testing a new endpoint. Credential file references come from server-managed settings or the console’s private credential store. Keep the administrator token file, external import paths, and new server-side credential references in the main configuration.
+Online SNMP collection trials can use endpoints already authorized by the active configuration. Apply changes before testing a new endpoint. Outbound connectivity probes (DataWay, Zabbix API, and `zabbix_forward` dual-write under **Administration → Zabbix Server**) are limited to currently active targets or addresses explicitly allowlisted in `console.probe_urls`. Draft and effective workspace responses mask sensitive macros and inline SNMP credentials (`community`, `auth_passphrase`, `priv_passphrase`) as `<redacted>`; saving unmodified `<redacted>` placeholders restores existing secrets server-side and migrates inline SNMP credentials to private files without ever writing literal `<redacted>`. Credential file references come from server-managed settings or the console’s private credential store. Keep the administrator token file, external import paths, and new server-side credential references in the main configuration.
 
 ## Dashboard and listeners
 

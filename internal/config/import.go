@@ -241,6 +241,7 @@ func expressionHasHostRef(expr, name string) bool {
 		return false
 	}
 	quoted := false
+	bracketDepth := 0
 	for i := 0; i < len(expr); i++ {
 		ch := expr[i]
 		if quoted {
@@ -255,7 +256,17 @@ func expressionHasHostRef(expr, name string) bool {
 			quoted = true
 			continue
 		}
-		if ch == '/' && i+len(name)+1 < len(expr) && expr[i+1:i+1+len(name)] == name && expr[i+1+len(name)] == '/' {
+		if ch == '[' {
+			bracketDepth++
+			continue
+		}
+		if ch == ']' {
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			continue
+		}
+		if ch == '/' && bracketDepth == 0 && isItemRefBoundary(expr, i) && i+len(name)+1 < len(expr) && expr[i+1:i+1+len(name)] == name && expr[i+1+len(name)] == '/' {
 			return true
 		}
 	}
@@ -624,6 +635,16 @@ func xmlMap(b []byte) (map[string]any, error) {
 			case xml.EndElement:
 				if k, ok := xmlContainerElement[start.Name.Local]; ok && (len(m) > 0 || strings.TrimSpace(txt.String()) == "") {
 					v, exists := m[k]
+					if len(m) > 1 || (len(m) == 1 && !exists) {
+						var unexpected []string
+						for child := range m {
+							if child != k {
+								unexpected = append(unexpected, child)
+							}
+						}
+						sort.Strings(unexpected)
+						return nil, fmt.Errorf("XML container <%s> contains unexpected element <%s>", start.Name.Local, unexpected[0])
+					}
 					if !exists {
 						return []any{}, nil
 					}

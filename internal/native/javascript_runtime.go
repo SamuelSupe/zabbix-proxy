@@ -18,13 +18,14 @@ import (
 // JavaScriptRuntime owns one isolated, reusable Duktape worker. A timeout kills
 // that worker rather than leaving native code running in the gateway process.
 type JavaScriptRuntime struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	out     io.ReadCloser
-	pruneMu sync.Mutex
-	keys    []string
-	prune   bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	in         io.WriteCloser
+	out        io.ReadCloser
+	stopWorker func()
+	pruneMu    sync.Mutex
+	keys       []string
+	prune      bool
 }
 
 type offlineScriptKey struct{}
@@ -49,6 +50,11 @@ func (r *JavaScriptRuntime) Close() {
 	r.closeLocked()
 }
 func (r *JavaScriptRuntime) closeLocked() {
+	if r.stopWorker != nil {
+		r.stopWorker()
+		r.cmd, r.in, r.out, r.stopWorker = nil, nil, nil, nil
+		return
+	}
 	if r.cmd != nil {
 		r.in.Close()
 		r.out.Close()
@@ -56,6 +62,65 @@ func (r *JavaScriptRuntime) closeLocked() {
 		r.cmd.Wait()
 		r.cmd, r.in, r.out = nil, nil, nil
 	}
+}
+
+func startJSWorker() (*exec.Cmd, io.WriteCloser, io.ReadCloser, func(), error) {
+	type started struct {
+		cmd  *exec.Cmd
+		in   io.WriteCloser
+		out  io.ReadCloser
+		stop func()
+		err  error
+	}
+	resCh := make(chan started, 1)
+	go func() {
+		// Linux PR_SET_PDEATHSIG delivers SIGKILL when the spawning OS thread
+		// exits. Hold a dedicated locked OS thread for the worker's lifetime so
+		// caller goroutine/thread exits never kill a live worker.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		exe, err := os.Executable()
+		if err != nil {
+			resCh <- started{err: err}
+			return
+		}
+		cmd := exec.Command(exe, "native-eval")
+		setWorkerParentDeathSignal(cmd)
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			resCh <- started{err: err}
+			return
+		}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			in.Close()
+			resCh <- started{err: err}
+			return
+		}
+		cmd.Stderr = os.Stderr
+		if err = cmd.Start(); err != nil {
+			in.Close()
+			out.Close()
+			resCh <- started{err: err}
+			return
+		}
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		var once sync.Once
+		stop := func() {
+			once.Do(func() { close(stopCh) })
+			<-doneCh
+		}
+		resCh <- started{cmd: cmd, in: in, out: out, stop: stop}
+		<-stopCh
+		_ = in.Close()
+		_ = out.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		close(doneCh)
+	}()
+	s := <-resCh
+	return s.cmd, s.in, s.out, s.stop, s.err
 }
 func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, value string) (string, bool, error) {
 	r.mu.Lock()
@@ -96,28 +161,11 @@ func (r *JavaScriptRuntime) Run(ctx context.Context, key, generation, code, valu
 		return "", false, fmt.Errorf("JavaScript input exceeds 32 MiB")
 	}
 	if r.cmd == nil {
-		exe, err := os.Executable()
+		cmd, in, out, stopWorker, err := startJSWorker()
 		if err != nil {
 			return "", false, err
 		}
-		cmd := exec.Command(exe, "native-eval")
-		setWorkerParentDeathSignal(cmd)
-		in, err := cmd.StdinPipe()
-		if err != nil {
-			return "", false, err
-		}
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			in.Close()
-			return "", false, err
-		}
-		cmd.Stderr = os.Stderr
-		if err = cmd.Start(); err != nil {
-			in.Close()
-			out.Close()
-			return "", false, err
-		}
-		r.cmd, r.in, r.out = cmd, in, out
+		r.cmd, r.in, r.out, r.stopWorker = cmd, in, out, stopWorker
 	}
 	cmd := r.cmd
 	finished := make(chan struct{})

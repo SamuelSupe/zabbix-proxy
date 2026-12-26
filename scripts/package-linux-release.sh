@@ -32,6 +32,7 @@ for arch in arm64 amd64; do
     docker build --platform "linux/$arch" -t "$image" -f "$source/Dockerfile.dev" "$source"
     if [ "$arch" = arm64 ]; then
         docker run --rm --platform linux/arm64 \
+            -u "$(id -u):$(id -g)" -e HOME=/tmp -e GOCACHE=/tmp/go-build \
             -v "$source:/src" -v "$HOME/go/pkg/mod:/go/pkg/mod" \
             "$image" go mod vendor
     fi

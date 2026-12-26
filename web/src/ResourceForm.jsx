@@ -1,3 +1,4 @@
+import useFeedback from './useFeedback.js';
 import {msg} from './i18n.js';
 import React, { useEffect, useState } from 'react';
 import { api, sameValue } from './api';
@@ -22,7 +23,7 @@ const groups = [
   ],
   [
     '连接与认证',
-    { console: {}, zabbix_api: {}, tls: {}, snmp_traps: {}, vault: {}, secret_macros: {} },
+    { console: {}, zabbix_api: {}, zabbix_forward: {}, tls: {}, snmp_traps: {}, vault: {}, secret_macros: {} },
   ],
   [
     '采集与发现',
@@ -48,6 +49,7 @@ const labels = {
   reload_mode: '配置加载模式',
   timezone: '时区',
   console: '控制台',
+  zabbix_forward: 'Zabbix Server 双写',
   hosts: '主机',
   templates: '模板',
   imports: '导入来源',
@@ -204,11 +206,12 @@ export function ValueForm({ value, label, onChange, readOnly = false }) {
     </Field>
   );
 }
-export default function ResourceForm({ document, onSave, onDirty, busy, action }) {
-  const [value, update] = useState(document);
+export default function ResourceForm({ document, onSave, onDirty, busy, action, onUnauthorized }) {
+  const initialDoc = document && typeof document === 'object' && !Array.isArray(document) ? document : {};
+  const [value, update] = useState(initialDoc);
   const [listeners, setListeners] = useState(null);
   const [settings, setSettings] = useState(null);
-  const [listenerError, setListenerError] = useState('');
+  const [listenerError, setListenerError] = useFeedback();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -219,11 +222,18 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
           setSettings(model.settings);
         }
       })
-      .catch(error => { if (!controller.signal.aborted) setListenerError(error.message); });
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        if (error.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        setListenerError(error.message);
+      });
     return () => controller.abort();
   }, []);
 
-  const resourcesChanged = !sameValue(value, document);
+  const resourcesChanged = !sameValue(value, initialDoc);
   const listenersChanged = listeners !== null && !sameValue(settings, listeners.settings);
   const dirty = resourcesChanged || listenersChanged;
   useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
@@ -231,7 +241,7 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
   function submit(event) {
     event.preventDefault();
     if (busy || !dirty) return;
-    const message = msg(resourcesChanged ? '草稿已保存，请确认应用以写入 YAML。' : '监听与自监控设置已保存。');
+    const message = resourcesChanged ? '草稿已保存，请确认应用以写入 YAML。' : '监听与自监控设置已保存。';
     action(async () => {
       if (listenersChanged) {
         const saved = await api('listeners', 'PUT', settings);
@@ -252,7 +262,7 @@ export default function ResourceForm({ document, onSave, onDirty, busy, action }
   const extra = Object.fromEntries(Object.entries(value).filter(([key]) => !known.has(key) && key !== 'dataway'));
   return (
     <form className="source-form" onSubmit={submit}>
-      <ProxyOperations model={listeners} settings={settings} saving={busy} dirty={dirty}
+      <ProxyOperations model={listeners} settings={settings} saving={busy} dirty={dirty} onUnauthorized={onUnauthorized}
         onChange={(key, next) => setSettings(current => ({...current, [key]: next}))}/>
       {listenerError && <p role="alert">{listenerError}</p>}
       <div className="section-title">

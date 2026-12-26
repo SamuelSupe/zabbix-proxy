@@ -1,17 +1,12 @@
 import useFeedback from './useFeedback.js';
 import {diagnostic, msg} from './i18n.js';
 import React,{useEffect,useState} from 'react';
-import {api,pretty,modes,transports,titles,stepNames,sameValue,localOverride,boundHosts} from './api';
+import {api,pretty,modes,transports,titles,stepNames,sameValue,localOverride,boundHosts,cleanObject,hasDuplicateIdentity} from './api';
 import {Button,CommaListInput,Field,Icon,Notice,State} from './ui';
 import {TemplateBindings,MappingField} from './ConfigFields';
 import SNMPInterfaces from './SNMPInterfaces';
 import AgentInterfaces from './AgentInterfaces';
 
-function clean(value){
- if(Array.isArray(value))return value.filter(v=>!v?.host_object_item).map(clean);
- if(!value||typeof value!=='object')return value;
- return Object.fromEntries(Object.entries(value).filter(([key,v])=>!['original_key','discovery_parent','discovery_seen','discovery_disabled'].includes(key)&&!(key==='semantics_version'&&Object.hasOwn(value,'key'))&&!(key==='id'&&typeof v==='number')).map(([k,v])=>[k,clean(v)]));
-}
 function JsonField({label,value,onChange,onValidity,rows=5}){
  const [text,setText]=useState(pretty(value)),[error,setError]=useFeedback();
  return <Field label={label}><textarea rows={rows} className="code" value={text} onChange={event=>{
@@ -28,7 +23,7 @@ function FormSection({title,description,children}){
 }
 export default function Editor({page,row,workspace,onSave,onRemove,onCancel,onDirtyChange,onUnauthorized,busy}){
  const isHost=['hosts','snmp'].includes(page),isTemplate=page==='templates',isTrigger=page==='triggers';
- const [initial]=useState(()=>clean(row.value));
+ const [initial]=useState(()=>cleanObject(row.value));
  const [invalidFields,setInvalidFields]=useState({}),[value,setValue]=useState(initial),[tab,setTab]=useState(row.initialTab||'basic');
  const [raw,setRaw]=useState(pretty(initial)),[error,setError]=useFeedback(),[testing,setTesting]=useState(false),[testResults,setTestResults]=useState(null);
  const [sample,setSample]=useState(page==='discovery'?'[{"{#NAME}":"/data"}]':['float','uint'].includes(row.value.value_type||'float')?'1':'');
@@ -47,17 +42,18 @@ export default function Editor({page,row,workspace,onSave,onRemove,onCancel,onDi
  async function save(event){
   event.preventDefault();setError('');
   try{
-   const edited=tab==='advanced'?JSON.parse(raw):value;
+   const edited=cleanObject(tab==='advanced'?JSON.parse(raw):value);
    if(!edited||typeof edited!=='object'||Array.isArray(edited))throw new Error("配置必须为 JSON 对象");
    const identity=isHost?'host':isTemplate?'name':isTrigger?(edited.id?'id':'name'):'key';
    if(!edited[identity]||(isTrigger&&(!edited.expression||(!edited.id&&!edited.name))))throw new Error("请填写名称、key 或表达式等必填字段");
+   if(row.isNew&&hasDuplicateIdentity(workspace,page,row,edited))throw new Error("已存在同名配置对象。");
    await onSave(row,localOverride(initial,edited,row.local,identity,row.isNew));
   }catch(err){setError(err.message);}
  }
  async function test(collect=false){
   setTesting(true);setError('');
   try{
-   const samples=sample.startsWith('@sequence\n')?JSON.parse(sample.slice(10)):[{value:sample,clock:Math.floor(Date.now()/1000)}];
+   const samples=collect?[]:(sample.startsWith('@sequence\n')?JSON.parse(sample.slice(10)):[{value:sample,clock:Math.floor(Date.now()/1000)}]);
    setTestResults(await api(collect?'collect':'test','POST',{expected:workspace.draft.revision,host:trialHost,item:value,samples}));
   }catch(err){if(err.status===401)onUnauthorized?.();setError(err.message);}finally{setTesting(false);}
  }
@@ -104,7 +100,7 @@ export default function Editor({page,row,workspace,onSave,onRemove,onCancel,onDi
     {((value.tls_connect||value.transport)==='psk'||(value.tls_accept||[value.transport]).includes('psk'))&&<><Field label={msg("PSK 身份标识")}><input value={value.psk_identity||''} onChange={e=>update('psk_identity',e.target.value)}/></Field><Field label={msg("PSK 文件路径")}><input value={value.psk_file||''} onChange={e=>update('psk_file',e.target.value)}/></Field></>}
     {((value.tls_connect||value.transport)==='cert'||(value.tls_accept||[value.transport]).includes('cert'))&&<><Field label={msg("证书 Subject")}><input value={value.subject||''} onChange={e=>update('subject',e.target.value)}/></Field><Field label={msg("证书 Issuer")}><input value={value.issuer||''} onChange={e=>update('issuer',e.target.value)}/></Field></>}
    </FormSection>}
-   {page==='snmp'&&<SNMPInterfaces value={value.snmp_interfaces||[]} onChange={v=>update('snmp_interfaces',v)}/>}
+   {page==='snmp'&&<SNMPInterfaces value={value.snmp_interfaces||[]} original={initial.snmp_interfaces||[]} onChange={v=>update('snmp_interfaces',v)}/>}
    {(isHost||isTemplate)&&<>
     <FormSection title={msg("关联模板")}><div className="span-two"><TemplateBindings templates={workspace.effective?.templates||[]} value={value.templates||[]} exclude={isTemplate?value.name:undefined} onChange={v=>update('templates',v)}/></div></FormSection>
     <FormSection title={msg("宏与标签")}><div className="span-two"><MappingField macro label={msg("宏")} value={value.macros||{}} original={initial.macros||{}} local={row.isNew?value.macros:row.local?.macros} onChange={v=>update('macros',v)} onValidity={bad=>validity('macros',bad)}/></div>{<div className="span-two"><MappingField label={msg("标签")} value={value.tags||{}} original={initial.tags||{}} local={row.isNew?value.tags:row.local?.tags} onChange={v=>update('tags',v)} onValidity={bad=>validity('tags',bad)}/></div>}</FormSection>

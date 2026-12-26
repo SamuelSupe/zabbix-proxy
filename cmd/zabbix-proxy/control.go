@@ -24,18 +24,29 @@ import (
 // account can request mutations; no replay endpoint is exposed on the TCP admin port.
 func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 	s := g.Store
-	path := filepath.Join(dir, "control.sock")
-	if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
-		return nil, e
+	if err := ensurePrivateControlDir(dir); err != nil {
+		return nil, err
 	}
-	ln, e := net.Listen("unix", path)
+	path := filepath.Join(dir, "control.sock")
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to replace non-socket control path")
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	rawLn, e := net.Listen("unix", path)
 	if e != nil {
 		return nil, e
 	}
 	if e = os.Chmod(path, 0600); e != nil {
-		ln.Close()
+		rawLn.Close()
 		return nil, e
 	}
+	ln := &peerCredListener{Listener: rawLn, allowedUID: uint32(os.Geteuid())}
 	writeJSON := func(w http.ResponseWriter, status int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		if status != 200 {
@@ -63,7 +74,7 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 			http.Error(w, e.Error(), 503)
 			return
 		}
-		response := map[string]any{"configuration": g.ConfigurationStatus(r.Context())}
+		response := map[string]any{"configuration": g.ConfigurationStatus(r.Context()), "zabbix_forward": g.ForwardStatus()}
 		for k, n := range v {
 			response[k] = n
 		}
@@ -173,6 +184,54 @@ func serveControl(g *gateway.Gateway, dir string) (func(), error) {
 		defer handlers.Unlock()
 		os.Remove(path)
 	}, nil
+}
+
+func ensurePrivateControlDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		info, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("control socket directory must be a non-symlink directory")
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		if err := os.Chmod(dir, 0700); err != nil {
+			return err
+		}
+		info, err = os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return fmt.Errorf("control socket directory permissions must be 0700")
+		}
+	}
+	return nil
+}
+
+type peerCredListener struct {
+	net.Listener
+	allowedUID uint32
+}
+
+func (l *peerCredListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyControlPeer(conn, l.allowedUID); err != nil {
+			conn.Close()
+			continue
+		}
+		return conn, nil
+	}
 }
 func callControl(ctx context.Context, dir, command string, body any, out any) (bool, error) {
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

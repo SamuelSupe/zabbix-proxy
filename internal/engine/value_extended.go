@@ -188,10 +188,20 @@ func extendedValueFunction(name string, v []val) (val, bool) {
 		}
 		return boundedRuneText(text[:begin], replacement, tail[end:]), true
 	case "between":
+		if a.integer && v[1].integer && v[2].integer {
+			return boolean(a.u >= v[1].u && a.u <= v[2].u), true
+		}
+		xOp, loOp, hiOp := a.numericOperand(), v[1].numericOperand(), v[2].numericOperand()
+		if xOp.integer && loOp.integer && hiOp.integer {
+			return boolean(xOp.u >= loOp.u && xOp.u <= hiOp.u), true
+		}
 		low, ok := numeric(v[1])
 		high, good := numeric(v[2])
 		x, valid := numeric(a)
-		return boolean(ok && good && valid && x >= low && x <= high), true
+		if !ok || !good || !valid {
+			return val{}, true
+		}
+		return boolean(x >= low-zabbixFloatEpsilon && x <= high+zabbixFloatEpsilon), true
 	case "in":
 		for _, other := range v[1:] {
 			if a.integer && other.integer {
@@ -281,6 +291,11 @@ func extendedValueFunction(name string, v []val) (val, bool) {
 func statistics(name string, values []float64) val {
 	if len(values) == 0 {
 		return val{}
+	}
+	for _, v := range values {
+		if !finiteFloat(v) {
+			return val{}
+		}
 	}
 	if name == "sumofsquares" {
 		sum := 0.0

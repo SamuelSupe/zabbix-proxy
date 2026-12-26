@@ -21,7 +21,7 @@ dataway:
 各目标独立确认和重试。每份副本占用共享的 `max_pending` 容量。停用目标后，积压暂停，新数据不再复制到该目标。更换地址或令牌会改变积压与重放数据的去向，在途请求仍可能在原目标完成。
 
 - **Prometheus** 需要启用 Remote Write 接收器。可在 `dataway` 下设置 `prometheus.token_file` 提供 Bearer Token。数值使用 float64 和毫秒时间戳，大于 2⁵³ 的整数可能损失精度。`zbx_measurement` 和 `zbx_field` 标识原始指标集和字段。
-- **Zabbix Server** 需为同名技术主机创建同 key 的 Trapper 检查项。Sender 转发预处理前的原始数值，保留数值文本和纳秒时间戳。派生指标和 Proxy 自监控不走此渠道。
+- **Zabbix Server（`dataway.zabbix_server`）** 需为同名技术主机创建同 key 的 Trapper 检查项。Sender 通过独立持久化输出 WAL 转发预处理前的原始数值，保留数值文本和纳秒时间戳。派生指标和 Proxy 自监控不走此渠道。若要在试运行阶段将 Active Agent 数据直接双写回原 Zabbix Server（无需创建 Trapper 检查项或新建 Proxy），请配置 [同步 Zabbix Server](../server-sync/) 中的 `zabbix_forward`。
 - **DataWay** 接收指标、日志、事件和对象，包括 `zabbix_monitor_rule` 规则定义。设置 `dataway.disabled: true` 可单独停用 DataWay。
 
 ## DataWay 基地址

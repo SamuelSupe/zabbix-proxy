@@ -81,6 +81,11 @@ var formulaTokens = regexp.MustCompile("[a-zA-Z]+|[()]")
 
 func compileCorrelation(rule config.Correlation) (correlationRule, error) {
 	r := correlationRule{Correlation: rule}
+	for _, c := range rule.Filter.Conditions {
+		if len(c.Type) != 1 || c.Type[0] < '0' || c.Type[0] > '5' {
+			return r, fmt.Errorf("invalid compiled correlation condition")
+		}
+	}
 	for _, op := range rule.Operations {
 		r.closeOld = r.closeOld || op.Type == "0"
 		r.closeNew = r.closeNew || op.Type == "1"
@@ -156,6 +161,9 @@ func correlationFilter(rule correlationRule, answers, stack []config.FilterTruth
 		var byType [6]config.FilterTruth
 		var present [6]bool
 		for i, c := range rule.Filter.Conditions {
+			if len(c.Type) != 1 || c.Type[0] < '0' || c.Type[0] > '5' {
+				return config.FilterFalse, fmt.Errorf("invalid compiled correlation condition")
+			}
 			t := c.Type[0] - '0'
 			present[t] = true
 			byType[t] = byType[t].Or(answers[i])

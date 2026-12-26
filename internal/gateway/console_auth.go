@@ -8,16 +8,156 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"zabbix-proxy/internal/config"
 )
 
-const consoleCookie = "zabbix_console"
+const (
+	consoleCookie            = "zabbix_console"
+	consoleSessionTTL        = 8 * time.Hour
+	consoleLoginWindow       = time.Minute
+	consoleLoginMaxFailures  = 10
+	consoleMaxTrackedClients = 1024
+	consoleMaxRevokedTokens  = 4096
+)
+
+type consoleAuthState struct {
+	mu          sync.Mutex
+	revoked     map[string]int64
+	minIssuedAt int64
+	failures    map[string][]int64
+}
+
+func consoleClientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil || host == "" {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	return host
+}
+
+func (g *Gateway) consoleLoginLimited(client string, now int64) bool {
+	cutoff := now - int64(consoleLoginWindow/time.Second)
+	g.consoleAuth.mu.Lock()
+	defer g.consoleAuth.mu.Unlock()
+	if g.consoleAuth.failures == nil {
+		return false
+	}
+	times := g.consoleAuth.failures[client]
+	kept := times[:0]
+	for _, ts := range times {
+		if ts > cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(g.consoleAuth.failures, client)
+		return false
+	}
+	g.consoleAuth.failures[client] = kept
+	return len(kept) >= consoleLoginMaxFailures
+}
+
+func (g *Gateway) recordConsoleLoginFailure(client string, now int64) {
+	cutoff := now - int64(consoleLoginWindow/time.Second)
+	g.consoleAuth.mu.Lock()
+	defer g.consoleAuth.mu.Unlock()
+	if g.consoleAuth.failures == nil {
+		g.consoleAuth.failures = make(map[string][]int64)
+	}
+	if len(g.consoleAuth.failures) >= consoleMaxTrackedClients {
+		for k, times := range g.consoleAuth.failures {
+			kept := times[:0]
+			for _, ts := range times {
+				if ts > cutoff {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) == 0 {
+				delete(g.consoleAuth.failures, k)
+			} else {
+				g.consoleAuth.failures[k] = kept
+			}
+		}
+		if len(g.consoleAuth.failures) >= consoleMaxTrackedClients {
+			clear(g.consoleAuth.failures)
+		}
+	}
+	times := g.consoleAuth.failures[client]
+	kept := times[:0]
+	for _, ts := range times {
+		if ts > cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	g.consoleAuth.failures[client] = append(kept, now)
+}
+
+func (g *Gateway) clearConsoleLoginFailures(client string) {
+	g.consoleAuth.mu.Lock()
+	delete(g.consoleAuth.failures, client)
+	g.consoleAuth.mu.Unlock()
+}
+
+func (g *Gateway) revokeConsoleSession(r *http.Request) {
+	cookie, err := r.Cookie(consoleCookie)
+	if err != nil {
+		return
+	}
+	parts := strings.Split(cookie.Value, ".")
+	if len(parts) != 3 {
+		return
+	}
+	expires, err := strconv.ParseInt(parts[0], 10, 64)
+	now := time.Now().Unix()
+	if err != nil || expires < now {
+		return
+	}
+	g.consoleAuth.mu.Lock()
+	defer g.consoleAuth.mu.Unlock()
+	if g.consoleAuth.revoked == nil {
+		g.consoleAuth.revoked = make(map[string]int64)
+	}
+	if len(g.consoleAuth.revoked) >= consoleMaxRevokedTokens {
+		for nonce, exp := range g.consoleAuth.revoked {
+			if exp < now {
+				delete(g.consoleAuth.revoked, nonce)
+			}
+		}
+		if len(g.consoleAuth.revoked) >= consoleMaxRevokedTokens {
+			// Bound revocation memory by invalidating all sessions issued up to now.
+			clear(g.consoleAuth.revoked)
+			if now > g.consoleAuth.minIssuedAt {
+				g.consoleAuth.minIssuedAt = now
+			}
+			return
+		}
+	}
+	g.consoleAuth.revoked[parts[1]] = expires
+}
+
+func (g *Gateway) isConsoleSessionRevoked(nonce string, expires, now int64) bool {
+	issuedAt := expires - int64(consoleSessionTTL/time.Second)
+	g.consoleAuth.mu.Lock()
+	defer g.consoleAuth.mu.Unlock()
+	if g.consoleAuth.minIssuedAt > 0 && issuedAt <= g.consoleAuth.minIssuedAt {
+		return true
+	}
+	if exp, ok := g.consoleAuth.revoked[nonce]; ok {
+		if exp >= now {
+			return true
+		}
+		delete(g.consoleAuth.revoked, nonce)
+	}
+	return false
+}
 
 func consoleKey(path string) ([]byte, error) {
 	b, err := config.ReadRegularFile(path, 8192)
@@ -55,6 +195,13 @@ func (g *Gateway) consoleSession(w http.ResponseWriter, r *http.Request) {
 		consoleError(w, 403, fmt.Errorf("same-origin request required"))
 		return
 	}
+	now := time.Now()
+	client := consoleClientKey(r)
+	if g.consoleLoginLimited(client, now.Unix()) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(consoleLoginWindow/time.Second)))
+		consoleError(w, 429, fmt.Errorf("登录尝试过于频繁，请稍后再试"))
+		return
+	}
 	key, err := consoleKey(g.Config.Console.TokenFile)
 	if err != nil {
 		consoleError(w, 503, err)
@@ -69,19 +216,21 @@ func (g *Gateway) consoleSession(w http.ResponseWriter, r *http.Request) {
 	}
 	actual := sha256.Sum256([]byte(strings.TrimSpace(body.Token)))
 	if subtle.ConstantTimeCompare(key, actual[:]) != 1 {
+		g.recordConsoleLoginFailure(client, now.Unix())
 		consoleError(w, 401, fmt.Errorf("管理员令牌不正确"))
 		return
 	}
+	g.clearConsoleLoginFailures(client)
 	nonce := make([]byte, 16)
 	if _, err = rand.Read(nonce); err != nil {
 		consoleError(w, 503, err)
 		return
 	}
-	value := strconv.FormatInt(time.Now().Add(8*time.Hour).Unix(), 10) + "." + hex.EncodeToString(nonce)
+	value := strconv.FormatInt(now.Add(consoleSessionTTL).Unix(), 10) + "." + hex.EncodeToString(nonce)
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(value))
 	value += "." + hex.EncodeToString(mac.Sum(nil))
-	http.SetCookie(w, &http.Cookie{Name: consoleCookie, Value: value, Path: "/console/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(g.Config.Console.Origin, "https://"), MaxAge: 8 * 3600})
+	http.SetCookie(w, &http.Cookie{Name: consoleCookie, Value: value, Path: "/console/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(g.Config.Console.Origin, "https://"), MaxAge: int(consoleSessionTTL / time.Second)})
 	consoleJSON(w, 200, map[string]bool{"authenticated": true})
 }
 func (g *Gateway) consoleAuthenticated(r *http.Request) bool {
@@ -93,8 +242,12 @@ func (g *Gateway) consoleAuthenticated(r *http.Request) bool {
 	if len(parts) != 3 {
 		return false
 	}
+	now := time.Now().Unix()
 	expires, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || expires < time.Now().Unix() {
+	if err != nil || expires < now {
+		return false
+	}
+	if g.isConsoleSessionRevoked(parts[1], expires, now) {
 		return false
 	}
 	key, err := consoleKey(g.Config.Console.TokenFile)

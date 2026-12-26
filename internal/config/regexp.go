@@ -27,7 +27,11 @@ func ValidateRegularExpressions(groups map[string][]RegularExpression) error {
 				return fmt.Errorf("global regular expression %s: one delimiter is required", name)
 			}
 			if e.Type == 3 || e.Type == 4 {
-				if _, err := native.Regex(e.Expression, ""); err != nil {
+				p := e.Expression
+				if e.CaseSensitive != nil && !*e.CaseSensitive {
+					p = caseInsensitivePattern(p)
+				}
+				if _, err := native.Regex(p, ""); err != nil {
 					return fmt.Errorf("global regular expression %s: %w", name, err)
 				}
 			}
@@ -41,7 +45,7 @@ func ValidateRegularExpressions(groups map[string][]RegularExpression) error {
 func MatchRegularExpression(groups map[string][]RegularExpression, pattern, value string, insensitive bool) (bool, error) {
 	if !strings.HasPrefix(pattern, "@") {
 		if insensitive {
-			pattern = "(?i)" + pattern
+			pattern = caseInsensitivePattern(pattern)
 		}
 		matches, err := native.Regex(pattern, value)
 		return len(matches) > 0, err
@@ -51,24 +55,34 @@ func MatchRegularExpression(groups map[string][]RegularExpression, pattern, valu
 		return false, fmt.Errorf("unknown global regular expression %s", pattern)
 	}
 	for _, e := range expressions {
+		ci := e.CaseSensitive != nil && !*e.CaseSensitive
 		text, expression := value, e.Expression
-		if e.CaseSensitive != nil && !*e.CaseSensitive {
-			text, expression = strings.ToLower(text), strings.ToLower(expression)
+		if ci {
+			text = strings.ToLower(text)
 		}
 		matched := false
 		switch e.Type {
 		case 0:
+			if ci {
+				expression = strings.ToLower(expression)
+			}
 			matched = strings.Contains(text, expression)
 		case 1:
 			for _, part := range strings.Split(expression, e.Delimiter) {
+				if ci {
+					part = strings.ToLower(part)
+				}
 				matched = matched || strings.Contains(text, part)
 			}
 		case 2:
+			if ci {
+				expression = strings.ToLower(expression)
+			}
 			matched = !strings.Contains(text, expression)
 		case 3, 4:
 			p := e.Expression
-			if e.CaseSensitive != nil && !*e.CaseSensitive {
-				p = "(?i)" + p
+			if ci {
+				p = caseInsensitivePattern(p)
 			}
 			matches, err := native.Regex(p, value)
 			if err != nil {
@@ -86,4 +100,37 @@ func MatchRegularExpression(groups map[string][]RegularExpression, pattern, valu
 		}
 	}
 	return true, nil
+}
+
+// caseInsensitivePattern inserts (?i) after any leading PCRE2 start-of-pattern
+// option verbs (such as (*UTF) or (*CRLF)) which must appear before (?i).
+func caseInsensitivePattern(pattern string) string {
+	pos := 0
+	for strings.HasPrefix(pattern[pos:], "(*") {
+		closeIdx := strings.IndexByte(pattern[pos+2:], ')')
+		if closeIdx < 0 {
+			break
+		}
+		verb := pattern[pos+2 : pos+2+closeIdx]
+		if !isPCRE2StartOption(verb) {
+			break
+		}
+		pos += 2 + closeIdx + 1
+	}
+	return pattern[:pos] + "(?i)" + pattern[pos:]
+}
+
+func isPCRE2StartOption(verb string) bool {
+	switch verb {
+	case "UTF", "UTF8", "UCP", "CR", "LF", "CRLF", "ANYCRLF", "ANY", "NUL",
+		"BSR_ANYCRLF", "BSR_UNICODE", "NO_AUTO_POSSESS", "NO_DOTSTAR_ANCHOR",
+		"NO_JIT", "NO_START_OPT", "NOTEMPTY", "NOTEMPTY_ATSTART":
+		return true
+	}
+	for _, prefix := range []string{"LIMIT_MATCH=", "LIMIT_DEPTH=", "LIMIT_HEAP=", "LIMIT_RECURSION="} {
+		if strings.HasPrefix(verb, prefix) {
+			return true
+		}
+	}
+	return false
 }

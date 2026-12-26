@@ -12,7 +12,7 @@ description: ネイティブ環境との比較、実エージェント、復旧�
 | [3 バージョンのネイティブ比較](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/native-matrix-20261118.md) | 6.0.49、7.0.32、7.4.16 各 26 ケース、計 78/78 の過去の結果。 |
 | [公式テンプレートの移行](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/compatibility.md) | MySQL、PostgreSQL、Generic Network Device、Cisco IOS の代表的なチェックと復旧経路。 |
 | [実エージェント](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/agent-compatibility-20261107.md) | 公式 Agent と Agent 2、アクティブ設定の更新、ログカーソル、ローテーション。 |
-| [ランタイムの回帰検証](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/runtime-regressions.md) | 送信、状態の復旧、実行時の境界条件。 |
+| [ランタイムの回帰検証](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/runtime-regressions.md) | 送信、状態の復旧、実行時の境界条件、Go 1.27.5 検証および v1.2.0 セキュリティ強化。 |
 | [フェイルオーバー訓練](https://github.com/SamuelSupe/zabbix-proxy/blob/main/docs/shared-nothing-ha.md) | ドメインの分離、切り替え、受信記録の突き合わせ。 |
 
 ## Linux での再現

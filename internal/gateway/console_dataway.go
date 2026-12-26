@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
+	"net/netip"
 	"path/filepath"
 	"strings"
 
@@ -25,6 +27,42 @@ func (g *Gateway) allowConsoleProbe(destination, active string) error {
 	}
 	for _, allowed := range g.Config.Console.ProbeURLs {
 		if dest == normalizeConsoleURL(allowed) {
+			return nil
+		}
+	}
+	return fmt.Errorf("该探测地址未在服务端 console.probe_urls 中授权")
+}
+
+func normalizeForwardProbeTarget(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 6 && strings.EqualFold(s[:6], "tcp://") {
+		s = s[6:]
+	} else if strings.Contains(s, "://") {
+		return ""
+	}
+	s = strings.TrimRight(s, "/")
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || strings.TrimSpace(host) == "" || port == "" {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().WithZone("").String()
+	} else {
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func (g *Gateway) allowConsoleForwardProbe(address, active string) error {
+	dest := normalizeForwardProbeTarget(address)
+	if dest == "" {
+		return fmt.Errorf("请填写 Zabbix Server 地址")
+	}
+	if active != "" && dest == normalizeForwardProbeTarget(active) {
+		return nil
+	}
+	for _, allowed := range g.Config.Console.ProbeURLs {
+		if got := normalizeForwardProbeTarget(allowed); got != "" && dest == got {
 			return nil
 		}
 	}

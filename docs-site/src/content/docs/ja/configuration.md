@@ -17,8 +17,9 @@ description: YAML の起動時設定、収集オブジェクト、設定元の�
 | `max_pending` | 既定は 1000000 件。 |
 | `reload_mode` | `auto` または `manual`。既定は `auto`。 |
 | `dataway` | ベース `url`、`token_file`、`batch`（既定 500）。`disabled: true` は DataWay のみ停止します。 |
-| `dataway.prometheus` / `dataway.zabbix_server` | 追加の[転送先](../dataway/)。既定では無効です。 |
-| `tls` / `console` / `snmp_traps` | グローバル TLS ファイル、コンソール、Trap 入力。起動時設定の変更には再起動が必要です。 |
+| `dataway.prometheus` / `dataway.zabbix_server` | 任意の永続[転送先](../dataway/)。既定では無効です。 |
+| `zabbix_forward` | 任意のホットリロード対応 Active Agent [試運用二重書き込み](../server-sync/)（Zabbix Server 向け）。既定では無効です。 |
+| `tls` / `console` / `snmp_traps` | グローバル TLS ファイル、コンソール（`console.probe_urls` 許可リストを含む）、Trap 入力。起動時設定の変更には再起動が必要です。 |
 
 ## 収集と計算
 

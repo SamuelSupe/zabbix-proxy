@@ -31,6 +31,17 @@ func (s *Store) AcceptAgent(ctx context.Context, snap *config.Snapshot, host, se
 	return s.enqueueAgentAdmission(request)
 }
 
+// AcceptAgentAdmitted behaves like AcceptAgent and also returns the newly
+// admitted, non-duplicate active values committed to the WAL.
+func (s *Store) AcceptAgentAdmitted(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value) (int, int, []wire.Value, error) {
+	request := &agentAdmission{ctx: ctx, snap: snap, host: host, session: session, values: values, collectAdmitted: true}
+	accepted, failed, err := s.enqueueAgentAdmission(request)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return accepted, failed, request.admitted, nil
+}
+
 // AcceptCollected commits observations, interface state and an optional Inform
 // receipt together. A repeated Inform is acknowledged only after this commit.
 func (s *Store) AcceptCollected(ctx context.Context, snap *config.Snapshot, host string, values []wire.Value, state map[string]string, receipt string) (int, int, error) {
@@ -43,10 +54,10 @@ func (s *Store) accept(ctx context.Context, snap *config.Snapshot, host, session
 	if e := s.ready(ctx); e != nil {
 		return 0, 0, e
 	}
-	return s.acceptLocked(ctx, snap, host, session, values, updates, receipt, observation, activeOnly, nil)
+	return s.acceptLocked(ctx, snap, host, session, values, updates, receipt, observation, activeOnly, nil, nil)
 }
 
-func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value, updates map[string]string, receipt string, observation *passiveObservation, activeOnly bool, group *agentAdmissionGroup) (int, int, error) {
+func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, session string, values []wire.Value, updates map[string]string, receipt string, observation *passiveObservation, activeOnly bool, group *agentAdmissionGroup, admittedOut *[]wire.Value) (int, int, error) {
 	if len(session) > maxSessionBytes {
 		return 0, len(values), nil
 	}
@@ -171,6 +182,9 @@ func (s *Store) acceptLocked(ctx context.Context, snap *config.Snapshot, host, s
 			t.Outputs = append(t.Outputs, out)
 		}
 		t.Inputs = append(t.Inputs, Input{ID: nextInput + int64(len(t.Inputs)) + 1, Revision: admitted.revision, Host: host, ItemID: v.ItemID, Value: v})
+		if admittedOut != nil {
+			*admittedOut = append(*admittedOut, v)
+		}
 		if v.LastLogSize != nil || v.Mtime != nil {
 			c, ok := t.Cursors[v.ItemID]
 			if !ok && group != nil {

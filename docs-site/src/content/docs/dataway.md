@@ -21,7 +21,7 @@ dataway:
 Each destination has its own acknowledgments and retries. Every copy counts toward the shared `max_pending` budget. Disabling a destination pauses its backlog and stops new copies. Changing its address or token redirects pending and replayed data. In-flight requests may finish at the old address.
 
 - **Prometheus** requires a Remote Write receiver. To use a Bearer token, set `prometheus.token_file` under `dataway`. Numeric metrics use float64 and millisecond timestamps. Integers above 2⁵³ may lose precision. The labels `zbx_measurement` and `zbx_field` identify the original measurement and field.
-- **Zabbix Server** needs a trapper item with the same technical host and item key. Sender forwards original numeric observations before preprocessing, preserving the value text and nanoseconds. Derived metrics and proxy monitoring are excluded.
+- **Zabbix Server (`dataway.zabbix_server`)** needs a trapper item with the same technical host and item key. Sender forwards original numeric observations before preprocessing through its own durable output WAL, preserving the value text and nanoseconds. Derived metrics and proxy monitoring are excluded. For trial-run Active Agent dual-write back to an existing Zabbix Server without creating trapper items or a Proxy, use `zabbix_forward` in [Zabbix Server sync](../server-sync/).
 - **DataWay** handles metrics, logs, events and objects, including `zabbix_monitor_rule` definitions. Set `dataway.disabled: true` to pause only DataWay.
 
 ## DataWay base URL

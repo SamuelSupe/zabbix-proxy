@@ -17,8 +17,9 @@ description: 查阅 YAML 的启动默认值、采集对象、来源优先级与�
 | `max_pending` | 1000000，记录数上限。 |
 | `reload_mode` | `auto` 或 `manual`，默认 `auto`。 |
 | `dataway` | `url` 基地址、`token_file` 引用、`batch` 默认 500。`disabled: true` 仅停用 DataWay。 |
-| `dataway.prometheus` / `dataway.zabbix_server` | 可选的[转发目标](../dataway/)，默认关闭。 |
-| `tls` / `console` / `snmp_traps` | 全局 TLS 文件、Web 控制台、Trap 入口。相关启动字段变更需重启。 |
+| `dataway.prometheus` / `dataway.zabbix_server` | 可选的持久化[转发目标](../dataway/)，默认关闭。 |
+| `zabbix_forward` | 可选的热更新 Active Agent 试运行[双写回 Zabbix Server](../server-sync/)，默认关闭。 |
+| `tls` / `console` / `snmp_traps` | 全局 TLS 文件、Web 控制台（含 `console.probe_urls` 探测白名单）、Trap 入口。相关启动字段变更需重启。 |
 
 ## 采集与计算
 

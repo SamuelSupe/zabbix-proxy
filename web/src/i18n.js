@@ -39,5 +39,7 @@ export function diagnostic(text) {
     return msg(text.slice(0, split)).replace(/[.。]$/, '') + msg('：') + text.slice(split + 2);
   }
   const field = /^(\S+) 必须通过服务端配置文件管理$/.exec(text);
-  return field ? msg('{0} 必须通过服务端配置文件管理', field[1]) : text;
+  if (field) return msg('{0} 必须通过服务端配置文件管理', field[1]);
+  const imp = /^导入文件 (.+) 必须来自服务端已有配置或控制台导入目录$/.exec(text);
+  return imp ? msg('导入文件 {0} 必须来自服务端已有配置或控制台导入目录', imp[1]) : text;
 }

@@ -351,6 +351,19 @@ func getMany(x *gosnmp.GoSNMP, oids []string, out []Result, depth int) bool {
 	if x.Context.Err() != nil || x.Conn == nil {
 		return transportFailure(out)
 	}
+	maxOids := x.MaxOids
+	if maxOids <= 0 {
+		maxOids = 128
+	}
+	if len(oids) > maxOids {
+		for start := 0; start < len(oids); start += maxOids {
+			end := min(start+maxOids, len(oids))
+			if !getMany(x, oids[start:end], out[start:end], depth) {
+				return transportFailure(out[end:])
+			}
+		}
+		return true
+	}
 	response, err := x.Get(oids)
 	if err != nil || response.PDUType != gosnmp.GetResponse {
 		return transportFailure(out)

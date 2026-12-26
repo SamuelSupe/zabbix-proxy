@@ -12,18 +12,20 @@ import (
 )
 
 type agentAdmission struct {
-	ctx           context.Context
-	snap          *config.Snapshot
-	host, session string
-	statusField   string
-	frequency     int64
-	values        []wire.Value
-	done          chan struct{}
-	claimed       bool
-	canceled      bool
-	accepted      int
-	failed        int
-	err           error
+	ctx             context.Context
+	snap            *config.Snapshot
+	host, session   string
+	statusField     string
+	frequency       int64
+	values          []wire.Value
+	collectAdmitted bool
+	admitted        []wire.Value
+	done            chan struct{}
+	claimed         bool
+	canceled        bool
+	accepted        int
+	failed          int
+	err             error
 }
 
 type agentAdmissionGroup struct {
@@ -241,7 +243,11 @@ func (s *Store) commitAgentAdmissions(requests []*agentAdmission) {
 			if request.statusField != "" {
 				s.stageAgentStatus(request, group)
 			} else {
-				request.accepted, request.failed, request.err = s.acceptLocked(ctx, request.snap, request.host, request.session, request.values, nil, "", nil, true, group)
+				var admitted *[]wire.Value
+				if request.collectAdmitted {
+					admitted = &request.admitted
+				}
+				request.accepted, request.failed, request.err = s.acceptLocked(ctx, request.snap, request.host, request.session, request.values, nil, "", nil, true, group, admitted)
 			}
 		}
 		if len(group.tx.Inputs)+len(group.tx.Hosts) != 0 {
@@ -257,6 +263,7 @@ func (s *Store) commitAgentAdmissions(requests []*agentAdmission) {
 		if err != nil && request.err == nil {
 			request.err = err
 			request.accepted, request.failed = 0, 0
+			request.admitted = nil
 		}
 		close(request.done)
 	}

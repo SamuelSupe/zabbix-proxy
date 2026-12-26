@@ -105,7 +105,8 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 			recordReadError(ctx, err)
 			return val{}
 		}
-		if !found {
+		strict := len(args) > 2 && argumentString(args[2]) == "strict"
+		if !found && !strict {
 			raw, err := e.readState(ctx, "runtime:started")
 			if err != nil {
 				return val{}
@@ -149,6 +150,9 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 			}
 		}
 		hs = filtered
+	}
+	if fn == "last_foreach_window" && len(hs) > 1 {
+		hs = hs[:1]
 	}
 	if w.Count == 0 && len(hs) > 100000 {
 		return val{}
@@ -270,7 +274,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 		numbers := make([]float64, len(hs))
 		for i, sample := range hs {
 			n, e := strconv.ParseFloat(sample.Value, 64)
-			if e != nil {
+			if e != nil || !finiteFloat(n) {
 				return val{}
 			}
 			numbers[i] = n
@@ -280,7 +284,7 @@ func (e *Engine) function(ctx context.Context, s *config.Snapshot, h *config.Hos
 	var sum, min, max float64
 	for i, v := range hs {
 		n, err := strconv.ParseFloat(v.Value, 64)
-		if err != nil {
+		if err != nil || !finiteFloat(n) {
 			return val{}
 		}
 		if i == 0 {

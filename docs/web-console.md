@@ -11,7 +11,7 @@
 
 SNMP 设备由 **数据采集 → SNMP** 独立菜单管理，接口表单不在主机编辑页中。设备的采集项、发现和 Trigger 可从设备详情进入；配置和验证边界见 [SNMP 说明](snmp.md)。
 
-从已有 Server 同步配置请使用 **管理 → Zabbix Server**；支持连接测试、主机选择、私有 Token、周期和更改确认，见 [同步说明](zabbix-server-sync.md)。
+从已有 Server 同步配置或启用试运行双写请使用 **管理 → Zabbix Server**；支持连接测试、主机选择、私有 Token、周期、更改确认及 `zabbix_forward` 试运行双写开关与连通性探测，见 [同步说明](zabbix-server-sync.md)。
 
 控制台首次使用英文，登录页和顶部栏均可切换 English、简体中文与日本語。当前浏览器会记住选择。切换语言时保留当前页面和未保存的表单。
 
@@ -51,7 +51,7 @@ console:
 origin 不带路径或末尾斜线；代理需原样转发 Cookie。服务不会自动信任 X-Forwarded-*。
 未配置 origin 时，修改请求必须与请求的协议和 Host 同源；配置后必须与该 origin 完全一致。
 登录使用 HttpOnly、SameSite=Strict 的签名 Cookie，会话 8 小时有效；HTTPS origin 下使用 Secure Cookie。
-令牌不放入浏览器 localStorage，令牌文件内容轮换会立即使旧会话失效。当前为单管理员，未实现多人账号、角色权限或 SSO。
+令牌不放入浏览器 localStorage，令牌文件内容轮换会立即使旧会话失效。退出登录会立即在服务端吊销该会话 nonce，阻止已注销 Cookie 重放。登录接口按客户端 IP 限速，同一 IP 连续 10 次失败后返回 HTTP `429`。控制台响应强制输出 `X-Frame-Options: DENY` 以及含 `object-src 'none'`、`frame-ancestors 'none'` 的 `Content-Security-Policy`。当前为单管理员，未实现多人账号、角色权限或 SSO。
 
 ## 页面与操作
 
@@ -91,7 +91,7 @@ origin 不带路径或末尾斜线；代理需原样转发 Cookie。服务不会
 详情中的草稿来源展示当前编辑候选，而非活动快照；主机/对象/字段可以筛选。暂存文档显示为“待应用配置”，其行号不冒充原文件行号。
 不支持的执行语义仍受现有兼容检查约束；页面可编辑不代表已经实现完整 Zabbix 兼容。
 
-在线 SNMP 采集试跑使用当前生效配置已授权的端点，新增端点需先应用配置。控制台沿用服务端配置的凭据文件，或使用控制台托管的私有凭据。管理员令牌文件、外部导入路径和新增的服务端凭据引用通过主配置管理。
+在线 SNMP 采集试跑使用当前生效配置已授权的端点，新增端点需先应用配置。控制台对 DataWay、Zabbix API 与 `zabbix_forward` 的连通性探测仅允许当前生效地址或在主配置 `console.probe_urls` 中显式授权的地址。草稿与生效配置接口会自动将敏感宏值和内联 SNMP 凭据（community、auth/priv passphrase）脱敏为 `<redacted>`；前端未改动该占位符并保存草稿时，服务端自动还原原有真实凭据并将内联 SNMP 凭据迁移至私有文件，绝不会把字面量 `<redacted>` 写入配置或凭据文件。控制台沿用服务端配置的凭据文件，或使用控制台托管的私有凭据。管理员令牌文件、外部导入路径和新增的服务端凭据引用通过主配置管理。
 
 ## 监听和自监控
 

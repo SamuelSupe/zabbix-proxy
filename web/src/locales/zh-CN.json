@@ -13,5 +13,6 @@
   "cannot read console token file": "无法读取控制台令牌文件",
   "console token must contain 24 to 4096 bytes": "控制台令牌必须为 24–4096 字节",
   "invalid login request": "登录请求无效",
-  "invalid console release header": "控制台发布记录头无效"
+  "invalid console release header": "控制台发布记录头无效",
+  "Zabbix forward configuration is required": "需要 Zabbix 双写配置"
 }

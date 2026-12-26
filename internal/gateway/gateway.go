@@ -49,7 +49,9 @@ type Gateway struct {
 	statusMu              sync.RWMutex
 	configStatus          ConfigurationStatus
 	consoleMu             sync.Mutex
+	consoleAuth           consoleAuthState
 	sender                *dataway.Sender
+	forwarder             *zabbixForwarder
 	passiveLegacy         sync.Map
 	legacyMu              sync.Mutex
 	legacyEndpoints       map[string]bool
@@ -85,6 +87,7 @@ func newGateway(ctx context.Context, c *config.Config, s *store.Store, replicate
 		}
 	}
 	g := &Gateway{Config: c, Store: s, sender: dataway.New(s, c.Dataway)}
+	g.forwarder = newZabbixForwarder(g, c.ZabbixForward)
 	g.source.Store(c)
 	g.watched.Store(c)
 	if replicated {
@@ -153,7 +156,17 @@ func (g *Gateway) restoreSnapshotClean(snap *config.Snapshot) error {
 	if snap.Dataway != nil {
 		g.sender.Configure(*snap.Dataway)
 	}
+	if g.forwarder != nil {
+		g.forwarder.Configure(snap.ZabbixForward)
+	}
 	return nil
+}
+
+func (g *Gateway) ForwardStatus() ForwardStatus {
+	if g.forwarder == nil {
+		return ForwardStatus{}
+	}
+	return g.forwarder.Status()
 }
 
 func (g *Gateway) advanceCurrent(snap *config.Snapshot) {
@@ -323,6 +336,9 @@ func (g *Gateway) run(ctx context.Context, acceptAgents bool) error {
 	for _, cat := range []string{"metric", "logging", "keyevent", "object", "prometheus", "zabbix_server"} {
 		cat := cat
 		start(func() error { return g.sender.Run(ctx, cat) })
+	}
+	if g.forwarder != nil {
+		start(func() error { return g.forwarder.Run(ctx) })
 	}
 	start(func() error { g.poll(ctx); return nil })
 	start(func() error { g.refresh(ctx); return nil })
@@ -731,7 +747,15 @@ func (g *Gateway) respondAgentAddr(ctx context.Context, conn io.Writer, snap *co
 		}
 		g.sendActiveChecks(ctx, conn, entry, snap.Revision, req)
 	case "agent data":
-		ok, failed, e := g.Store.AcceptAgent(ctx, snap, host, req.Session, req.Data)
+		var ok, failed int
+		var admitted []wire.Value
+		var e error
+		forward := g.forwarder != nil && g.forwarder.EnabledForHost(host)
+		if forward {
+			ok, failed, admitted, e = g.Store.AcceptAgentAdmitted(ctx, snap, host, req.Session, req.Data)
+		} else {
+			ok, failed, e = g.Store.AcceptAgent(ctx, snap, host, req.Session, req.Data)
+		}
 		if e != nil {
 			_ = writeAllBytes(conn, zbxdStorageUnavailableFrame)
 			return
@@ -745,11 +769,17 @@ func (g *Gateway) respondAgentAddr(ctx context.Context, conn io.Writer, snap *co
 		payload = strconv.AppendInt(payload, int64(ok+failed), 10)
 		payload = append(payload, `; seconds spent: 0.000001","response":"success"}`...)
 		_ = wire.Write(conn, payload, false)
+		if forward && len(admitted) > 0 {
+			g.forwarder.EnqueueData(host, entry, admitted)
+		}
 	case "active check heartbeat":
 		if e := g.Store.Heartbeat(ctx, host, req.Heartbeat); e != nil {
 			return
 		}
 		_ = writeAllBytes(conn, zbxdSuccessFrame)
+		if g.forwarder != nil && g.forwarder.EnabledForHost(host) {
+			g.forwarder.EnqueueHeartbeat(host, req.Heartbeat)
+		}
 	default:
 		_ = writeAllBytes(conn, zbxdUnsupportedFrame)
 	}

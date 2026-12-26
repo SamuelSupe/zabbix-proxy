@@ -21,6 +21,7 @@ Migrate a few representative hosts first. Import a Zabbix YAML, JSON, or XML exp
 | --- | --- |
 | **Reuse agents and network devices** | Accept active Zabbix Agent and Agent 2 checks, poll passive checks and SNMP v1/v2c/v3, receive traps and informs, and check ICMP reachability. |
 | **Receive Zabbix HTTP streams** | Accept numeric Item values from a Zabbix Connector over an optional Bearer-authenticated listener. [Configure forwarding](docs-site/src/content/docs/dataway.md). |
+| **Dual-write during trial migration** | Asynchronously forward confirmed Active Agent data and heartbeats back to your original Zabbix Server (`zabbix_forward`) without creating a Proxy or blocking Agent ACK, WAL, or DataWay delivery. [Configure sync & dual-write](docs-site/src/content/docs/server-sync.md). |
 | **Carry rules forward** | Run supported macros, preprocessing steps, dependent and calculated items, low-level discovery, triggers, and event correlation. |
 | **Buffer through outages** | Persist admitted samples locally, queue each output channel independently, and replay isolated delivery failures after fixing the cause. |
 | **Review before applying** | Use the embedded console or CLI to inspect field sources, preview configuration changes, apply a reviewed revision, and stage a rollback. The console supports English, Simplified Chinese, and Japanese. |
@@ -69,7 +70,7 @@ The gateway commits admitted samples before acknowledging them. Delivery is at l
 
 ## Get started
 
-v1.1.0 adds HTTP Stream ingestion, independent forwarding targets, a delivery dashboard, and a searchable offline template catalog. New listeners and additional destinations are opt-in. Before upgrading, take a cold backup of the full state directory. See the [release notes](https://github.com/SamuelSupe/zabbix-proxy/releases/tag/v1.1.0) and [upgrade and rollback guide](https://samuelsupe.github.io/zabbix-proxy/deployment/).
+v1.2.0 upgrades the Go toolchain to Go 1.27.5, adds optional Active Agent trial dual-write back to Zabbix Server (`zabbix_forward`), and lands 49 security, reliability, and concurrency hardening fixes (console draft secret redaction, logout session revocation, login rate limiting, strict CSP/`X-Frame-Options`, `console.probe_urls` SSRF guard, and Linux `SO_PEERCRED` control socket checks), while preserving all v1.1.0 features (HTTP Stream ingestion, independent DataWay/Prometheus/Zabbix Sender targets, delivery dashboard, and searchable offline template catalog). New listeners, dual-write, and additional destinations are opt-in. Before upgrading, take a cold backup of the full state directory. See the [release notes](https://github.com/SamuelSupe/zabbix-proxy/releases/tag/v1.2.0) and [upgrade and rollback guide](https://samuelsupe.github.io/zabbix-proxy/deployment/).
 
 1. Download the Debian 12 `amd64` or `arm64` package and `SHA256SUMS` from the [release page](https://github.com/SamuelSupe/zabbix-proxy/releases/latest). Verify the archive and install the runtime dependencies using the [Linux deployment guide](docs-site/src/content/docs/deployment.md).
 2. Copy [the sample configuration](examples/proxy.yaml), set the Agent technical name, authentication, persistent state directory, and DataWay destination. For a local end-to-end check, use the [mock DataWay quick start](docs-site/src/content/docs/quickstart.md).

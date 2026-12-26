@@ -380,6 +380,21 @@ func BuildPreview(candidate *Candidate, current *config.Snapshot, boot *config.C
 				p.Changes = append(p.Changes, change)
 			}
 		}
+		if boot != nil || current != nil {
+			var before, after *config.ZabbixForward
+			if current != nil {
+				before = config.CloneZabbixForward(current.ZabbixForward)
+			} else if boot != nil {
+				before = config.CloneZabbixForward(boot.ZabbixForward)
+			}
+			if candidate.Local != nil && candidate.Local.ZabbixForward != nil {
+				after = config.CloneZabbixForward(candidate.Local.ZabbixForward)
+			}
+			if change := zabbixForwardChange(before, after); change != nil {
+				redact.change(change, objectKey{}, objectKey{})
+				p.Changes = append(p.Changes, *change)
+			}
+		}
 		if len(p.RestartRequired) > 0 {
 			before, after := Runtime(boot), Runtime(candidate.Local)
 			ch := Change{Ref: Hash([]string{"service", "", "runtime"})[:24], Kind: "service", Object: "runtime", Action: "update"}
@@ -422,4 +437,53 @@ func (p Preview) ValidationError() error {
 		return fmt.Errorf("preview blocked by %d diagnostic(s)", len(p.Report.Diagnostics))
 	}
 	return nil
+}
+
+func zabbixForwardChange(before, after *config.ZabbixForward) *Change {
+	fields := func(f *config.ZabbixForward) map[string]any {
+		var c *config.ZabbixForward
+		if f == nil {
+			c = &config.ZabbixForward{}
+		} else {
+			c = config.CloneZabbixForward(f)
+		}
+		c.Normalize()
+		return map[string]any{
+			"enabled":           c.Enabled,
+			"address":           c.Address,
+			"timeout":           c.Timeout,
+			"max_queue":         c.MaxQueue,
+			"batch":             c.Batch,
+			"workers":           c.Workers,
+			"forward_heartbeat": config.Active(c.ForwardHeartbeat),
+			"tls_mode":          c.TLSMode,
+			"psk_identity":      c.PSKIdentity,
+			"psk_file":          c.PSKFile,
+			"hosts":             c.Hosts,
+		}
+	}
+	a, b := fields(before), fields(after)
+	if Hash(a) == Hash(b) {
+		return nil
+	}
+	change := Change{Ref: Hash([]string{"service", "", "zabbix_forward"})[:24], Kind: "service", Object: "zabbix_forward", Action: "update"}
+	for _, key := range []string{"enabled", "address", "timeout", "max_queue", "batch", "workers", "forward_heartbeat", "tls_mode", "psk_identity", "psk_file", "hosts"} {
+		if Hash(a[key]) == Hash(b[key]) {
+			continue
+		}
+		av, bv := a[key], b[key]
+		if key == "psk_file" {
+			if s, _ := av.(string); s != "" {
+				av = "<redacted>"
+			}
+			if s, _ := bv.(string); s != "" {
+				bv = "<redacted>"
+			}
+		}
+		change.Fields = append(change.Fields, FieldChange{Field: key, Before: av, After: bv})
+	}
+	if len(change.Fields) == 0 {
+		return nil
+	}
+	return &change
 }

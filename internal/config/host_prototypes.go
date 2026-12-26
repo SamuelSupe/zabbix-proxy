@@ -84,6 +84,9 @@ func (c *configPass) prepareHostPrototypes(owner *Host, inspect bool, depth int,
 			child.Issuer = owner.Issuer
 			child.Subject = owner.Subject
 			child.SemanticsVersion = owner.SemanticsVersion
+			if err := rejectLLDCredentialFilePaths(child); err != nil {
+				return fmt.Errorf("host prototype %s: %w", child.Name, err)
+			}
 			catalog, err := c.validatePrototype(child, d.Overrides, owner.RegularExpressions, inspect, depth, validations, runtime)
 			if err != nil {
 				return err
@@ -344,6 +347,9 @@ func InstantiateHost(prototype HostPrototype, macros map[string]string) (Host, e
 	definition := prototype.Host
 	definition.RegularExpressions = nil
 	host := clone.host(definition)
+	if err := rejectLLDCredentialFilePaths(host); err != nil {
+		return Host{}, err
+	}
 	templates := cloneSlice(prototype.Templates, clone.template)
 	expand := func(value string) (string, error) {
 		return ExpandLLD(value, macros, false, prototype.Host.SemanticsVersion)
@@ -518,6 +524,12 @@ func expandPrototypeStrings(v reflect.Value, expand func(string) (string, error)
 			if !f.IsExported() || f.Tag.Get("json") == "-" || f.Name == "Discovery" {
 				continue
 			}
+			if isCredentialFileField(v.Type(), f.Name) {
+				if strings.Contains(v.Field(i).String(), "{#") {
+					return fmt.Errorf("LLD macros are not allowed in credential file path %s", f.Name)
+				}
+				continue
+			}
 			if err := expandPrototypeStrings(v.Field(i), expand); err != nil {
 				return err
 			}
@@ -560,6 +572,35 @@ func expandPrototypeStrings(v reflect.Value, expand func(string) (string, error)
 			out.SetMapIndex(k, val)
 		}
 		v.Set(out)
+	}
+	return nil
+}
+
+var snmpInterfaceType = reflect.TypeFor[SNMPInterface]()
+
+func isCredentialFileField(t reflect.Type, fieldName string) bool {
+	if t == hostType && fieldName == "PSKFile" {
+		return true
+	}
+	if t == snmpInterfaceType {
+		switch fieldName {
+		case "CommunityFile", "AuthPassphraseFile", "PrivPassphraseFile":
+			return true
+		}
+	}
+	return false
+}
+
+func rejectLLDCredentialFilePaths(h Host) error {
+	if strings.Contains(h.PSKFile, "{#") {
+		return fmt.Errorf("LLD macros are not allowed in psk_file")
+	}
+	for _, s := range h.SNMPInterfaces {
+		for _, path := range []string{s.CommunityFile, s.AuthPassphraseFile, s.PrivPassphraseFile} {
+			if strings.Contains(path, "{#") {
+				return fmt.Errorf("LLD macros are not allowed in SNMP credential file paths")
+			}
+		}
 	}
 	return nil
 }

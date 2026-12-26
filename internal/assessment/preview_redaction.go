@@ -47,6 +47,7 @@ func (r *previewRedactor) initialize() {
 				}
 				if origin.Kind == "agent_interface" {
 					mask(objectKey{"host", origin.Host, origin.Host}, "agent_interfaces")
+					mask(objectKey{"host", origin.Host, origin.Host}, "address")
 				}
 			}
 		}
@@ -56,6 +57,7 @@ func (r *previewRedactor) initialize() {
 			sensitive := hosts[h.Name] || hosts[h.DiscoveryOwner]
 			if legacy || sensitive && h.DiscoveryParent != 0 {
 				mask(objectKey{"host", h.Name, h.Name}, "agent_interfaces")
+				mask(objectKey{"host", h.Name, h.Name}, "address")
 			}
 			if !legacy && !sensitive {
 				continue
